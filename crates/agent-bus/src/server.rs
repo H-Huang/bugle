@@ -70,6 +70,8 @@ fn round_tenth_ms(ms: f64) -> f64 {
 #[serde(rename_all = "camelCase")]
 pub struct McpToolLatencyStats {
     pub calls: u64,
+    #[serde(default)]
+    pub error_calls: u64,
     pub avg_ms: f64,
     pub p95_ms: f64,
     pub max_ms: f64,
@@ -98,6 +100,8 @@ pub struct PipelinePerfReport {
 #[serde(rename_all = "camelCase")]
 pub struct McpUsageStats {
     pub total_calls: u64,
+    #[serde(default)]
+    pub error_calls: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_called_at: Option<chrono::DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +118,8 @@ pub struct McpUsageStats {
     pub recent_slow_calls: Vec<McpSlowCall>,
     #[serde(skip)]
     recent_samples: std::collections::BTreeMap<String, std::collections::VecDeque<f64>>,
+    #[serde(skip)]
+    last_client: Option<String>,
 }
 
 impl McpUsageStats {
@@ -123,6 +129,7 @@ impl McpUsageStats {
             return;
         }
         truncate_chars(&mut name, 64);
+        self.last_client = Some(name.clone());
         if !self
             .connected_clients
             .iter()
@@ -135,8 +142,12 @@ impl McpUsageStats {
         }
     }
 
+    pub fn last_client(&self) -> Option<String> {
+        self.last_client.clone()
+    }
+
     pub fn record_tool_call(&mut self, tool_name: &str) {
-        self.record_tool_call_with_metrics(tool_name, 0.0, 0);
+        self.record_tool_call_outcome(tool_name, 0.0, 0, true);
     }
 
     pub fn record_tool_call_with_metrics(
@@ -145,9 +156,22 @@ impl McpUsageStats {
         duration_ms: f64,
         payload_bytes: usize,
     ) {
+        self.record_tool_call_outcome(tool_name, duration_ms, payload_bytes, true);
+    }
+
+    pub fn record_tool_call_outcome(
+        &mut self,
+        tool_name: &str,
+        duration_ms: f64,
+        payload_bytes: usize,
+        ok: bool,
+    ) {
         let now = Utc::now();
         let rounded_ms = round_tenth_ms(duration_ms.max(0.0));
         self.total_calls = self.total_calls.saturating_add(1);
+        if !ok {
+            self.error_calls = self.error_calls.saturating_add(1);
+        }
         self.last_called_at = Some(now);
         self.last_tool = Some(tool_name.to_string());
         *self.tool_counts.entry(tool_name.to_string()).or_insert(0) += 1;
@@ -174,6 +198,9 @@ impl McpUsageStats {
             .entry(tool_name.to_string())
             .or_default();
         entry.calls = entry.calls.saturating_add(1);
+        if !ok {
+            entry.error_calls = entry.error_calls.saturating_add(1);
+        }
         entry.avg_ms = avg_ms;
         entry.p95_ms = p95_ms;
         entry.max_ms = round_tenth_ms(entry.max_ms.max(rounded_ms));
@@ -203,6 +230,19 @@ pub type VisibleSummaryCallback =
     Arc<dyn Fn() -> Vec<shared_types::VisibleWindowSummary> + Send + Sync>;
 
 pub type DashcamStatusCallback = Arc<dyn Fn() -> shared_types::DashcamStatus + Send + Sync>;
+
+pub type DevVoiceEventsCallback = Arc<
+    dyn Fn(u64, Option<i64>, Option<String>, Option<String>, usize) -> Vec<serde_json::Value>
+        + Send
+        + Sync,
+>;
+
+pub type DevVoiceBundleCallback =
+    Arc<dyn Fn(String, usize, usize) -> Option<serde_json::Value> + Send + Sync>;
+
+pub type DevRuntimeLogsCallback = Arc<dyn Fn(Option<String>, usize) -> Vec<String> + Send + Sync>;
+
+pub type RuntimeStatusCallback = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
 
 pub type CaptureWindowCallback = Arc<
     dyn Fn(WindowCaptureSelector) -> Result<(TargetedWindowCaptureResult, Option<CapturedFrame>)>
@@ -341,10 +381,15 @@ pub struct BusServerState {
     pub on_list_windows: ListWindowsCallback,
     pub on_visible_summary: Option<VisibleSummaryCallback>,
     pub on_dashcam_status: Option<DashcamStatusCallback>,
+    pub on_dev_voice_events: Option<DevVoiceEventsCallback>,
+    pub on_dev_voice_bundle: Option<DevVoiceBundleCallback>,
+    pub on_dev_runtime_logs: Option<DevRuntimeLogsCallback>,
+    pub on_runtime_status: Option<RuntimeStatusCallback>,
     pub on_capture_window: CaptureWindowCallback,
     pub(crate) visible_windows_cache: VisibleWindowsCache,
     pub clips_dir: Arc<RwLock<Option<String>>>,
     pub mcp_usage: Arc<RwLock<McpUsageStats>>,
+    pub git_head: Option<String>,
     pub tool_registry: Arc<hud_sdk::ToolRegistry>,
     pub tool_tokens: Arc<hud_sdk::ToolTokenStore>,
     pub transcription_leases: Arc<hud_sdk::TranscriptionLeaseManager>,
@@ -414,10 +459,15 @@ impl BusServerState {
             on_list_windows: default_list_windows_cb,
             on_visible_summary: None,
             on_dashcam_status: None,
+            on_dev_voice_events: None,
+            on_dev_voice_bundle: None,
+            on_dev_runtime_logs: None,
+            on_runtime_status: None,
             on_capture_window: default_capture_window_cb,
             visible_windows_cache: Arc::new(RwLock::new(None)),
             clips_dir: Arc::new(RwLock::new(None)),
             mcp_usage: Arc::new(RwLock::new(McpUsageStats::default())),
+            git_head: None,
             tool_registry: Arc::new(hud_sdk::ToolRegistry::new(default_tools_dir)),
             tool_tokens: Arc::new(hud_sdk::ToolTokenStore::new()),
             transcription_leases: Arc::new(hud_sdk::TranscriptionLeaseManager::new()),
@@ -448,6 +498,11 @@ impl BusServerState {
 
     pub fn with_mcp_usage(mut self, mcp_usage: Arc<RwLock<McpUsageStats>>) -> Self {
         self.mcp_usage = mcp_usage;
+        self
+    }
+
+    pub fn with_git_head(mut self, git_head: Option<String>) -> Self {
+        self.git_head = git_head;
         self
     }
 
@@ -548,6 +603,20 @@ impl BusServerState {
         on_dashcam_status: DashcamStatusCallback,
     ) -> Self {
         self.on_dashcam_status = Some(on_dashcam_status);
+        self
+    }
+
+    pub fn with_dev_telemetry_callbacks(
+        mut self,
+        on_dev_voice_events: DevVoiceEventsCallback,
+        on_dev_voice_bundle: DevVoiceBundleCallback,
+        on_dev_runtime_logs: DevRuntimeLogsCallback,
+        on_runtime_status: RuntimeStatusCallback,
+    ) -> Self {
+        self.on_dev_voice_events = Some(on_dev_voice_events);
+        self.on_dev_voice_bundle = Some(on_dev_voice_bundle);
+        self.on_dev_runtime_logs = Some(on_dev_runtime_logs);
+        self.on_runtime_status = Some(on_runtime_status);
         self
     }
 
@@ -776,6 +845,7 @@ pub fn build_router(state: BusServerState) -> Router {
         )
         .route("/api/attention/{id}", delete(delete_attention_handler))
         .route("/api/mcp/stats", get(get_mcp_stats_handler))
+        .route("/api/mcp/analytics", get(get_mcp_analytics_handler))
         .route("/api/perf", get(get_perf_handler))
         .route("/mcp", post(mcp_handler))
         .route("/ws", get(ws_handler))
@@ -1445,8 +1515,25 @@ struct JsonRpcResponse {
 fn mcp_server_instructions() -> String {
     let app = shared_types::brand::APP_NAME;
     format!(
-        "{app} continuously observes the user's desktop windows across all displays, recent app/browser transitions, and diarized voice or call transcripts (always respecting Privacy Guard). Whenever the user refers to what is on their screen ('this page', 'the landing page', 'this bug', 'look at this', 'the UI'), a window open side-by-side or on another monitor, a recently visited app/tab, a recent meeting/call, or includes a `[HUD Context | ...]` trailer, proactively call {app} MCP tools instead of asking the user to paste context manually:\n- `get_current_context`: fast snapshot of active app, title, URL, deduplicated screen text, recent transcripts, screenshot path, and `otherVisibleWindows`; pass `includeImage: true` to attach the latest saved screenshot immediately.\n- `capture_screen`: take a fresh live screenshot right now (returns JPEG image by default; skips slow OCR unless `runOcr: true` or `includeImage: false`) — pass optional `windowId`, `appName`, or `title` to capture a specific non-focused window (like Chrome) without switching focus.\n- `list_visible_windows`: list all non-redacted visible windows across all displays (great for picking a `windowId` when the user is chatting in Orca/an IDE while looking at Chrome or another app).\n- `get_timeline`: chronological recent app/tab switches and spoken turns.\n- `search_memory`: full-text search across past screens and transcripts.\n- `get_transcript_window`: recent diarized call/recording quotes.\n- `get_snapshot_frame`: fetch a specific historical keyframe image returned by `search_memory` or `get_timeline`.\n- `push_hud_card` / `update_hud_card`: post concise floating updates to the user's HUD overlay."
+        "{app} continuously observes the user's desktop windows across all displays, recent app/browser transitions, and diarized voice or call transcripts (always respecting Privacy Guard). Whenever the user refers to what is on their screen ('this page', 'the landing page', 'this bug', 'look at this', 'the UI'), a window open side-by-side or on another monitor, a recently visited app/tab, a recent meeting/call, or includes a `[HUD Context | ...]` trailer, proactively call {app} MCP tools instead of asking the user to paste context manually:\n\
+- `get_current_context`: fast snapshot of active app, title, URL, deduplicated screen text, recent transcripts, screenshot path, and `otherVisibleWindows`; pass `includeImage: true` to attach the latest saved screenshot immediately.\n\
+- `capture_screen`: take a fresh live screenshot right now (returns JPEG image by default; skips slow OCR unless `runOcr: true` or `includeImage: false`) — pass optional `windowId`, `appName`, or `title` to capture a specific non-focused window (like Chrome) without switching focus.\n\
+- `list_visible_windows`: list all non-redacted visible windows across all displays (great for picking a `windowId` when the user is chatting in Orca/an IDE while looking at Chrome or another app).\n\
+- `get_recent_moments`: inspect high-frequency clicks, tab/app switches, programmatic Auto-next jumps, and newly-appeared UI text (toasts, modals, error banners) from the last 0–180s; pass `contactSheet: true` for a numbered grid JPEG.\n\
+- `get_timeline`: chronological recent app/tab switches and spoken turns (pass `includeVoiceEvents: true` to interleave voice/Smart Turn/Auto-next events in one timeline).\n\
+- `search_memory`: full-text search across past screens and transcripts.\n\
+- `get_transcript_window`: recent diarized call/recording quotes.\n\
+- `get_snapshot_frame`: fetch a specific historical keyframe image returned by `get_recent_moments`, `search_memory`, or `get_timeline`.\n\
+- `list_work_episodes` / `get_work_episode`: structured multi-app work episodes from Dashcam memory.\n\
+- `list_attention_items` / `list_hud_cards`: inspect queued attention items (pass `includeHistory: true` for recent jumps/auto-resolutions) and active HUD overlay cards.\n\
+- `push_hud_card` / `update_hud_card`: post concise floating updates to the user's HUD overlay.\n\
+- `get_runtime_status`, `get_recent_voice_events`, `inspect_voice_bundle`, `get_recent_runtime_logs`: read-only diagnostics for active STT/Smart Turn/Auto-next settings, live episode traces, and redacted backend logs."
     )
+}
+
+#[derive(Debug, Deserialize)]
+struct McpAnalyticsQuery {
+    days: Option<u32>,
 }
 
 async fn get_mcp_stats_handler(
@@ -1457,6 +1544,34 @@ async fn get_mcp_stats_handler(
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
     }
     Json(state.mcp_usage.read().clone()).into_response()
+}
+
+async fn get_mcp_analytics_handler(
+    State(state): State<BusServerState>,
+    headers: HeaderMap,
+    Query(query): Query<McpAnalyticsQuery>,
+) -> impl IntoResponse {
+    if !check_auth(&headers, None, &state.current_token()) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response();
+    }
+    let days = query.days.unwrap_or(30).clamp(1, 365);
+    let store = state.store.clone();
+    let registered = mcp_registered_tool_names();
+    match tokio::task::spawn_blocking(move || store.query_mcp_tool_usage_analytics(days, &registered))
+        .await
+    {
+        Ok(Ok(summary)) => Json(summary).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Failed to query MCP analytics: {err}") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("MCP analytics worker error: {err}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_perf_handler(
@@ -1495,12 +1610,35 @@ async fn mcp_handler(
         }
     };
 
+    // Extract optional client attribution forwarded by the stdio proxy (`computer-hud-mcp`)
+    // or direct HTTP callers so client attribution survives Bugle restarts.
+    let header_client = headers
+        .get("x-bugle-mcp-client")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let mut c = s.to_string();
+            truncate_chars(&mut c, 64);
+            c
+        });
+    if let Some(ref c) = header_client {
+        state.mcp_usage.write().record_client(c);
+    }
+
     // Per JSON-RPC 2.0, any request omitting `id` is a notification and expects no response payload.
     let Some(req_id) = req.id else {
         return StatusCode::ACCEPTED.into_response();
     };
 
-    let mut tool_call_metrics: Option<(String, f64)> = None;
+    struct ToolCallTelemetry {
+        name: String,
+        elapsed_ms: f64,
+        ok: bool,
+        error_code: Option<i64>,
+    }
+
+    let mut tool_call_metrics: Option<ToolCallTelemetry> = None;
     let result = match req.method.as_str() {
         "initialize" => {
             if let Some(client_name) = req
@@ -1530,15 +1668,23 @@ async fn mcp_handler(
                 .params
                 .get("name")
                 .and_then(Value::as_str)
-                .map(str::to_string);
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| "<missing>".to_string());
             let started = std::time::Instant::now();
             let res = handle_mcp_tool_call(&state, &req.params).await;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            if res.is_ok() {
-                if let Some(name) = tool_name {
-                    tool_call_metrics = Some((name, elapsed_ms));
-                }
-            }
+            let error_code = res
+                .as_ref()
+                .err()
+                .and_then(|e| e.get("code").and_then(Value::as_i64));
+            tool_call_metrics = Some(ToolCallTelemetry {
+                name: tool_name,
+                elapsed_ms,
+                ok: res.is_ok(),
+                error_code,
+            });
             res
         }
         "resources/list" => Ok(json!({
@@ -1578,20 +1724,44 @@ async fn mcp_handler(
     // MCP responses just to compute payload_bytes for telemetry.
     match serde_json::to_vec(&resp) {
         Ok(body) => {
-            if let Some((name, elapsed_ms)) = tool_call_metrics {
+            if let Some(meta) = tool_call_metrics {
                 let payload_bytes = body.len();
-                state
-                    .mcp_usage
-                    .write()
-                    .record_tool_call_with_metrics(&name, elapsed_ms, payload_bytes);
-                if elapsed_ms >= MCP_SLOW_CALL_THRESHOLD_MS {
-                    tracing::warn!(
-                        tool = %name,
-                        duration_ms = round_tenth_ms(elapsed_ms),
+                let resolved_client = {
+                    let mut usage = state.mcp_usage.write();
+                    usage.record_tool_call_outcome(
+                        &meta.name,
+                        meta.elapsed_ms,
                         payload_bytes,
+                        meta.ok,
+                    );
+                    header_client.clone().or_else(|| usage.last_client())
+                };
+                if meta.elapsed_ms >= MCP_SLOW_CALL_THRESHOLD_MS {
+                    tracing::warn!(
+                        tool = %meta.name,
+                        duration_ms = round_tenth_ms(meta.elapsed_ms),
+                        payload_bytes,
+                        ok = meta.ok,
                         "Slow MCP tool call"
                     );
                 }
+                let store = state.store.clone();
+                let row = context_engine::McpToolEventRow {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    ts_ms: Utc::now().timestamp_millis(),
+                    tool_name: meta.name,
+                    client_name: resolved_client,
+                    ok: meta.ok,
+                    error_code: meta.error_code,
+                    duration_ms: meta.elapsed_ms,
+                    payload_bytes,
+                    git_head: state.git_head.clone(),
+                };
+                tokio::task::spawn_blocking(move || {
+                    if let Err(err) = store.insert_mcp_tool_event(&row) {
+                        tracing::debug!(%err, "failed to persist mcp_tool_events row");
+                    }
+                });
             }
             (
                 StatusCode::OK,
@@ -1608,9 +1778,33 @@ async fn mcp_handler(
     }
 }
 
+fn mcp_tool_annotations(tool_name: &str) -> Value {
+    match tool_name {
+        "push_hud_card" | "save_clip" => json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": false
+        }),
+        "update_hud_card" | "dismiss_hud_card" | "push_attention_item"
+        | "resolve_attention_item" => json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }),
+        _ => json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        }),
+    }
+}
+
 fn mcp_tool_definitions() -> Value {
-    json!([
-        {
+    let mut tools = Value::Array(vec![
+        json!({
             "name": "get_current_context",
             "description": "Returns a concise snapshot of the latest observed screen context (active app, window title, URL, deduplicated text, screenshot file path, recent transcripts, and other visible windows). Pass `includeImage: true` to attach the latest saved screenshot image immediately without waiting for a fresh capture.",
             "inputSchema": {
@@ -1628,8 +1822,8 @@ fn mcp_tool_definitions() -> Value {
                     }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "list_visible_windows",
             "description": "Lists all visible, non-minimized, non-redacted application windows across all connected displays (ordered front-to-back, cached briefly for fast lookup). Use this when the user is chatting in an IDE/Orca while referring to another open window (e.g. Chrome, Simulator, Figma) on the same or another monitor.",
             "inputSchema": {
@@ -1654,8 +1848,8 @@ fn mcp_tool_definitions() -> Value {
                     }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "capture_screen",
             "description": "Captures a fresh screenshot right now and returns compact metadata plus the JPEG image. By default captures the active window; pass optional `windowId`, `appName`, or `title` (from `list_visible_windows`) to capture any visible non-focused window across any display without stealing focus (always respecting Privacy Guard). OCR is skipped by default when `includeImage: true` for speed; pass `runOcr: true` if you also need extracted OCR text.",
             "inputSchema": {
@@ -1683,8 +1877,8 @@ fn mcp_tool_definitions() -> Value {
                     }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "list_context_history",
             "description": "Lists compact summaries of recent diffed screen snapshots (with snapshot IDs for `get_snapshot_frame`) and recent spoken voice transcripts.",
             "inputSchema": {
@@ -1693,8 +1887,19 @@ fn mcp_tool_definitions() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 30 }
                 }
             }
-        },
-        {
+        }),
+        json!({
+            "name": "list_hud_cards",
+            "description": "Lists active cards currently shown on the user's floating HUD overlay (newest first), optionally filtered by source.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Optional case-insensitive card source filter (e.g. 'live-dictation', 'ask-hud', 'context-switch')." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum number of cards to return (default 20)." }
+                }
+            }
+        }),
+        json!({
             "name": "push_hud_card",
             "description": format!("Displays a floating markdown card on the user's {} overlay (visible across Spaces and fullscreen apps).", shared_types::brand::APP_NAME),
             "inputSchema": {
@@ -1710,8 +1915,8 @@ fn mcp_tool_definitions() -> Value {
                     "webhookUrl": { "type": "string", "description": "Optional webhook action button URL." }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "update_hud_card",
             "description": "Updates the markdown or status of an existing card on the floating HUD.",
             "inputSchema": {
@@ -1723,8 +1928,8 @@ fn mcp_tool_definitions() -> Value {
                     "status": { "type": "string", "enum": ["streaming", "done", "error", "info"] }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "dismiss_hud_card",
             "description": "Removes a card from the floating HUD by ID.",
             "inputSchema": {
@@ -1734,8 +1939,8 @@ fn mcp_tool_definitions() -> Value {
                     "id": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "push_attention_item",
             "description": "Adds or updates a prioritized item in the user's Universal Attention Queue (e.g. an agent thread waiting for approval/follow-up, a Slack/email ping, a CI failure, or a PR review). Items deduplicate by `dedupeKey`, rank by priority (`blocked` > `urgent` > `ready` > `info`), and auto-resolve when the user focuses the matching window or URL.",
             "inputSchema": {
@@ -1758,16 +1963,19 @@ fn mcp_tool_definitions() -> Value {
                     "ttlSecs": { "type": "integer", "minimum": 60, "maximum": 604800, "description": "Optional auto-expiry in seconds." }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "list_attention_items",
-            "description": "Lists currently active items in the user's Universal Attention Queue ordered by priority.",
+            "description": "Lists currently active items in the user's Universal Attention Queue ordered by priority. Pass `includeHistory: true` to also include recent queue transitions (enqueued, pruned, auto-resolved, jumped via Auto-next, dismissed).",
             "inputSchema": {
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "includeHistory": { "type": "boolean", "description": "Include recent Attention Queue transitions (default false)." },
+                    "historyLimit": { "type": "integer", "minimum": 1, "maximum": 25, "description": "Maximum number of recent history entries when includeHistory is true (default 15)." }
+                }
             }
-        },
-        {
+        }),
+        json!({
             "name": "resolve_attention_item",
             "description": "Resolves/dismisses an item from the Universal Attention Queue by `id` or `dedupeKey`.",
             "inputSchema": {
@@ -1777,8 +1985,8 @@ fn mcp_tool_definitions() -> Value {
                     "id": { "type": "string", "description": "Item ID or dedupeKey to resolve." }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "search_memory",
             "description": "Full-text search (SQLite FTS5) across rolling Dashcam memory (up to 30 days of text/OCR/transcripts): past screen OCR/AX text and diarized spoken transcripts. Supports optional absolute startTime/endTime, appName, and URL domain filters. Redacted windows are never returned.",
             "inputSchema": {
@@ -1795,8 +2003,8 @@ fn mcp_tool_definitions() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "get_recent_moments",
             "description": "Inspects high-frequency UI moments from the last 0–180 seconds (captured on clicks, app/tab switches, and visual changes) including newly-appeared `addedText` diffs (toasts, modals, error banners, dropdowns) and trigger labels. Pass `contactSheet: true` to receive a single slot-numbered grid JPEG (up to 9 tiles) so you can visually scan 30–180s of transient UI in one call, then call `get_snapshot_frame` with any moment's `id` for full resolution.",
             "inputSchema": {
@@ -1810,10 +2018,10 @@ fn mcp_tool_definitions() -> Value {
                     "contactSheet": { "type": "boolean", "description": "Attach a single numbered grid JPEG stitching up to 9 moments from the window (default false)." }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "get_timeline",
-            "description": "Returns a chronological interleaved timeline of recent screen/app transitions and diarized transcript turns from Dashcam memory, with optional absolute time bounds and app/domain filters.",
+            "description": "Returns a chronological interleaved timeline of recent screen/app transitions and diarized transcript turns from Dashcam memory, with optional absolute time bounds, app/domain filters, and opt-in voice/Auto-next event correlation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1822,11 +2030,12 @@ fn mcp_tool_definitions() -> Value {
                     "endTime": { "type": ["string", "integer"], "description": "Optional end of time window (RFC3339 timestamp or Unix epoch ms)." },
                     "appName": { "type": "string", "description": "Optional case-insensitive app or window title filter." },
                     "domain": { "type": "string", "description": "Optional URL/domain substring filter." },
+                    "includeVoiceEvents": { "type": "boolean", "description": "Also interleave recent Dev Flight Recorder voice/Smart Turn/Auto-next/flag events in chronological order (default false)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "get_transcript_window",
             "description": "Returns diarized spoken transcript segments from Dashcam memory within a recent time window, optionally filtered by speaker.",
             "inputSchema": {
@@ -1837,8 +2046,8 @@ fn mcp_tool_definitions() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "get_snapshot_frame",
             "description": "Returns metadata and optionally the full-resolution keyframe image for a specific non-redacted Dashcam snapshot ID or hot UI moment ID returned by get_recent_moments, search_memory, or get_timeline.",
             "inputSchema": {
@@ -1849,16 +2058,64 @@ fn mcp_tool_definitions() -> Value {
                     "includeImage": { "type": "boolean", "description": "Include base64 image block if the keyframe is in RAM or on disk (default true)." }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "get_dashcam_status",
             "description": "Returns current Dashcam health, pause/recording state, in-RAM hot UI moment ring stats, SQLite snapshot/transcript counts, oldest/newest available memory timestamps, retention tiers, and disk usage.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
             }
-        },
-        {
+        }),
+        json!({
+            "name": "get_runtime_status",
+            "description": "Returns live Bugle runtime configuration and health in one compact call: active STT model/engine, Smart Turn state, VAD threshold, audio/mic mode, Smart Auto-Submit & Switch-to-Submit settings, Auto-next enabled/disabled apps, current focused window + resolved adapter, app version/gitHead, MCP/pipeline latency stats, and optionally persistent multi-day MCP tool usage analytics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "includeMcpAnalyticsDays": { "type": "integer", "minimum": 1, "maximum": 365, "description": "Optional lookback window in days to also include persistent SQLite MCP tool usage analytics (byTool, unusedTools, byClient, byDay)." }
+                }
+            }
+        }),
+        json!({
+            "name": "get_recent_voice_events",
+            "description": "Returns recent chronological voice, dictation, Smart Turn submit, Auto-next (jumped/aborted/undo_jump), flag, and friction-signal events from the local Dev Flight Recorder timeline. Read-only diagnostic tool for root-causing voice/HUD behavior.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "windowSecs": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "Lookback window in seconds (default 300, max 7 days)." },
+                    "sinceTsMs": { "type": "integer", "description": "Optional strict Unix epoch millisecond cursor; only events newer than this timestamp are returned." },
+                    "kind": { "type": "string", "enum": ["all", "utterance", "auto_next", "flag", "signal"], "description": "Optional event kind filter (default all)." },
+                    "query": { "type": "string", "description": "Optional case-insensitive substring filter matched against the JSON event payload." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum number of newest events to return chronologically (default 40)." }
+                }
+            }
+        }),
+        json!({
+            "name": "inspect_voice_bundle",
+            "description": "Drills into a specific Dev Flight Recorder bundle (flag, friction signal, clip, or recent in-RAM dictation episode) by `id` or `episodeId`, returning redacted manifest metadata, pass-by-pass `trace.json` summary (stage timings, Smart Turn evals, rollovers, dropped words), log tail, and WAV paths.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string", "description": "Bundle ID (e.g. 'flag-...', 'sig-...', 'utt-...') or dictation card/episodeId from get_recent_voice_events." },
+                    "maxPasses": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max recent dictation passes to include from trace.json (default 12)." },
+                    "maxLogLines": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Max trailing lines from logs.txt to include (default 60)." }
+                }
+            }
+        }),
+        json!({
+            "name": "get_recent_runtime_logs",
+            "description": "Returns recent redacted backend runtime tracing log lines from the live in-RAM LogRingLayer buffer (up to 600 lines) for diagnosing Auto-next aborts, Smart Turn decisions, Orca CLI stalls, or audio stream issues.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filter": { "type": "string", "description": "Optional case-insensitive substring filter (e.g. 'Auto-next', 'Smart Auto-Submit', 'orca')." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 600, "description": "Maximum number of newest matching lines to return chronologically (default 150)." }
+                }
+            }
+        }),
+        json!({
             "name": "list_work_episodes",
             "description": "Lists recent structured multi-app work episodes (grouped by project and 5-minute idle gaps) from Dashcam memory.",
             "inputSchema": {
@@ -1868,8 +2125,8 @@ fn mcp_tool_definitions() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "get_work_episode",
             "description": "Returns the ordered chronological work events inside a specific work episode ID from list_work_episodes.",
             "inputSchema": {
@@ -1879,8 +2136,8 @@ fn mcp_tool_definitions() -> Value {
                     "episodeId": { "type": "string" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "save_clip",
             "description": "Exports the last N minutes from the Dashcam ring buffer into a permanent saved clip folder (Markdown timeline + referenced keyframes).",
             "inputSchema": {
@@ -1890,8 +2147,8 @@ fn mcp_tool_definitions() -> Value {
                     "lastMinutes": { "type": "integer", "minimum": 1, "maximum": 240 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "list_clips",
             "description": "Lists permanent Dashcam clips saved via save_clip or pinned recording sessions.",
             "inputSchema": {
@@ -1900,8 +2157,8 @@ fn mcp_tool_definitions() -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "read_clip",
             "description": "Reads the Markdown timeline and metadata of a saved Dashcam clip by clipId (from list_clips or save_clip).",
             "inputSchema": {
@@ -1912,8 +2169,30 @@ fn mcp_tool_definitions() -> Value {
                     "maxChars": { "type": "integer", "minimum": 500, "maximum": 50000 }
                 }
             }
+        }),
+    ]);
+    if let Some(arr) = tools.as_array_mut() {
+        for tool in arr {
+            if let Some(obj) = tool.as_object_mut() {
+                if let Some(name) = obj.get("name").and_then(Value::as_str).map(str::to_string) {
+                    obj.insert("annotations".to_string(), mcp_tool_annotations(&name));
+                }
+            }
         }
-    ])
+    }
+    tools
+}
+
+/// Canonical list of all registered MCP tool names (derived directly from `mcp_tool_definitions`).
+pub fn mcp_registered_tool_names() -> Vec<String> {
+    mcp_tool_definitions()
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<Value, Value> {
@@ -2218,6 +2497,38 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }]
             }))
         }
+        "list_hud_cards" => {
+            let source_filter = args
+                .get("source")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 50) as usize;
+            let cards: Vec<HudCard> = state
+                .cards
+                .read()
+                .iter()
+                .filter(|c| {
+                    source_filter
+                        .as_deref()
+                        .is_none_or(|s| c.source.eq_ignore_ascii_case(s))
+                })
+                .take(limit)
+                .cloned()
+                .collect();
+            let payload = json!({
+                "count": cards.len(),
+                "cards": cards,
+            });
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }]
+            }))
+        }
         "push_hud_card" => {
             let title = args
                 .get("title")
@@ -2430,9 +2741,26 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             }
         }
         "list_attention_items" => {
+            let include_history = args
+                .get("includeHistory")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let history_limit = args
+                .get("historyLimit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15)
+                .clamp(1, shared_types::attention::MAX_ATTENTION_HISTORY as u64)
+                as usize;
             let snapshot = state.attention_snapshot();
+            let mut val = serde_json::to_value(&snapshot).unwrap_or_else(|_| json!({}));
+            if include_history {
+                let history = state.attention_queue.read().recent_history(history_limit);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("history".to_string(), json!(history));
+                }
+            }
             Ok(json!({
-                "content": [{ "type": "text", "text": serde_json::to_string(&snapshot).unwrap_or_default() }]
+                "content": [{ "type": "text", "text": serde_json::to_string(&val).unwrap_or_default() }]
             }))
         }
         "resolve_attention_item" => {
@@ -2692,12 +3020,17 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .get("domain")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let include_voice_events = args
+                .get("includeVoiceEvents")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let limit = args
                 .get("limit")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(40)
                 .clamp(1, 200) as usize;
             let store = state.store.clone();
+            let app_filter_voice = app_name.clone();
             let items = tokio::task::spawn_blocking(move || {
                 store.get_timeline_filtered(
                     since_minutes,
@@ -2710,8 +3043,80 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             })
             .await
             .map_err(|e| json!({ "code": -32603, "message": format!("get_timeline join error: {e}") }))?;
+
+            if !include_voice_events {
+                return Ok(json!({
+                    "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "items": items })).unwrap_or_default() }]
+                }));
+            }
+
+            let voice_window_secs = if let Some(s_ms) = start_ms {
+                let now_ms = Utc::now().timestamp_millis();
+                ((now_ms.saturating_sub(s_ms)) / 1000).clamp(60, 604_800) as u64
+            } else {
+                since_minutes
+                    .unwrap_or(30)
+                    .saturating_mul(60)
+                    .clamp(60, 604_800)
+            };
+            let voice_cb = state.on_dev_voice_events.clone();
+            let voice_events = tokio::task::spawn_blocking(move || match voice_cb {
+                Some(cb) => cb(voice_window_secs, None, None, app_filter_voice, limit),
+                None => Vec::new(),
+            })
+            .await
+            .map_err(|e| json!({ "code": -32603, "message": format!("get_timeline voice events join error: {e}") }))?;
+
+            let mut merged: Vec<(i64, Value)> = Vec::with_capacity(items.len() + voice_events.len());
+            for item in items {
+                let ts_ms = match &item {
+                    shared_types::TimelineItem::Screen { timestamp, .. }
+                    | shared_types::TimelineItem::Transcript { timestamp, .. } => {
+                        timestamp.timestamp_millis()
+                    }
+                };
+                if let Ok(v) = serde_json::to_value(item) {
+                    merged.push((ts_ms, v));
+                }
+            }
+            for ev in voice_events {
+                let Some(ts_str) = ev.get("ts").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Ok(ts) = chrono::DateTime::parse_from_rfc3339(ts_str) else {
+                    continue;
+                };
+                let ts_ms = ts.timestamp_millis();
+                if let Some(s_ms) = start_ms {
+                    if ts_ms < s_ms {
+                        continue;
+                    }
+                }
+                if let Some(e_ms) = end_ms {
+                    if ts_ms > e_ms {
+                        continue;
+                    }
+                }
+                let mut wrapped = ev.clone();
+                if let Some(obj) = wrapped.as_object_mut() {
+                    obj.insert("timestamp".to_string(), json!(ts_str));
+                    obj.insert("source".to_string(), json!("dev_recorder"));
+                    if let Some(raw_kind) = obj.get("kind").and_then(Value::as_str).map(str::to_string)
+                    {
+                        obj.insert("voiceKind".to_string(), json!(raw_kind));
+                        obj.insert("kind".to_string(), json!("voice_event"));
+                    }
+                }
+                merged.push((ts_ms, wrapped));
+            }
+            merged.sort_by_key(|(ts, _)| *ts);
+            if merged.len() > limit {
+                let start = merged.len() - limit;
+                merged.drain(0..start);
+            }
+            let merged_items: Vec<Value> = merged.into_iter().map(|(_, v)| v).collect();
             Ok(json!({
-                "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "items": items })).unwrap_or_default() }]
+                "content": [{ "type": "text", "text": serde_json::to_string(&json!({ "items": merged_items })).unwrap_or_default() }]
             }))
         }
         "get_transcript_window" => {
@@ -2828,6 +3233,151 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             .map_err(|e| json!({ "code": -32603, "message": format!("get_dashcam_status join error: {e}") }))?;
             Ok(json!({
                 "content": [{ "type": "text", "text": serde_json::to_string(&status).unwrap_or_default() }]
+            }))
+        }
+        "get_runtime_status" => {
+            let include_analytics_days = args
+                .get("includeMcpAnalyticsDays")
+                .and_then(|v| v.as_u64())
+                .map(|d| (d as u32).clamp(1, 365));
+            let perf = PipelinePerfReport {
+                context_pipeline: context_engine::global_pipeline_perf().snapshot(),
+                mcp: state.mcp_usage.read().clone(),
+            };
+            let runtime_cb = state.on_runtime_status.clone();
+            let store = state.store.clone();
+            let mut runtime = tokio::task::spawn_blocking(move || match runtime_cb {
+                Some(cb) => cb(),
+                None => json!({ "available": false }),
+            })
+            .await
+            .map_err(|e| json!({ "code": -32603, "message": format!("get_runtime_status join error: {e}") }))?;
+            if let Some(obj) = runtime.as_object_mut() {
+                obj.insert(
+                    "perf".to_string(),
+                    serde_json::to_value(&perf).unwrap_or_else(|_| json!({})),
+                );
+                if let Some(days) = include_analytics_days {
+                    let registered = mcp_registered_tool_names();
+                    let analytics = tokio::task::spawn_blocking(move || {
+                        store.query_mcp_tool_usage_analytics(days, &registered)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                    if let Some(summary) = analytics {
+                        obj.insert(
+                            "mcpAnalytics".to_string(),
+                            serde_json::to_value(&summary).unwrap_or_else(|_| json!({})),
+                        );
+                    }
+                }
+            }
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&runtime).unwrap_or_default() }]
+            }))
+        }
+        "get_recent_voice_events" => {
+            let window_secs = args
+                .get("windowSecs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(300)
+                .clamp(1, 604_800);
+            let since_ts_ms = args.get("sinceTsMs").and_then(|v| v.as_i64());
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+                .map(ToString::to_string);
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(40)
+                .clamp(1, 200) as usize;
+            let cb = state.on_dev_voice_events.clone();
+            let events = tokio::task::spawn_blocking(move || match cb {
+                Some(cb) => cb(window_secs, since_ts_ms, kind, query, limit),
+                None => Vec::new(),
+            })
+            .await
+            .map_err(|e| json!({ "code": -32603, "message": format!("get_recent_voice_events join error: {e}") }))?;
+            let newest_ts_ms = events
+                .last()
+                .and_then(|e| e.get("ts").and_then(Value::as_str))
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp_millis());
+            let payload = json!({
+                "windowSecs": window_secs,
+                "sinceTsMs": since_ts_ms,
+                "newestTsMs": newest_ts_ms,
+                "count": events.len(),
+                "events": events,
+            });
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }]
+            }))
+        }
+        "inspect_voice_bundle" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| json!({ "code": -32602, "message": "missing id" }))?
+                .to_string();
+            let max_passes = args
+                .get("maxPasses")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(12)
+                .clamp(1, 50) as usize;
+            let max_log_lines = args
+                .get("maxLogLines")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60)
+                .clamp(1, 300) as usize;
+            let cb = state.on_dev_voice_bundle.clone();
+            let bundle = tokio::task::spawn_blocking(move || match cb {
+                Some(cb) => cb(id, max_passes, max_log_lines),
+                None => None,
+            })
+            .await
+            .map_err(|e| json!({ "code": -32603, "message": format!("inspect_voice_bundle join error: {e}") }))?;
+            match bundle {
+                Some(found) => Ok(json!({
+                    "content": [{ "type": "text", "text": serde_json::to_string(&found).unwrap_or_default() }]
+                })),
+                None => Err(json!({ "code": -32602, "message": "voice bundle not found" })),
+            }
+        }
+        "get_recent_runtime_logs" => {
+            let filter = args
+                .get("filter")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(150)
+                .clamp(1, 600) as usize;
+            let lines = match state.on_dev_runtime_logs.as_ref() {
+                Some(cb) => cb(filter, limit),
+                None => Vec::new(),
+            };
+            let payload = json!({
+                "count": lines.len(),
+                "lines": lines,
+            });
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }]
             }))
         }
         "list_work_episodes" => {
@@ -3329,7 +3879,7 @@ mod tests {
                 .pointer("/result/tools")
                 .and_then(|v| v.as_array())
                 .map(|a| a.len()),
-            Some(21)
+            Some(26)
         );
 
         let res_read: Value = client
@@ -4357,6 +4907,454 @@ mod tests {
             .unwrap();
         assert_eq!(resolve_resp.status(), StatusCode::OK);
         assert_eq!(state.attention_snapshot().total_count, 0);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_dev_voice_events_and_runtime_logs_tools_filter_and_return_payloads() {
+        let store = Arc::new(ContextStore::default());
+        let cards = Arc::new(RwLock::new(vec![
+            HudCard::new(
+                "Live Dictation",
+                Some("Streaming".to_string()),
+                "hello",
+                "live-dictation",
+                HudCardStatus::Done,
+            ),
+            HudCard::new(
+                "Ask HUD",
+                None,
+                "answer",
+                "ask-hud",
+                HudCardStatus::Done,
+            ),
+        ]));
+        let (tx, _rx) = broadcast::channel(16);
+
+        let now_iso = Utc::now().to_rfc3339();
+        let now_iso_cb = now_iso.clone();
+        let voice_cb: DevVoiceEventsCallback =
+            Arc::new(move |window_secs, since_ts_ms, kind, query, limit| {
+                let all = vec![
+                    json!({
+                        "ts": now_iso_cb,
+                        "kind": "utterance",
+                        "episodeId": "ep-1",
+                        "submitTrigger": "timed_countdown",
+                        "turnScore": 0.91,
+                        "typedText": "run cargo test",
+                        "windowSecsSeen": window_secs,
+                    }),
+                    json!({
+                        "ts": now_iso_cb,
+                        "kind": "auto_next",
+                        "outcome": "aborted",
+                        "episodeId": "ep-1",
+                        "abortReason": "user_speaking_or_dictating",
+                        "pruneMs": 450,
+                    }),
+                ];
+                let mut filtered: Vec<serde_json::Value> = all
+                    .into_iter()
+                    .filter(|ev| {
+                        since_ts_ms.is_none_or(|cursor| {
+                            ev.get("ts")
+                                .and_then(Value::as_str)
+                                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                                .is_some_and(|dt| dt.timestamp_millis() > cursor)
+                        })
+                    })
+                    .filter(|ev| {
+                        kind.as_deref()
+                            .is_none_or(|k| ev.get("kind").and_then(|v| v.as_str()) == Some(k))
+                    })
+                    .filter(|ev| {
+                        query.as_deref().is_none_or(|q| {
+                            ev.to_string()
+                                .to_ascii_lowercase()
+                                .contains(&q.to_ascii_lowercase())
+                        })
+                    })
+                    .collect();
+                if filtered.len() > limit {
+                    filtered.drain(0..filtered.len() - limit);
+                }
+                filtered
+            });
+
+        let bundle_cb: DevVoiceBundleCallback = Arc::new(|id, max_passes, max_logs| {
+            (id == "ep-1").then(|| {
+                json!({
+                    "bundleKind": "ram_repro",
+                    "id": id,
+                    "maxPasses": max_passes,
+                    "maxLogLines": max_logs,
+                    "traceSummary": { "passCount": 3, "droppedWords": [] }
+                })
+            })
+        });
+
+        let logs_cb: DevRuntimeLogsCallback = Arc::new(|filter, limit| {
+            let all = vec![
+                "2026-12-29 INFO Smart Auto-Submit firing score=0.91".to_string(),
+                "2026-12-29 INFO Auto-next aborted right before focus jump".to_string(),
+                "2026-12-29 DEBUG unrelated heartbeat".to_string(),
+            ];
+            let mut filtered: Vec<String> = all
+                .into_iter()
+                .filter(|line| {
+                    filter.as_deref().is_none_or(|f| {
+                        line.to_ascii_lowercase()
+                            .contains(&f.to_ascii_lowercase())
+                    })
+                })
+                .collect();
+            if filtered.len() > limit {
+                filtered.drain(0..filtered.len() - limit);
+            }
+            filtered
+        });
+
+        let status_cb: RuntimeStatusCallback = Arc::new(|| {
+            json!({
+                "stt": { "model": "parakeet-tdt-0.6b-v2", "vadThreshold": 0.025 },
+                "autoNext": { "enabledForFocusedApp": true }
+            })
+        });
+
+        let state = BusServerState::new("secret-token".into(), store, cards, tx, None)
+            .with_dev_telemetry_callbacks(voice_cb, bundle_cb, logs_cb, status_cb);
+
+        let (addr, handle) = start_local_server(0, state).await.expect("start server");
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Every advertised tool has complete MCP annotations, and all new diagnostic tools appear.
+        let list_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        for tool in tools {
+            let ann = tool
+                .get("annotations")
+                .expect("every MCP tool must include annotations");
+            assert!(ann.get("readOnlyHint").and_then(Value::as_bool).is_some());
+            assert!(ann.get("destructiveHint").and_then(Value::as_bool).is_some());
+            assert!(ann.get("idempotentHint").and_then(Value::as_bool).is_some());
+            assert!(ann.get("openWorldHint").and_then(Value::as_bool).is_some());
+        }
+        let find_tool = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+                .expect(name)
+        };
+        assert_eq!(find_tool("get_runtime_status")["annotations"]["readOnlyHint"], true);
+        assert_eq!(find_tool("inspect_voice_bundle")["annotations"]["readOnlyHint"], true);
+        assert_eq!(find_tool("list_hud_cards")["annotations"]["readOnlyHint"], true);
+        assert_eq!(find_tool("push_hud_card")["annotations"]["readOnlyHint"], false);
+
+        // 2. `get_recent_voice_events` filters by kind and returns newestTsMs cursor.
+        let voice_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_recent_voice_events",
+                    "arguments": { "windowSecs": 600, "kind": "auto_next", "limit": 10 }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let voice_text = voice_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let voice_body: serde_json::Value = serde_json::from_str(voice_text).unwrap();
+        assert_eq!(voice_body["windowSecs"], 600);
+        assert_eq!(voice_body["count"], 1);
+        assert!(voice_body["newestTsMs"].as_i64().is_some());
+        assert_eq!(voice_body["events"][0]["outcome"], "aborted");
+
+        // 3. `get_recent_runtime_logs` filters by substring and returns matching lines.
+        let logs_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_recent_runtime_logs",
+                    "arguments": { "filter": "Auto-next", "limit": 50 }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let logs_text = logs_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let logs_body: serde_json::Value = serde_json::from_str(logs_text).unwrap();
+        assert_eq!(logs_body["count"], 1);
+
+        // 4. `get_runtime_status` merges live desktop status with `perf`.
+        let status_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "get_runtime_status", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let status_body: serde_json::Value =
+            serde_json::from_str(status_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(status_body["stt"]["model"], "parakeet-tdt-0.6b-v2");
+        assert!(status_body["perf"]["mcp"]["totalCalls"].as_u64().is_some());
+
+        // 5. `inspect_voice_bundle` returns trace summary for matching ID.
+        let bundle_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "inspect_voice_bundle", "arguments": { "id": "ep-1" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bundle_body: serde_json::Value =
+            serde_json::from_str(bundle_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(bundle_body["bundleKind"], "ram_repro");
+        assert_eq!(bundle_body["traceSummary"]["passCount"], 3);
+
+        // 6. `list_hud_cards` filters by source.
+        let cards_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "list_hud_cards", "arguments": { "source": "live-dictation" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cards_body: serde_json::Value =
+            serde_json::from_str(cards_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(cards_body["count"], 1);
+        assert_eq!(cards_body["cards"][0]["source"], "live-dictation");
+
+        // 7. `list_attention_items(includeHistory: true)` returns queue transition history.
+        let _ = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "push_attention_item",
+                    "arguments": { "dedupeKey": "orca:test", "appName": "Orca", "title": "test", "preview": "approve?" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let _ = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": { "name": "resolve_attention_item", "arguments": { "id": "orca:test" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let att_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_attention_items",
+                    "arguments": { "includeHistory": true, "historyLimit": 10 }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let att_body: serde_json::Value =
+            serde_json::from_str(att_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(att_body["totalCount"], 0);
+        let hist = att_body["history"].as_array().unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0]["action"], "resolved");
+        assert_eq!(hist[1]["action"], "enqueued");
+
+        // 8. `get_timeline(includeVoiceEvents: true)` interleaves dev_recorder events.
+        let tl_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_timeline",
+                    "arguments": { "sinceMinutes": 10, "includeVoiceEvents": true, "limit": 20 }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tl_body: serde_json::Value =
+            serde_json::from_str(tl_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let tl_items = tl_body["items"].as_array().unwrap();
+        assert!(tl_items.iter().any(|i| i["kind"] == "voice_event" && i["voiceKind"] == "auto_next"));
+
+        // 9. Failed MCP tool call + `x-bugle-mcp-client` header attribution are recorded in both
+        //    in-memory `McpUsageStats` and persistent SQLite `/api/mcp/analytics` & `get_runtime_status`.
+        let err_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .header("x-bugle-mcp-client", "antigravity-cli")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "nonexistent_tool",
+                    "arguments": {}
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(err_resp["error"].is_object());
+
+        // Give the background SQLite insert task a brief moment to flush.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let stats_resp: McpUsageStats = client
+            .get(format!("{base}/api/mcp/stats"))
+            .bearer_auth("secret-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(stats_resp.error_calls >= 1);
+        assert!(stats_resp
+            .connected_clients
+            .iter()
+            .any(|c| c == "antigravity-cli"));
+        assert_eq!(
+            stats_resp
+                .tool_latencies
+                .get("nonexistent_tool")
+                .map(|s| s.error_calls),
+            Some(1)
+        );
+
+        let analytics_resp: context_engine::McpToolUsageAnalyticsSummary = client
+            .get(format!("{base}/api/mcp/analytics?days=30"))
+            .bearer_auth("secret-token")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(analytics_resp.total_calls >= 8);
+        assert_eq!(analytics_resp.error_calls, 1);
+        assert_eq!(
+            analytics_resp.registered_tool_count,
+            mcp_registered_tool_names().len()
+        );
+        assert!(analytics_resp
+            .by_client
+            .iter()
+            .any(|c| c.client_name == "antigravity-cli" && c.error_calls >= 1));
+        assert!(analytics_resp
+            .unused_tools
+            .iter()
+            .any(|t| t == "save_clip"));
+
+        let rt_analytics_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_runtime_status",
+                    "arguments": { "includeMcpAnalyticsDays": 7 }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rt_analytics_body: serde_json::Value = serde_json::from_str(
+            rt_analytics_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rt_analytics_body["mcpAnalytics"]["sinceDays"], 7);
+        assert!(rt_analytics_body["mcpAnalytics"]["totalCalls"].as_u64().unwrap() >= 8);
 
         handle.abort();
     }

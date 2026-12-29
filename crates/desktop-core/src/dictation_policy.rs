@@ -359,6 +359,26 @@ pub fn user_interacted_after_injection(
     idle_secs.is_some_and(|idle| idle + 0.25 < elapsed_since_inject_secs)
 }
 
+/// Computes effective human keyboard/mouse idle seconds for Smart Turn context scoring,
+/// discounting OS HID idle-clock resets caused by Bugle's own synthetic `CGEventPost`
+/// keystroke injection.
+///
+/// When Bugle recently injected dictation text and no real human input occurred after that
+/// injection settled (`!user_interacted_after_injection`), macOS's `kCGEventKeyDown` idle timer
+/// only reflects Bugle's own typing — so we floor the idle signal at `2.0s` (hands-free). If
+/// real human typing/clicking occurred after injection (or no injection occurred), returns raw
+/// `os_idle_secs`.
+pub fn effective_human_idle_secs(
+    elapsed_since_inject_secs: Option<f64>,
+    os_idle_secs: Option<f64>,
+) -> f32 {
+    let raw = os_idle_secs.unwrap_or(2.0) as f32;
+    match elapsed_since_inject_secs {
+        Some(elapsed) if !user_interacted_after_injection(elapsed, os_idle_secs) => raw.max(2.0),
+        _ => raw,
+    }
+}
+
 /// Returns `true` only while the user is *actively* typing/clicking during or right around the
 /// just-completed Whisper pass. Once the user pauses (>= 400 ms idle and before this pass started),
 /// live streaming locks the pre-edit prefix and resumes 0-backspace appending instead of freezing.
@@ -403,6 +423,93 @@ pub const MID_SESSION_VOICE_LOCK_MIN_VOICED_SAMPLES: usize = 16_000;
 /// Margin below the owner threshold that triggers an immediate mid-session Voice Lock reject
 /// on tiny unestablished openers (`<= 2` typed words, e.g. `"Huh?"`).
 pub const MID_SESSION_VOICE_LOCK_HARD_REJECT_MARGIN: f32 = 0.10;
+
+/// Hysteresis margin applied to mid-session Owner Voice Lock once the owner has already
+/// authenticated and dictated an established multi-word utterance (`typed_words > 2`).
+/// Keeps entry gating strict (`threshold`, default 0.38) while preventing normal mid-sentence
+/// prosody/distance drift (`0.26–0.37` with no active media rival) from freezing Whisper or
+/// aborting an active owner prompt mid-sentence.
+pub const MID_SESSION_ESTABLISHED_HYSTERESIS_MARGIN: f32 = 0.12;
+
+/// Modest entry-threshold hysteresis margin applied to short follow-up utterances spoken within
+/// [`RECENT_OWNER_CONTINUITY_WINDOW_SECS`] of a full-threshold owner verification when no system
+/// audio playback is active (e.g. a quiet 2–3 word continuation immediately after an utterance).
+/// Because only full-threshold (`>= threshold`) verifications refresh the continuity timestamp,
+/// this window cannot be bootstrapped or drifted by a non-owner voice.
+pub const RECENT_OWNER_HYSTERESIS_MARGIN: f32 = 0.08;
+
+/// Duration (seconds) after a full-threshold owner verification during which short quiet
+/// follow-ups in a quiet room receive [`RECENT_OWNER_HYSTERESIS_MARGIN`] entry hysteresis.
+pub const RECENT_OWNER_CONTINUITY_WINDOW_SECS: f64 = 20.0;
+
+/// Computes the effective mid-session Owner Voice Lock threshold with state-machine hysteresis.
+///
+/// - Tiny unestablished openers (`typed_words <= 2`, e.g. `"Huh?"`) keep the full strict
+///   `threshold` so accidental room-chatter wakes are rejected and auto-cleared immediately.
+/// - Established multi-word owner utterances (`typed_words > 2`) apply
+///   [`MID_SESSION_ESTABLISHED_HYSTERESIS_MARGIN`] (clamped `>= 0.20`) so soft trailing words
+///   never freeze transcription or kill an active prompt, while strong media rivals (`>= 0.42`)
+///   and genuine non-owner voices (`< threshold - 0.12`) are still rejected cleanly.
+pub fn mid_session_voice_lock_threshold(threshold: f32, typed_words: usize) -> f32 {
+    let clamped = if threshold.is_finite() {
+        threshold.clamp(0.20, 0.85)
+    } else {
+        0.38
+    };
+    if typed_words > 2 {
+        (clamped - MID_SESSION_ESTABLISHED_HYSTERESIS_MARGIN).max(0.20)
+    } else {
+        clamped
+    }
+}
+
+/// Computes the effective entry Owner Voice Lock threshold (standby wake and pre-Whisper live
+/// check), applying bounded continuity hysteresis for short quiet follow-ups spoken within
+/// [`RECENT_OWNER_CONTINUITY_WINDOW_SECS`] of a full-threshold owner verification in a quiet room.
+pub fn effective_entry_voice_lock_threshold(
+    threshold: f32,
+    secs_since_owner_verified: Option<f64>,
+    system_audio_active: bool,
+) -> f32 {
+    let clamped = if threshold.is_finite() {
+        threshold.clamp(0.20, 0.85)
+    } else {
+        0.38
+    };
+    if !system_audio_active
+        && secs_since_owner_verified
+            .is_some_and(|s| s.is_finite() && (0.0..=RECENT_OWNER_CONTINUITY_WINDOW_SECS).contains(&s))
+    {
+        (clamped - RECENT_OWNER_HYSTERESIS_MARGIN).max(0.24)
+    } else {
+        clamped
+    }
+}
+
+/// Computes the trailing sample window length for a mid-session Owner Voice Lock probe.
+///
+/// - On the initial probe (`consecutive_rejects == 0`), uses up to `max_probe_samples` (3.0 s)
+///   for clean CAM++ speaker statistics.
+/// - On a confirmation probe (`consecutive_rejects >= 1`), caps the probe to the newly elapsed
+///   samples since `last_checked_sample` (floored at `MID_SESSION_VOICE_LOCK_MIN_WINDOW_SAMPLES`),
+///   preventing a 3.0 s probe from overlapping 1.0 s of the same soft audio that failed probe 1.
+pub fn mid_session_voice_lock_probe_len(
+    pcm_window_len: usize,
+    sample_count: usize,
+    last_checked_sample: usize,
+    consecutive_rejects: u8,
+    max_probe_samples: usize,
+) -> usize {
+    if consecutive_rejects == 0 {
+        pcm_window_len.min(max_probe_samples)
+    } else {
+        let fresh = sample_count
+            .saturating_sub(last_checked_sample)
+            .max(MID_SESSION_VOICE_LOCK_MIN_WINDOW_SAMPLES)
+            .min(max_probe_samples);
+        pcm_window_len.min(fresh)
+    }
+}
 
 /// Margin below the owner threshold required for a *single* Owner Voice Lock rejection (with no
 /// active media rival) to arm the 18 s `room_conversation_cooldown` blackout. Borderline single
@@ -485,6 +592,33 @@ pub fn should_hard_reject_mid_session_voice_lock(
 pub fn should_auto_clear_short_accidental_prefix_on_voice_lock(typed_text: &str) -> bool {
     let words = typed_text.split_whitespace().count();
     words > 0 && words <= 2
+}
+
+/// Returns whether a post-pass trailing spoken submit keyword may fire immediately without
+/// waiting for the pending quiet-tail confirmation (`arm_pending_*_keyword`).
+///
+/// Immediate firing is only safe when EITHER:
+/// - `was_pause_polish` is `true` (streaming already parked after >= 800 ms of verified silence), OR
+/// - BOTH the trailing 250 ms RMS is below `speech_gate` AND incremental Silero VAD confirms at
+///   least `quiet_tail_samples` of silence have elapsed since `last_speech_sample`.
+///
+/// Requiring Silero VAD silence prevents soft-spoken / far-field continuous speech (where 250 ms
+/// RMS briefly dips below `0.015` while Silero VAD is still active) from bypassing the pending
+/// keyword confirmation gate and firing Enter mid-sentence.
+pub fn is_post_pass_keyword_tail_quiet(
+    was_pause_polish: bool,
+    tail_rms: Option<f32>,
+    speech_gate: f32,
+    sample_count: usize,
+    last_speech_sample: usize,
+    quiet_tail_samples: usize,
+) -> bool {
+    if was_pause_polish {
+        return true;
+    }
+    let rms_quiet = tail_rms.is_some_and(|rms| rms.is_finite() && rms < speech_gate);
+    let vad_quiet = sample_count.saturating_sub(last_speech_sample) >= quiet_tail_samples;
+    rms_quiet && vad_quiet
 }
 
 /// Chooses the sample start for capturing an utterance's repro / flight-recorder / voice-dataset
@@ -757,6 +891,17 @@ mod tests {
         // clears so live streaming resumes instead of permanently deadlocking!
         assert!(user_interacted_after_injection(2.00, Some(0.90)));
         assert!(!is_active_user_input_during_pass(true, Some(0.90), 0.15));
+
+        // Synthetic keystroke injection resets macOS `HIDSystemState`, so without real human
+        // input after injection, `effective_human_idle_secs` floors at 2.0s instead of poisoning
+        // Smart Turn's `context_score` (flag-20261229-163429).
+        assert_eq!(effective_human_idle_secs(Some(0.45), Some(0.45)), 2.0);
+        assert_eq!(effective_human_idle_secs(Some(0.70), Some(0.68)), 2.0);
+        assert_eq!(effective_human_idle_secs(Some(5.00), Some(5.00)), 5.0);
+        // Real human typing/clicking after injection still surfaces raw low idle time.
+        assert!((effective_human_idle_secs(Some(0.80), Some(0.05)) - 0.05).abs() < 1e-5);
+        // Without synthetic injection (e.g. Ask HUD), raw OS idle time is preserved verbatim.
+        assert!((effective_human_idle_secs(None, Some(0.30)) - 0.30).abs() < 1e-5);
     }
 
     #[test]
@@ -896,6 +1041,122 @@ mod tests {
         assert!(!should_auto_clear_short_accidental_prefix_on_voice_lock(""));
         assert!(!should_auto_clear_short_accidental_prefix_on_voice_lock(
             "Please refactor the auth module"
+        ));
+
+        // Mid-session hysteresis: tiny openers (<=2 words) keep the strict entry threshold (0.38),
+        // while established multi-word prompts (>2 words, e.g. 16 words in flag-20261229-153631
+        // scoring 0.320 or 33 words scoring 0.268) stay in session down to 0.26 instead of
+        // freezing Whisper or aborting mid-sentence.
+        assert!((mid_session_voice_lock_threshold(0.38, 1) - 0.38).abs() < 1e-6);
+        assert!((mid_session_voice_lock_threshold(0.38, 2) - 0.38).abs() < 1e-6);
+        assert!((mid_session_voice_lock_threshold(0.38, 3) - 0.26).abs() < 1e-6);
+        assert!((mid_session_voice_lock_threshold(0.38, 16) - 0.26).abs() < 1e-6);
+        assert!((mid_session_voice_lock_threshold(0.25, 10) - 0.20).abs() < 1e-6);
+        assert!((mid_session_voice_lock_threshold(f32::NAN, 10) - 0.26).abs() < 1e-6);
+
+        // Confirmation probe (rejects >= 1) isolates the newly elapsed 2.0 s audio instead of
+        // overlapping 1.0 s of the 3.0 s window that failed probe 1.
+        assert_eq!(
+            mid_session_voice_lock_probe_len(80_000, 96_000, 64_000, 0, 48_000),
+            48_000
+        );
+        assert_eq!(
+            mid_session_voice_lock_probe_len(80_000, 96_000, 64_000, 1, 48_000),
+            32_000
+        );
+        assert_eq!(
+            mid_session_voice_lock_probe_len(20_000, 96_000, 64_000, 1, 48_000),
+            20_000
+        );
+    }
+
+    #[test]
+    fn entry_voice_lock_continuity_hysteresis_protects_quiet_followups_and_guards_cold_or_media() {
+        // Cold room wake (no recent full-threshold verification) stays at strict 0.38.
+        assert!((effective_entry_voice_lock_threshold(0.38, None, false) - 0.38).abs() < 1e-6);
+        // Expired continuity window (> 20 s) returns to strict 0.38.
+        assert!(
+            (effective_entry_voice_lock_threshold(0.38, Some(25.0), false) - 0.38).abs() < 1e-6
+        );
+        // Quiet follow-up within 20 s of full-threshold verification relaxes 0.38 -> 0.30
+        // (catches quiet 3-word follow-ups like 0.304 / 0.313 while still rejecting non-owners).
+        assert!(
+            (effective_entry_voice_lock_threshold(0.38, Some(8.0), false) - 0.30).abs() < 1e-6
+        );
+        // Active system audio / YouTube / call disables continuity relaxation completely.
+        assert!((effective_entry_voice_lock_threshold(0.38, Some(3.0), true) - 0.38).abs() < 1e-6);
+        // Non-finite or negative elapsed times never relax the threshold.
+        assert!(
+            (effective_entry_voice_lock_threshold(0.38, Some(f64::NAN), false) - 0.38).abs() < 1e-6
+        );
+        assert!(
+            (effective_entry_voice_lock_threshold(0.38, Some(-1.0), false) - 0.38).abs() < 1e-6
+        );
+    }
+
+    #[test]
+    fn post_pass_keyword_tail_quiet_requires_vad_silence_for_soft_continuous_speech() {
+        let gate = 0.015;
+        let quiet_samples = 4_000;
+
+        // Soft-spoken continuous speech (e.g. "not slow submit" at rms=0.0123 < 0.015 while
+        // Silero VAD still detects active speech near sample_count) MUST NOT bypass pending
+        // keyword confirmation.
+        assert!(!is_post_pass_keyword_tail_quiet(
+            false,
+            Some(0.0123),
+            gate,
+            115_000,
+            114_400,
+            quiet_samples,
+        ));
+
+        // Active loud tail with stale last_speech_sample also stays armed, not immediate.
+        assert!(!is_post_pass_keyword_tail_quiet(
+            false,
+            Some(0.025),
+            gate,
+            115_000,
+            100_000,
+            quiet_samples,
+        ));
+
+        // Missing or NaN tail RMS stays armed unless pause-polish already confirmed >=800 ms idle.
+        assert!(!is_post_pass_keyword_tail_quiet(
+            false,
+            None,
+            gate,
+            115_000,
+            100_000,
+            quiet_samples,
+        ));
+        assert!(!is_post_pass_keyword_tail_quiet(
+            false,
+            Some(f32::NAN),
+            gate,
+            115_000,
+            100_000,
+            quiet_samples,
+        ));
+
+        // Genuine quiet tail: both RMS < gate AND >= 250 ms elapsed since last_speech_sample.
+        assert!(is_post_pass_keyword_tail_quiet(
+            false,
+            Some(0.004),
+            gate,
+            115_000,
+            111_000,
+            quiet_samples,
+        ));
+
+        // Pause-polish passes already proved >= 800 ms of silence before running.
+        assert!(is_post_pass_keyword_tail_quiet(
+            true,
+            None,
+            gate,
+            115_000,
+            115_000,
+            quiet_samples,
         ));
     }
 

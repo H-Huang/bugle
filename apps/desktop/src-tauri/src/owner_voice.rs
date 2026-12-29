@@ -525,6 +525,7 @@ pub async fn clear_owner_voiceprint(
             .clear_owner()
             .map_err(|e| format!("Failed to clear owner voiceprint: {e}"))?;
         *st_del.owner_voiceprint.write() = None;
+        st_del.clear_owner_verified();
         Ok::<(), String>(())
     })
     .await

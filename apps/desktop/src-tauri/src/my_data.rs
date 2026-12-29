@@ -753,6 +753,43 @@ pub async fn query_my_data_db_table(
                     .collect();
                 (counts.shortcut_usage_events, rows)
             }
+            "mcp_tool_events" => {
+                let items = st
+                    .store
+                    .list_mcp_tool_events(q, limit)
+                    .map_err(|e| format!("failed to query mcp_tool_events: {e}"))?;
+                let rows = items
+                    .into_iter()
+                    .map(|row| {
+                        let mut meta = vec![
+                            format!("{:.1} ms", row.duration_ms),
+                            format!("{} B", row.payload_bytes),
+                        ];
+                        if let Some(ref client) = row.client_name {
+                            meta.push(client.clone());
+                        }
+                        if let Some(code) = row.error_code {
+                            meta.push(format!("err {code}"));
+                        }
+                        let raw_json = serde_json::to_value(&row).unwrap_or(serde_json::Value::Null);
+                        MyDataTableRow {
+                            id: row.id,
+                            ts_ms: row.ts_ms,
+                            primary_label: row.tool_name.clone(),
+                            badge: if row.ok { "ok".to_string() } else { "error".to_string() },
+                            status: None,
+                            summary: format!(
+                                "{} ({:.1} ms, {} B)",
+                                row.tool_name, row.duration_ms, row.payload_bytes
+                            ),
+                            meta,
+                            artifact_path: None,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.mcp_tool_events, rows)
+            }
             "snapshots" => {
                 let items = st.store.list_snapshots(limit.max(80));
                 let rows = items

@@ -44,6 +44,7 @@ async fn main() -> Result<()> {
     let endpoint = format!("http://127.0.0.1:{port}/mcp");
 
     let mut token = load_mcp_token();
+    let mut client_name: Option<String> = None;
 
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
@@ -78,25 +79,39 @@ async fn main() -> Result<()> {
             token = load_mcp_token();
         }
 
+        if parsed.get("method").and_then(Value::as_str) == Some("initialize") {
+            if let Some(name) = parsed
+                .pointer("/params/clientInfo/name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                client_name = Some(name.chars().take(64).collect());
+            }
+        }
+
         let is_notification = parsed.is_object() && parsed.get("id").is_none();
         let req_id = parsed.get("id").cloned().unwrap_or(Value::Null);
 
-        let send_once = |tok: &Option<String>| {
+        let send_once = |tok: &Option<String>, client_hdr: &Option<String>| {
             let mut req = client.post(&endpoint).json(&parsed);
             if let Some(ref t) = tok {
                 req = req.bearer_auth(t);
             }
+            if let Some(ref c) = client_hdr {
+                req = req.header("x-bugle-mcp-client", c);
+            }
             req.send()
         };
 
-        let mut resp_res = send_once(&token).await;
+        let mut resp_res = send_once(&token, &client_name).await;
         // If HUD rotated or created mcp-token after proxy startup, reload and retry once on 401.
         if let Ok(ref resp) = resp_res {
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
                 let refreshed = load_mcp_token();
                 if refreshed != token && refreshed.is_some() {
                     token = refreshed;
-                    resp_res = send_once(&token).await;
+                    resp_res = send_once(&token, &client_name).await;
                 }
             }
         }

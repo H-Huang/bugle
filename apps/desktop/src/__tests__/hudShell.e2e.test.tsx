@@ -940,4 +940,138 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
     fireEvent.keyDown(window, { altKey: true, code: "KeyB", key: "∫" });
     expect(await screen.findByTestId("dashcam-save-popover")).toBeInTheDocument();
   });
+
+  it("keeps collapsed dictation strip aligned to exact 2-line height, hides native scrollbar, omits redundant dots, and deduplicates post-submit thumbs", async () => {
+    const user = userEvent.setup({ delay: null });
+    mockApi.getBootstrapState.mockResolvedValueOnce(
+      createBootstrap({
+        callActive: false,
+        alwaysOnVoice: {
+          enabled: true,
+          muted: false,
+          armed: true,
+          active: false,
+          reason: "Armed · Orca",
+        },
+      })
+    );
+
+    render(<App />);
+    await screen.findByTestId("rail-voice-type-btn");
+
+    // Collapse HUD into compact pill
+    await user.click(screen.getByRole("button", { name: /Collapse HUD/i }));
+
+    // Active live dictation in collapsed HUD
+    act(() => {
+      emitHudEvent({
+        type: "voiceStateChanged",
+        data: { state: "listening", level: 0.4, message: "Listening…" },
+      });
+      emitHudEvent({
+        type: "cardUpserted",
+        data: {
+          id: "dict-compact-1",
+          title: "Dictation",
+          subtitle: "Typed into Orca",
+          markdown:
+            "screen, like if they so choose, then they are able to do like a grayed out non-English",
+          source: "live-dictation",
+          status: "streaming",
+          createdAt: isoAt(-1_000),
+          updatedAt: isoAt(0),
+          actions: [],
+          metadata: {
+            appName: "Orca",
+            targetMode: "focusedAppPaste",
+          },
+        },
+      });
+    });
+
+    const dictationStrip = await screen.findByTestId("compact-dictation-strip");
+    expect(dictationStrip).toHaveClass("h-[52px]");
+
+    const dictationText = screen.getByTestId("compact-dictation-text");
+    expect(dictationText).toHaveClass(
+      "hud-scroll-hidden",
+      "max-h-[36px]",
+      "leading-[18px]"
+    );
+
+    // Compact dictation strip shows Thumbs down + Stop, without redundant AudioLevelBars
+    expect(
+      dictationStrip.querySelector('[title="Live microphone input"]')
+    ).toBeNull();
+    expect(
+      dictationStrip.querySelector('button[title="Stop dictation"]')
+    ).not.toBeNull();
+    expect(
+      screen.getByRole("button", { name: /Thumbs down or edit dictation/i })
+    ).toBeInTheDocument();
+
+    // Header compact mic shows live waveform bars without an overlapping corner pulse dot
+    const compactMicBtn = screen.getByTestId("compact-always-on-mute-btn");
+    expect(
+      compactMicBtn.querySelector('[title="Live microphone input"]')
+    ).not.toBeNull();
+    expect(compactMicBtn.querySelector("span.animate-pulse")).toBeNull();
+
+    // Post-submit: lingering dictation strip + Sent feedback strip appear together
+    act(() => {
+      emitHudEvent({
+        type: "voiceStateChanged",
+        data: { state: "idle", level: 0 },
+      });
+      emitHudEvent({
+        type: "cardUpserted",
+        data: {
+          id: "dict-compact-1",
+          title: "Dictation",
+          subtitle: "Sent to Orca",
+          markdown:
+            "screen, like if they so choose, then they are able to do like a grayed out non-English",
+          source: "live-dictation",
+          status: "done",
+          createdAt: isoAt(-2_000),
+          updatedAt: isoAt(0),
+          actions: [],
+          metadata: {
+            appName: "Orca",
+            targetMode: "focusedAppPaste",
+            autoSendStatus: "sent",
+          },
+        },
+      });
+    });
+
+    const submitStrip = await screen.findByTestId("compact-submit-feedback-strip");
+    expect(submitStrip).toHaveTextContent("Sent");
+    expect(
+      screen.getByRole("button", { name: "Thumbs up submission" })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Thumbs down submission" })
+    ).toBeInTheDocument();
+
+    // Duplicate thumbs buttons inside compact-dictation-strip are suppressed while compact-submit-feedback-strip is visible
+    expect(
+      screen.queryByRole("button", { name: "Thumbs up dictation" })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Thumbs down or edit dictation" })
+    ).not.toBeInTheDocument();
+
+    // Dismissing the post-submit strip restores the single thumbs pair on the lingering dictation strip
+    await user.click(screen.getByRole("button", { name: "Dismiss feedback" }));
+    expect(
+      screen.queryByTestId("compact-submit-feedback-strip")
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Thumbs up dictation" })
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Thumbs down or edit dictation" })
+    ).toBeInTheDocument();
+  });
 });

@@ -56,6 +56,7 @@ import type {
   ResolvedAdapter,
   McpClientStatus,
   McpInstallResult,
+  McpToolUsageAnalyticsSummary,
   McpUsageStats,
   PipelinePerfReport,
   AdaptiveUserProfile,
@@ -675,6 +676,8 @@ export const api = {
   rotateMcpToken: () => invoke<string>("rotate_mcp_token"),
   getMcpClientsStatus: () => invoke<McpClientStatus[]>("get_mcp_clients_status"),
   getMcpUsageStats: () => invoke<McpUsageStats>("get_mcp_usage_stats"),
+  getMcpUsageAnalytics: (days = 30) =>
+    invoke<McpToolUsageAnalyticsSummary>("get_mcp_usage_analytics", { days }),
   getPipelinePerfStats: () =>
     invoke<PipelinePerfReport>("get_pipeline_perf_stats"),
   resetPipelinePerfStats: () => invoke<void>("reset_pipeline_perf_stats"),

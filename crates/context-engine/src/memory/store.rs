@@ -2314,6 +2314,43 @@ impl ContextStore {
         )?)
     }
 
+    pub fn insert_mcp_tool_event(
+        &self,
+        row: &super::dev_telemetry::McpToolEventRow,
+    ) -> anyhow::Result<()> {
+        let conn = self.db.lock();
+        super::dev_telemetry::insert_mcp_tool_event(&conn, row)?;
+        Ok(())
+    }
+
+    pub fn list_mcp_tool_events(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<super::dev_telemetry::McpToolEventRow>> {
+        let conn = self.db.lock();
+        Ok(super::dev_telemetry::list_mcp_tool_events(
+            &conn, query, limit,
+        )?)
+    }
+
+    pub fn query_mcp_tool_usage_analytics(
+        &self,
+        since_days: u32,
+        registered_tools: &[String],
+    ) -> anyhow::Result<super::dev_telemetry::McpToolUsageAnalyticsSummary> {
+        let clamped_days = since_days.clamp(1, 365);
+        let since_ms =
+            Utc::now().timestamp_millis() - i64::from(clamped_days).saturating_mul(86_400_000);
+        let conn = self.db.lock();
+        Ok(super::dev_telemetry::query_mcp_tool_usage_analytics(
+            &conn,
+            since_ms,
+            clamped_days,
+            registered_tools,
+        )?)
+    }
+
     pub fn update_dev_friction_signal_status(
         &self,
         id: &str,
@@ -4266,6 +4303,121 @@ mod tests {
             .prune_dev_telemetry_older_than(90)
             .expect("prune aged telemetry");
         assert_eq!(store.memory_db_table_counts().shortcut_usage_events, 15);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_tool_usage_telemetry_aggregates_frequency_errors_latency_unused_and_prunes() {
+        use super::super::dev_telemetry::McpToolEventRow;
+
+        let dir = std::env::temp_dir().join(format!("hud-mcp-telemetry-{}", Uuid::new_v4()));
+        let store = ContextStore::open_persistent(
+            dir.join("memory.db"),
+            dir.join("frames"),
+            dir.join("latest.json"),
+        )
+        .expect("open store");
+        let now_ms = Utc::now().timestamp_millis();
+
+        for (i, (dur, bytes, ok, err_code)) in [
+            (12.4, 512, true, None),
+            (18.2, 1024, true, None),
+            (620.0, 2048, true, None),
+            (9.5, 256, false, Some(-32602)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .insert_mcp_tool_event(&McpToolEventRow {
+                    id: format!("mcp-ctx-{i}"),
+                    ts_ms: now_ms - (i as i64) * 60_000,
+                    tool_name: "get_current_context".into(),
+                    client_name: Some("antigravity".into()),
+                    ok,
+                    error_code: err_code,
+                    duration_ms: dur,
+                    payload_bytes: bytes,
+                    git_head: Some("abc1234".into()),
+                })
+                .expect("insert ctx event");
+        }
+
+        store
+            .insert_mcp_tool_event(&McpToolEventRow {
+                id: "mcp-log-1".into(),
+                ts_ms: now_ms - 86_400_000,
+                tool_name: "get_recent_runtime_logs".into(),
+                client_name: None,
+                ok: true,
+                error_code: None,
+                duration_ms: 4.0,
+                payload_bytes: 1500,
+                git_head: Some("abc1234".into()),
+            })
+            .expect("insert log event");
+
+        // Aged event (> 90d) should be excluded from 30d analytics and pruned at 90d.
+        store
+            .insert_mcp_tool_event(&McpToolEventRow {
+                id: "mcp-aged".into(),
+                ts_ms: now_ms - 120 * 86_400_000,
+                tool_name: "save_clip".into(),
+                client_name: Some("cursor".into()),
+                ok: true,
+                error_code: None,
+                duration_ms: 25.0,
+                payload_bytes: 400,
+                git_head: None,
+            })
+            .expect("insert aged mcp event");
+
+        assert_eq!(store.memory_db_table_counts().mcp_tool_events, 6);
+
+        let registered = vec![
+            "get_current_context".to_string(),
+            "get_recent_runtime_logs".to_string(),
+            "save_clip".to_string(),
+            "capture_screen".to_string(),
+        ];
+        let summary = store
+            .query_mcp_tool_usage_analytics(30, &registered)
+            .expect("query mcp analytics");
+
+        assert_eq!(summary.total_calls, 5);
+        assert_eq!(summary.error_calls, 1);
+        assert_eq!(summary.slow_calls, 1);
+        assert_eq!(summary.unique_tools_used, 2);
+        assert_eq!(summary.registered_tool_count, 4);
+        assert_eq!(
+            summary.unused_tools,
+            vec!["capture_screen".to_string(), "save_clip".to_string()]
+        );
+
+        assert_eq!(summary.by_tool[0].tool_name, "get_current_context");
+        assert_eq!(summary.by_tool[0].calls, 4);
+        assert_eq!(summary.by_tool[0].error_calls, 1);
+        assert_eq!(summary.by_tool[0].slow_calls, 1);
+        assert_eq!(summary.by_tool[0].max_ms, 620.0);
+        assert_eq!(summary.by_tool[0].max_payload_bytes, 2048);
+
+        assert_eq!(summary.by_client.len(), 2);
+        assert_eq!(summary.by_client[0].client_name, "antigravity");
+        assert_eq!(summary.by_client[0].calls, 4);
+        assert_eq!(summary.by_client[1].client_name, "unknown");
+        assert_eq!(summary.by_client[1].calls, 1);
+        assert!(!summary.by_day.is_empty());
+
+        let filtered = store
+            .list_mcp_tool_events(Some("antigravity"), 20)
+            .expect("list filtered mcp events");
+        assert_eq!(filtered.len(), 4);
+
+        store
+            .prune_dev_telemetry_older_than(90)
+            .expect("prune aged mcp events");
+        assert_eq!(store.memory_db_table_counts().mcp_tool_events, 5);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

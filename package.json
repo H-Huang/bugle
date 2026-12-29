@@ -57,6 +57,7 @@
     "updater:keygen": "node ./scripts/updater-keygen.mjs",
     "release:bump": "node ./scripts/bump-version.mjs",
     "rc:check": "node ./scripts/check-rc.mjs",
+    "mcp:stats": "node ./scripts/mcp-stats.mjs",
     "prune:target": "./scripts/prune-target.sh",
     "verify": "cargo cl-all && cargo t && pnpm --filter desktop test && pnpm --filter desktop build"
   },

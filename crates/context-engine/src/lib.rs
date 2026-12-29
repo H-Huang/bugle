@@ -16,15 +16,17 @@ pub use memory::{
     export_retroactive_clip, extract_url_domain, parse_memory_query, retrieve_dashcam_context,
     sanitize_fts_query, scrub_trace_text, CaptureTrigger, ContextStore, DevFlagRow,
     DevFrictionAnalyticsSummary, DevFrictionBucketStats, DevFrictionSignalRow, DevUtteranceRow,
-    ExportClipOptions, HotUiMoment, HotUiMomentSummary, MemoryDbTableCounts, MemoryQueryIntent,
-    ParsedMemoryQuery, PruneReport, RetrievedMemoryContext, ShortcutUsageAnalyticsSummary,
-    ShortcutUsageBucketStats, ShortcutUsageEventRow, TraceExportManifest, TraceExportOptions, TraceExportPreview,
-    TraceExportResult, TraceRedactionSample, TranscriptSessionContext,
-    TranscriptSessionIngestOutcome, WorkEpisodeDetail, WorkEpisodeExportRecord,
-    WorkEpisodeRow, WorkEventInput, WorkEventRow, DEFAULT_DEV_TELEMETRY_RETENTION_DAYS,
-    DEFAULT_TRANSCRIPT_SESSIONS_MAX_BYTES, DEFAULT_TRANSCRIPT_SESSIONS_MAX_COUNT,
-    DEFAULT_TRANSCRIPT_SESSIONS_RETENTION_DAYS, EPISODE_IDLE_GAP_MS, MAX_HOT_MOMENTS,
-    MAX_HOT_MOMENT_AGE_SECS, MAX_HOT_MOMENT_BYTES,
+    ExportClipOptions, HotUiMoment, HotUiMomentSummary, McpClientUsageStats, McpDailyUsageBucket,
+    McpToolEventRow, McpToolUsageAnalyticsSummary, McpToolUsageBucketStats, MemoryDbTableCounts,
+    MemoryQueryIntent, ParsedMemoryQuery, PruneReport, RetrievedMemoryContext,
+    ShortcutUsageAnalyticsSummary, ShortcutUsageBucketStats, ShortcutUsageEventRow,
+    TraceExportManifest, TraceExportOptions, TraceExportPreview, TraceExportResult,
+    TraceRedactionSample, TranscriptSessionContext, TranscriptSessionIngestOutcome,
+    WorkEpisodeDetail, WorkEpisodeExportRecord, WorkEpisodeRow, WorkEventInput, WorkEventRow,
+    DEFAULT_DEV_TELEMETRY_RETENTION_DAYS, DEFAULT_TRANSCRIPT_SESSIONS_MAX_BYTES,
+    DEFAULT_TRANSCRIPT_SESSIONS_MAX_COUNT, DEFAULT_TRANSCRIPT_SESSIONS_RETENTION_DAYS,
+    EPISODE_IDLE_GAP_MS, MAX_HOT_MOMENTS, MAX_HOT_MOMENT_AGE_SECS, MAX_HOT_MOMENT_BYTES,
+    MCP_SLOW_CALL_ANALYTICS_THRESHOLD_MS,
 };
 pub use privacy::PrivacyGuard;
 pub use routing::context_router as router;
@@ -530,7 +532,7 @@ pub fn collect_context_snapshot_with_trigger(
     // with instant contact sheets and line-level `added_text` diffs.
     let is_interaction_trigger = matches!(
         trigger.kind.as_str(),
-        "click" | "app_switch" | "shortcut" | "manual"
+        "click" | "app_switch" | "shortcut" | "manual" | "auto_next" | "attention_jump"
     );
     if !snapshot.redacted && (changed || is_interaction_trigger) {
         if let Some(ref f) = frame {

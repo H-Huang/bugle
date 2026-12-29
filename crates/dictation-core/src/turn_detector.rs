@@ -141,16 +141,20 @@ pub fn apply_sustained_silence_override(
 }
 
 /// Maps an adaptive turn decision into a calm passive countdown window for irreversible external
-/// app submission (Orca, Claude, ChatGPT, Cursor).
+/// app submission (Orca, Claude, ChatGPT, Cursor), smoothly interpolating between
+/// `EXTERNAL_BREATHING_ROOM_WAIT_MS` (at `combined_score <= 0.55`) and
+/// `EXTERNAL_FAST_SEND_WAIT_MS` (at `combined_score >= 0.82`) so confident turns (`0.70..0.81`)
+/// don't hit a jarring 900 ms binary cliff while hesitant turns (`~0.55`) retain full safety.
 pub fn external_dictation_countdown_ms(decision: TurnDecision, combined_score: f32) -> Option<u64> {
     match decision {
         TurnDecision::Hold => None,
         TurnDecision::WaitMs(_) => {
-            if combined_score >= 0.82 {
-                Some(EXTERNAL_FAST_SEND_WAIT_MS)
-            } else {
-                Some(EXTERNAL_BREATHING_ROOM_WAIT_MS)
-            }
+            const LOW_SCORE: f32 = 0.55;
+            const HIGH_SCORE: f32 = 0.82;
+            let t = ((combined_score - LOW_SCORE) / (HIGH_SCORE - LOW_SCORE)).clamp(0.0, 1.0);
+            let span = (EXTERNAL_BREATHING_ROOM_WAIT_MS - EXTERNAL_FAST_SEND_WAIT_MS) as f32;
+            let wait_ms = (EXTERNAL_BREATHING_ROOM_WAIT_MS as f32 - t * span).round() as u64;
+            Some(wait_ms.clamp(EXTERNAL_FAST_SEND_WAIT_MS, EXTERNAL_BREATHING_ROOM_WAIT_MS))
         }
     }
 }
@@ -2563,21 +2567,247 @@ fn comma_clause_is_direct_question(clause: &[String]) -> bool {
     is_wh_q && second_is_aux
 }
 
-/// Reattaches Whisper's trailing terminal punctuation (`?`, `!`, `.`) from `last_transcript`
-/// onto `typed_text` strictly for Smart Turn syntactic scoring when live streaming stripped
-/// trailing punctuation (`strip_live_end_punct`) and `pause_polish` has not yet run (e.g. when
-/// the primary model was idle-evicted or in single-model mode).
+fn is_main_clause_declarative_predicate(word: &str) -> bool {
+    matches!(
+        word,
+        "is" | "are"
+            | "was"
+            | "were"
+            | "will"
+            | "would"
+            | "should"
+            | "can"
+            | "could"
+            | "must"
+            | "may"
+            | "might"
+            | "has"
+            | "have"
+            | "had"
+            | "does"
+            | "do"
+            | "did"
+            | "works"
+            | "work"
+            | "looks"
+            | "look"
+            | "seems"
+            | "seem"
+            | "sounds"
+            | "sound"
+            | "feels"
+            | "feel"
+            | "makes"
+            | "make"
+            | "needs"
+            | "need"
+            | "means"
+            | "mean"
+            | "helps"
+            | "help"
+            | "goes"
+            | "go"
+            | "comes"
+            | "come"
+            | "gets"
+            | "get"
+            | "stays"
+            | "stay"
+            | "becomes"
+            | "become"
+            | "remains"
+            | "remain"
+    )
+}
+
+/// Detects spoken elliptical polar questions that omit `"Are there"` / `"Is there"` / `"Does"`
+/// and lose their trailing `?` in streaming STT (e.g., `"Any other improvements we can make..."`,
+/// `"Any updates on the PR"`, `"Anything else we should check"`, `"Anyone know why this fails"`),
+/// while rejecting declarative subject uses (`"Any other option is fine"`, `"Anyone can run this"`,
+/// `"Anything works for me"`).
+fn is_elliptical_polar_question(clause: &[String]) -> bool {
+    let mut start_idx = 0usize;
+    while start_idx < 2
+        && clause.len().saturating_sub(start_idx) >= 2
+        && DISCOURSE_PREFIXES.contains(&clause[start_idx].as_str())
+    {
+        start_idx += 1;
+    }
+    let rest = &clause[start_idx..];
+    if rest.len() < 2 {
+        return false;
+    }
+    let first = rest[0].as_str();
+    let second = rest[1].as_str();
+    match first {
+        "anyone" | "anybody" => {
+            let question_cue = matches!(
+                second,
+                "know"
+                    | "else"
+                    | "have"
+                    | "see"
+                    | "seeing"
+                    | "want"
+                    | "need"
+                    | "remember"
+                    | "got"
+                    | "here"
+                    | "around"
+                    | "up"
+                    | "familiar"
+                    | "aware"
+                    | "interested"
+                    | "free"
+                    | "available"
+            );
+            if !question_cue {
+                return false;
+            }
+            // Reject `"Anyone else is welcome"` / `"Anyone else can run this"`.
+            if second == "else"
+                && rest
+                    .get(2)
+                    .is_some_and(|w| is_main_clause_declarative_predicate(w.as_str()))
+            {
+                return false;
+            }
+            true
+        }
+        "anything" => {
+            if is_main_clause_declarative_predicate(second) {
+                return false;
+            }
+            let question_cue = matches!(
+                second,
+                "else"
+                    | "new"
+                    | "wrong"
+                    | "missing"
+                    | "left"
+                    | "standing"
+                    | "blocking"
+                    | "urgent"
+                    | "specific"
+                    | "particular"
+                    | "special"
+                    | "interesting"
+                    | "worth"
+                    | "we"
+                    | "i"
+                    | "you"
+                    | "to"
+                    | "on"
+                    | "for"
+                    | "about"
+                    | "in"
+            );
+            if !question_cue {
+                return false;
+            }
+            // Reject `"Anything else is fine"` / `"Anything new works"`.
+            if rest
+                .get(2)
+                .is_some_and(|w| is_main_clause_declarative_predicate(w.as_str()))
+            {
+                return false;
+            }
+            true
+        }
+        "any" => {
+            if matches!(second, "other" | "more") {
+                // Require at least `"any other <head>"` so bare `"any other"` stays incomplete.
+                if rest.len() < 3 {
+                    return false;
+                }
+                // Reject declarative `"Any other option is fine"` / `"Any more work looks good"`.
+                if rest
+                    .get(3)
+                    .is_some_and(|w| is_main_clause_declarative_predicate(w.as_str()))
+                {
+                    return false;
+                }
+                return true;
+            }
+            let inquiry_head = matches!(
+                second,
+                "idea"
+                    | "ideas"
+                    | "thought"
+                    | "thoughts"
+                    | "update"
+                    | "updates"
+                    | "news"
+                    | "word"
+                    | "luck"
+                    | "chance"
+                    | "reason"
+                    | "reasons"
+                    | "blocker"
+                    | "blockers"
+                    | "issue"
+                    | "issues"
+                    | "question"
+                    | "questions"
+                    | "suggestion"
+                    | "suggestions"
+                    | "feedback"
+                    | "improvement"
+                    | "improvements"
+                    | "recommendation"
+                    | "recommendations"
+                    | "concern"
+                    | "concerns"
+                    | "progress"
+                    | "way"
+                    | "ways"
+                    | "clue"
+                    | "clues"
+                    | "preference"
+                    | "preferences"
+                    | "objection"
+                    | "objections"
+                    | "caveat"
+                    | "caveats"
+                    | "tip"
+                    | "tips"
+                    | "hint"
+                    | "hints"
+                    | "sign"
+                    | "signs"
+                    | "plan"
+                    | "plans"
+                    | "eta"
+            );
+            if !inquiry_head {
+                return false;
+            }
+            // Reject declarative `"Any feedback is welcome"` / `"Any ideas work for me"`.
+            if rest
+                .get(2)
+                .is_some_and(|w| is_main_clause_declarative_predicate(w.as_str()))
+            {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Returns the single trailing terminal punctuation (`"?"`, `"!"`, or `"."`) that live streaming
+/// stripped from `typed_text` while speaking (`strip_live_end_punct`), when `last_transcript`
+/// ends with that punctuation on the exact same final normalized word.
 ///
-/// Only transfers punctuation when `typed_text` does not already end in terminal/continuation
-/// punctuation, `last_transcript` ends with a single `?`/`!`/`.` (never `...`), and both end
-/// on the same normalized word so unconfirmed trailing words never leak punctuation backward.
-pub fn transcript_with_streaming_terminal_punct(
+/// Never returns punctuation if `typed_text` already ends in terminal/continuation punctuation,
+/// if `last_transcript` ends in an ellipsis (`...` / `…`), or if the final words differ.
+pub fn streaming_terminal_punct_suffix(
     typed_text: &str,
     last_transcript: &str,
-) -> String {
+) -> Option<&'static str> {
     let typed = typed_text.trim();
     if typed.is_empty() {
-        return String::new();
+        return None;
     }
     if typed.ends_with('?')
         || typed.ends_with('!')
@@ -2590,18 +2820,17 @@ pub fn transcript_with_streaming_terminal_punct(
         || typed.ends_with('-')
         || typed.ends_with('—')
     {
-        return typed.to_string();
+        return None;
     }
     let last = last_transcript.trim();
     if last.ends_with("...") || last.ends_with('…') {
-        return typed.to_string();
+        return None;
     }
-    let Some(term_punct) = last
-        .chars()
-        .last()
-        .filter(|c| matches!(c, '?' | '!' | '.'))
-    else {
-        return typed.to_string();
+    let term_punct = match last.chars().last()? {
+        '?' => "?",
+        '!' => "!",
+        '.' => ".",
+        _ => return None,
     };
     let typed_last_word = typed
         .split_whitespace()
@@ -2614,9 +2843,44 @@ pub fn transcript_with_streaming_terminal_punct(
         .map(normalize_word)
         .find(|w| !w.is_empty());
     if typed_last_word.is_some() && typed_last_word == raw_last_word {
-        let mut out = String::with_capacity(typed.len() + 1);
+        Some(term_punct)
+    } else {
+        None
+    }
+}
+
+/// Plans a minimal keystroke tail edit `(backspaces, suffix_insert, updated_typed_text)` to
+/// restore stripped trailing terminal punctuation (`?`, `!`, `.`) from `last_transcript` onto
+/// `typed_text` before sealing or auto-submitting an utterance.
+pub fn plan_streaming_terminal_punct_flush(
+    typed_text: &str,
+    last_transcript: &str,
+) -> Option<(usize, String, String)> {
+    let punct = streaming_terminal_punct_suffix(typed_text, last_transcript)?;
+    let trimmed_end = typed_text.trim_end();
+    let backspaces = typed_text[trimmed_end.len()..].chars().count();
+    let mut updated = String::with_capacity(trimmed_end.len() + punct.len());
+    updated.push_str(trimmed_end);
+    updated.push_str(punct);
+    Some((backspaces, punct.to_string(), updated))
+}
+
+/// Reattaches Whisper/Parakeet's trailing terminal punctuation (`?`, `!`, `.`) from
+/// `last_transcript` onto `typed_text` when live streaming stripped trailing punctuation
+/// (`strip_live_end_punct`) and `pause_polish` has not yet run (e.g. when the primary model was
+/// idle-evicted or in single-model mode).
+pub fn transcript_with_streaming_terminal_punct(
+    typed_text: &str,
+    last_transcript: &str,
+) -> String {
+    let typed = typed_text.trim();
+    if typed.is_empty() {
+        return String::new();
+    }
+    if let Some(punct) = streaming_terminal_punct_suffix(typed, last_transcript) {
+        let mut out = String::with_capacity(typed.len() + punct.len());
         out.push_str(typed);
-        out.push(term_punct);
+        out.push_str(punct);
         out
     } else {
         typed.to_string()
@@ -2683,7 +2947,10 @@ pub fn syntactic_closure_score(transcript: &str) -> f32 {
         ends_question || trimmed.ends_with('.') || trimmed.ends_with('!');
     let starts_interrogative = INTERROGATIVE_STARTERS.contains(&effective_first)
         || (final_n >= 3 && INTERROGATIVE_STARTERS.contains(&final_first))
-        || comma_clause_is_direct_question(&final_comma_clause);
+        || comma_clause_is_direct_question(&final_comma_clause)
+        || is_elliptical_polar_question(&words)
+        || (final_n >= 3 && is_elliptical_polar_question(&final_sentence))
+        || (final_comma_clause.len() >= 3 && is_elliptical_polar_question(&final_comma_clause));
     let starts_imperative = IMPERATIVE_STARTERS.contains(&effective_first)
         || (final_n >= 3 && IMPERATIVE_STARTERS.contains(&final_first))
         || (final_comma_clause.len() >= 3 && IMPERATIVE_STARTERS.contains(&final_comma_first));
@@ -3709,8 +3976,25 @@ mod tests {
             Some(EXTERNAL_FAST_SEND_WAIT_MS)
         );
         assert_eq!(
-            external_dictation_countdown_ms(TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS), 0.65),
+            external_dictation_countdown_ms(TurnDecision::WaitMs(FAST_SEND_WAIT_MS), 0.82),
+            Some(EXTERNAL_FAST_SEND_WAIT_MS)
+        );
+        // Smooth linear interpolation across [0.55, 0.82]: floor at 0.55, midpoint at 0.685,
+        // confident turn at 0.71 (~1867 ms) avoids the jarring 900 ms binary cliff.
+        assert_eq!(
+            external_dictation_countdown_ms(TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS), 0.55),
             Some(EXTERNAL_BREATHING_ROOM_WAIT_MS)
+        );
+        assert_eq!(
+            external_dictation_countdown_ms(TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS), 0.685),
+            Some((EXTERNAL_BREATHING_ROOM_WAIT_MS + EXTERNAL_FAST_SEND_WAIT_MS) / 2)
+        );
+        let mid_71 =
+            external_dictation_countdown_ms(TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS), 0.71)
+                .unwrap();
+        assert!(
+            (1_800..=1_920).contains(&mid_71),
+            "expected smooth mid-confidence countdown around 1867ms, got {mid_71}ms"
         );
         assert_eq!(external_dictation_countdown_ms(TurnDecision::Hold, 0.3), None);
         assert_eq!(
@@ -3724,7 +4008,7 @@ mod tests {
         assert_eq!(
             external_dictation_remaining_ms(
                 TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS),
-                0.65,
+                0.55,
                 1_200
             ),
             Some(EXTERNAL_BREATHING_ROOM_WAIT_MS - 1_200)
@@ -3732,7 +4016,7 @@ mod tests {
         assert_eq!(
             external_dictation_remaining_ms(
                 TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS),
-                0.65,
+                0.55,
                 1_650
             ),
             Some(EXTERNAL_MIN_COUNTDOWN_MS)
@@ -3775,7 +4059,7 @@ mod tests {
         assert_eq!(
             external_dictation_remaining_ms_with_bias(
                 TurnDecision::WaitMs(BREATHING_ROOM_WAIT_MS),
-                0.65,
+                0.55,
                 400,
                 -2_000,
             ),
@@ -4863,5 +5147,119 @@ mod tests {
                 "expected incomplete_clause for `{incomplete}`, got {eval:?}"
             );
         }
+    }
+
+    #[test]
+    fn elliptical_polar_questions_score_high_while_declaratives_stay_guarded() {
+        // Real-world spoken elliptical polar questions whose trailing `?` is dropped by STT
+        // (e.g., flag-20261229-163429: "Any other improvements we can make...").
+        for question in [
+            "Any other improvements we can make to the MCP and the data that we're surfacing.",
+            "Any other thoughts on the design",
+            "Any updates on the release PR.",
+            "Any chance we can ship this today",
+            "Anything else we should check before merging",
+            "Anyone know why this test failed",
+            "Anyone else seeing that timeout.",
+            "Okay, any ideas on how to simplify this",
+            "Looks good. Any other blockers on this branch.",
+        ] {
+            let score = syntactic_closure_score(question);
+            assert!(
+                score >= 0.85,
+                "elliptical polar question `{question}` should score >= 0.85, got {score}"
+            );
+        }
+
+        // Negative guards: declarative statements starting with "Any..." / "Anyone..." / "Anything..."
+        // must NOT be promoted to interrogative closure (`0.88`).
+        for declarative in [
+            "Any other option is fine.",
+            "Anyone can run this script.",
+            "Anyone else is welcome to join.",
+            "Anything works for me.",
+            "Anything else is fine.",
+            "Any feedback is always appreciated.",
+            "Any ideas work for me.",
+        ] {
+            let score = syntactic_closure_score(declarative);
+            assert!(
+                score < 0.80,
+                "declarative statement `{declarative}` must not score as a question, got {score}"
+            );
+        }
+
+        // Incomplete 2-word fragment must not score as a complete question.
+        assert!(syntactic_closure_score("Any other") < 0.65);
+
+        // End-to-end verification of flag-20261229-163429: with elliptical question scoring,
+        // unpoisoned idle keyboard (`2.0s`), and smooth countdown curve, remaining countdown
+        // drops from ~2001ms to ~1428ms (calm, visible, cancellable, ~570ms snappier).
+        let signals = TurnContextSignals {
+            idle_keyboard_secs: 2.0,
+            speech_duration_secs: 4.5,
+            ..Default::default()
+        };
+        let eval = compute_adaptive_turn_score(
+            Some(0.616),
+            "Any other improvements we can make to the MCP and the data that we're surfacing.",
+            &signals,
+        );
+        assert!(
+            eval.combined_score >= 0.70,
+            "expected combined_score >= 0.70, got {eval:?}"
+        );
+        let rem = external_dictation_remaining_ms(eval.decision, eval.combined_score, 449)
+            .expect("should arm countdown");
+        assert!(
+            (1_300..=1_550).contains(&rem),
+            "expected calm ~1.43s remaining countdown (not 2.0s cliff), got {rem}ms ({eval:?})"
+        );
+
+        // Regression (`flag-20261229-165048`): live streaming strips `?` via `strip_live_end_punct`,
+        // so single-model auto-submit MUST restore it via `plan_streaming_terminal_punct_flush`.
+        assert_eq!(
+            plan_streaming_terminal_punct_flush(
+                "Any other changes I need to add",
+                "Any other changes I need to add?"
+            ),
+            Some((
+                0,
+                "?".to_string(),
+                "Any other changes I need to add?".to_string()
+            ))
+        );
+        assert_eq!(
+            plan_streaming_terminal_punct_flush(
+                "Any other changes I need to add ",
+                "Any other changes I need to add?"
+            ),
+            Some((
+                1,
+                "?".to_string(),
+                "Any other changes I need to add?".to_string()
+            ))
+        );
+        assert_eq!(
+            plan_streaming_terminal_punct_flush(
+                "Any other changes I need to add?",
+                "Any other changes I need to add?"
+            ),
+            None
+        );
+        assert_eq!(
+            plan_streaming_terminal_punct_flush(
+                "Any other changes I need to",
+                "Any other changes I need to add?"
+            ),
+            None
+        );
+        assert_eq!(
+            plan_streaming_terminal_punct_flush(
+                "Wait a second",
+                "Wait a second..."
+            ),
+            None
+        );
     }
 }

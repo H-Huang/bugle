@@ -17,11 +17,37 @@ const MAX_WATCH_SLICES: usize = 15;
 const ORCA_POLLER_ACTIVE_SECS: u64 = 4;
 const ORCA_POLLER_IDLE_SECS: u64 = 16;
 const FLOW_AUTO_ADVANCE_DELAY_MS: u64 = 280;
+/// Maximum time Auto-next may spend running a live `orca agent list` prune before falling back to
+/// the background poller's snapshot so a slow CLI call never stalls focus-switching for seconds.
+const FLOW_AUTO_ADVANCE_PRUNE_TIMEOUT_MS: u64 = 450;
+/// Hard freshness ceiling after a submit: an Auto-next task older than this MUST abort instead of
+/// executing a surprise delayed focus hijack once the user may have resumed speaking or working.
+const FLOW_AUTO_ADVANCE_MAX_AGE_MS: u64 = 1_200;
+/// Window after an Auto-next jump during which returning to the prior context is recorded as an
+/// `undo_jump` friction signal in `dev-recorder`.
+const UNDO_AUTO_NEXT_WINDOW_SECS: u64 = 10;
 
 struct WatchEntry {
     context_key: String,
     started_at: Instant,
     task: tauri::async_runtime::JoinHandle<()>,
+}
+
+/// Tracks the most recent programmatic focus jump (`auto_next` or `attention_jump`) so the
+/// background context-switch logger tags the jump accurately instead of inheriting a stale click,
+/// and so immediate return to the prior surface can be logged as an `undo_jump` friction signal.
+#[derive(Debug, Clone)]
+pub(crate) struct ProgrammaticFocusMark {
+    pub trigger: &'static str,
+    pub at: Instant,
+    pub trigger_consumed: bool,
+    pub episode_id: Option<String>,
+    pub app_name: String,
+    pub from_context_key: Option<String>,
+    pub from_context_label: Option<String>,
+    pub to_item_id: Option<String>,
+    pub to_title: String,
+    pub observed_departure: bool,
 }
 
 /// Manages bounded background watchers (manual Orca `terminal wait` watches + the automatic
@@ -31,8 +57,10 @@ pub struct ThreadWatchManager {
     orca_working_count: AtomicUsize,
     active_count: Arc<AtomicUsize>,
     flow_auto_advance: Arc<AtomicBool>,
+    flow_auto_advance_gen: AtomicU64,
     last_flow_scope: Mutex<Option<(String, bool)>>,
     poller_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    last_programmatic_focus: Mutex<Option<ProgrammaticFocusMark>>,
 }
 
 impl Default for ThreadWatchManager {
@@ -49,9 +77,103 @@ impl ThreadWatchManager {
             active_count: Arc::new(AtomicUsize::new(0)),
             // Default ON per app; opted out per app via `attention_auto_next_disabled_apps`.
             flow_auto_advance: Arc::new(AtomicBool::new(true)),
+            flow_auto_advance_gen: AtomicU64::new(0),
             last_flow_scope: Mutex::new(None),
             poller_task: Mutex::new(None),
+            last_programmatic_focus: Mutex::new(None),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_programmatic_focus(
+        &self,
+        trigger: &'static str,
+        episode_id: Option<String>,
+        app_name: String,
+        from_context_key: Option<String>,
+        from_context_label: Option<String>,
+        to_item_id: Option<String>,
+        to_title: String,
+    ) {
+        *self.last_programmatic_focus.lock() = Some(ProgrammaticFocusMark {
+            trigger,
+            at: Instant::now(),
+            trigger_consumed: false,
+            episode_id,
+            app_name,
+            from_context_key,
+            from_context_label,
+            to_item_id,
+            to_title,
+            observed_departure: false,
+        });
+    }
+
+    pub(crate) fn clear_programmatic_focus_if_unconsumed(&self) {
+        let mut guard = self.last_programmatic_focus.lock();
+        if guard.as_ref().is_some_and(|m| !m.trigger_consumed) {
+            *guard = None;
+        }
+    }
+
+    /// Consumes the programmatic focus trigger tag (e.g. `"auto_next"` / `"attention_jump"`)
+    /// once for the Activity Log context-switch card while retaining the mark for `undo_jump`
+    /// detection if it was an `"auto_next"` jump.
+    pub(crate) fn take_recent_programmatic_focus_trigger(
+        &self,
+        max_age: std::time::Duration,
+    ) -> Option<(&'static str, Option<String>)> {
+        let mut guard = self.last_programmatic_focus.lock();
+        let mark = guard.as_mut()?;
+        if mark.trigger_consumed || mark.at.elapsed() > max_age {
+            return None;
+        }
+        mark.trigger_consumed = true;
+        let title = mark.to_title.trim();
+        let label = if title.is_empty() {
+            None
+        } else {
+            Some(title.to_string())
+        };
+        Some((mark.trigger, label))
+    }
+
+    /// Updates departure/return tracking for the last `"auto_next"` jump. Returns the consumed
+    /// mark when the user jumps back to the original surface within `UNDO_AUTO_NEXT_WINDOW_SECS`.
+    pub(crate) fn observe_focus_for_undo_jump(
+        &self,
+        current_context_key: &str,
+        now: Instant,
+    ) -> Option<(ProgrammaticFocusMark, u64)> {
+        let mut guard = self.last_programmatic_focus.lock();
+        let mark = guard.as_mut()?;
+        if mark.trigger != "auto_next" {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(mark.at);
+        if elapsed > std::time::Duration::from_secs(UNDO_AUTO_NEXT_WINDOW_SECS) {
+            *guard = None;
+            return None;
+        }
+        let from_key = mark.from_context_key.as_ref()?;
+        let same_as_origin = current_context_key.eq_ignore_ascii_case(from_key);
+        if !same_as_origin {
+            mark.observed_departure = true;
+            return None;
+        }
+        if mark.observed_departure {
+            let consumed = guard.take()?;
+            return Some((consumed, elapsed.as_millis() as u64));
+        }
+        None
+    }
+
+    pub fn bump_flow_auto_advance_gen(&self) -> u64 {
+        self.flow_auto_advance_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn flow_auto_advance_gen(&self) -> u64 {
+        self.flow_auto_advance_gen.load(Ordering::SeqCst)
     }
 
     pub fn update_flow_scope(&self, scope_key: Option<String>, enabled: bool) -> bool {
@@ -274,7 +396,7 @@ fn is_auto_next_enabled_for_scope(disabled_apps: &[String], scope_key: &str) -> 
         .any(|entry| entry == target)
 }
 
-fn is_auto_next_enabled_for_window(state: &AppState, win: &ActiveWindowInfo) -> bool {
+pub(crate) fn is_auto_next_enabled_for_window(state: &AppState, win: &ActiveWindowInfo) -> bool {
     let Some((scope_key, _)) = auto_next_scope_for_window(win) else {
         return false;
     };
@@ -464,10 +586,19 @@ pub(crate) fn upsert_item(
 }
 
 pub(crate) fn dismiss_item(state: &AppState, id_or_key: &str) -> bool {
+    dismiss_item_with_action(state, id_or_key, "dismissed", None)
+}
+
+fn dismiss_item_with_action(
+    state: &AppState,
+    id_or_key: &str,
+    action: &str,
+    detail: Option<String>,
+) -> bool {
     let active_watches = state.thread_watches.active_count();
     let (removed, snapshot) = {
         let mut guard = state.attention_queue.write();
-        let removed = guard.resolve(id_or_key);
+        let removed = guard.resolve_with_action(id_or_key, action, detail);
         let snapshot = if removed {
             Some(guard.snapshot(Utc::now(), active_watches))
         } else {
@@ -806,11 +937,15 @@ fn prune_working_orca_items_in_queue(
     if working.is_empty() {
         return 0;
     }
-    queue.remove_matching(|item| {
-        working
-            .iter()
-            .any(|agent| item_matches_working_orca_agent(item, agent))
-    })
+    queue.remove_matching_with_action(
+        |item| {
+            working
+                .iter()
+                .any(|agent| item_matches_working_orca_agent(item, agent))
+        },
+        "pruned_working",
+        Some("Orca agent resumed working".to_string()),
+    )
 }
 
 fn prune_working_orca_items(state: &AppState, agents: &[adapters::OrcaAgentSession]) -> usize {
@@ -1067,6 +1202,253 @@ fn is_still_in_same_app(current_win: &ActiveWindowInfo, submitted_win: &ActiveWi
     true
 }
 
+/// Returns `true` only when `current_win` is still on the **same surface** (app + pane/window/URL)
+/// where the dictation was submitted. Prevents Auto-next from yanking the user away after they
+/// already manually clicked into another Orca pane, sibling IDE window, or browser tab.
+fn is_still_on_submitted_surface(
+    current_win: &ActiveWindowInfo,
+    submitted_win: &ActiveWindowInfo,
+) -> bool {
+    if !is_still_in_same_app(current_win, submitted_win) {
+        return false;
+    }
+
+    let sub_ctx = submitted_win
+        .context_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let cur_ctx = current_win
+        .context_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if let (Some(sub), Some(cur)) = (sub_ctx, cur_ctx) {
+        // Allow worktree-only vs worktree|pane prefix lag on the same surface while rejecting
+        // distinct panes (`...|pane:A` vs `...|pane:B`) or distinct worktrees.
+        return cur == sub || cur.starts_with(&sub) || sub.starts_with(&cur);
+    }
+
+    if let (Some(sub_pid), Some(cur_pid)) = (submitted_win.pid, current_win.pid) {
+        if sub_pid != cur_pid {
+            return false;
+        }
+    }
+    if is_browser_app(&submitted_win.app_name) {
+        if let (Some(sub_url), Some(cur_url)) = (
+            submitted_win
+                .url
+                .as_deref()
+                .map(normalize_url_for_compare)
+                .filter(|s| !s.is_empty()),
+            current_win
+                .url
+                .as_deref()
+                .map(normalize_url_for_compare)
+                .filter(|s| !s.is_empty()),
+        ) {
+            if sub_url != cur_url {
+                return false;
+            }
+        }
+    }
+    let sub_title = submitted_win.window_title.trim();
+    let cur_title = current_win.window_title.trim();
+    if !sub_title.is_empty() && !cur_title.is_empty() && !sub_title.eq_ignore_ascii_case(cur_title)
+    {
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoNextAbortReason {
+    Disabled,
+    SupersededByNewerSubmit,
+    StaleDelayExceeded,
+    VoiceSessionChanged,
+    UserSpeakingOrDictating,
+    FocusMovedOffSubmittedSurface,
+}
+
+impl AutoNextAbortReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::SupersededByNewerSubmit => "superseded_by_newer_submit",
+            Self::StaleDelayExceeded => "stale_delay_exceeded",
+            Self::VoiceSessionChanged => "voice_session_changed",
+            Self::UserSpeakingOrDictating => "user_speaking_or_dictating",
+            Self::FocusMovedOffSubmittedSurface => "focus_moved_off_submitted_surface",
+        }
+    }
+}
+
+fn normalized_window_surface_key(win: &ActiveWindowInfo) -> String {
+    win.context_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "{}::{}",
+                win.app_name.trim().to_ascii_lowercase(),
+                win.window_title.trim().to_ascii_lowercase()
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_dev_auto_next_event(
+    state: &AppState,
+    outcome: &'static str,
+    episode_id: Option<String>,
+    app_name: String,
+    from_context: Option<String>,
+    to_item_id: Option<String>,
+    to_title: Option<String>,
+    prune_ms: Option<u64>,
+    elapsed_ms: Option<u64>,
+    abort_reason: Option<String>,
+) {
+    let cfg = state.settings.read().dev_recorder.clone();
+    if !effective_dev_recorder_enabled(&cfg) || state.audio.is_dev_ring_privacy_paused() {
+        return;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(err) = record_dev_auto_next_event(
+            &dev_recorder_dir(),
+            DevAutoNextEventInput {
+                outcome,
+                episode_id: episode_id.as_deref(),
+                app: &app_name,
+                from_context: from_context.as_deref(),
+                to_item_id: to_item_id.as_deref(),
+                to_title: to_title.as_deref(),
+                prune_ms,
+                elapsed_ms: elapsed_ms.unwrap_or(0),
+                abort_reason: abort_reason.as_deref(),
+            },
+        ) {
+            tracing::debug!(%err, outcome, "failed to record dev auto_next telemetry");
+        }
+    });
+}
+
+/// Observes a non-redacted focus change and records an `undo_jump` friction event if the user
+/// quickly returned to the surface Auto-next just jumped them away from.
+pub(crate) fn check_undo_auto_next_jump(state: &AppState, current_win: &ActiveWindowInfo) {
+    let current_key = normalized_window_surface_key(current_win);
+    if let Some((mark, return_elapsed_ms)) = state
+        .thread_watches
+        .observe_focus_for_undo_jump(&current_key, Instant::now())
+    {
+        tracing::info!(
+            app = %mark.app_name,
+            to_title = %mark.to_title,
+            return_elapsed_ms,
+            "Auto-next jump undone by user returning to prior context"
+        );
+        spawn_dev_auto_next_event(
+            state,
+            "undo_jump",
+            mark.episode_id,
+            mark.app_name,
+            mark.from_context_label,
+            mark.to_item_id,
+            Some(mark.to_title),
+            None,
+            Some(return_elapsed_ms),
+            None,
+        );
+    }
+}
+
+struct AutoNextPreconditionInput<'a> {
+    enabled_for_window: bool,
+    expected_gen: u64,
+    current_gen: u64,
+    elapsed_ms: u64,
+    expected_voice_gen: u64,
+    current_voice_gen: u64,
+    user_speaking_or_dictating: bool,
+    current_win: Option<&'a ActiveWindowInfo>,
+    submitted_win: &'a ActiveWindowInfo,
+}
+
+fn evaluate_auto_next_preconditions(
+    input: &AutoNextPreconditionInput<'_>,
+) -> Result<(), AutoNextAbortReason> {
+    if !input.enabled_for_window {
+        return Err(AutoNextAbortReason::Disabled);
+    }
+    if input.current_gen != input.expected_gen {
+        return Err(AutoNextAbortReason::SupersededByNewerSubmit);
+    }
+    if input.elapsed_ms > FLOW_AUTO_ADVANCE_MAX_AGE_MS {
+        return Err(AutoNextAbortReason::StaleDelayExceeded);
+    }
+    if input.current_voice_gen != input.expected_voice_gen {
+        return Err(AutoNextAbortReason::VoiceSessionChanged);
+    }
+    if input.user_speaking_or_dictating {
+        return Err(AutoNextAbortReason::UserSpeakingOrDictating);
+    }
+    let still_on_surface = input
+        .current_win
+        .is_some_and(|cur| is_still_on_submitted_surface(cur, input.submitted_win));
+    if !still_on_surface {
+        return Err(AutoNextAbortReason::FocusMovedOffSubmittedSurface);
+    }
+    Ok(())
+}
+
+fn is_user_actively_speaking_or_dictating(state: &AppState) -> bool {
+    let (_, active_vad_samples) = state.audio.vad_progress();
+    if active_vad_samples > 0 {
+        return true;
+    }
+    let guard = state.live_dictation.lock();
+    if let Some(session) = guard.as_ref() {
+        let still_running = !session.stop_flag.load(Ordering::Relaxed);
+        if still_running {
+            if session.auto_armed {
+                return true;
+            }
+            if session.user_touched_after_inject.load(Ordering::Relaxed)
+                || !session.typed_text.lock().trim().is_empty()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_auto_next_preconditions(
+    state: &AppState,
+    submitted_win: &ActiveWindowInfo,
+    expected_gen: u64,
+    expected_voice_gen: u64,
+    scheduled_at: Instant,
+) -> Result<(), AutoNextAbortReason> {
+    let current_win = state.focused_window.read().clone();
+    evaluate_auto_next_preconditions(&AutoNextPreconditionInput {
+        enabled_for_window: is_auto_next_enabled_for_window(state, submitted_win),
+        expected_gen,
+        current_gen: state.thread_watches.flow_auto_advance_gen(),
+        elapsed_ms: scheduled_at.elapsed().as_millis() as u64,
+        expected_voice_gen,
+        current_voice_gen: state.voice_session_gen.load(Ordering::SeqCst),
+        user_speaking_or_dictating: is_user_actively_speaking_or_dictating(state),
+        current_win: current_win.as_ref(),
+        submitted_win,
+    })
+}
+
 /// Conservative eligibility gate for automatic focus-stealing Auto-next.
 ///
 /// Auto-next only jumps to items that genuinely need the user's input or intervention:
@@ -1304,6 +1686,7 @@ fn select_next_focusable_attention_item<'a>(
 pub(crate) async fn focus_next_attention_item_impl(
     state: &AppState,
 ) -> Result<Option<AttentionItem>, String> {
+    state.thread_watches.bump_flow_auto_advance_gen();
     prune_stale_working_orca_items_live(state).await;
     let current_context_key = state
         .focused_window
@@ -1329,53 +1712,152 @@ pub(crate) async fn focus_next_attention_item_impl(
 
 /// Within-app Auto-next: after the user submits a dictated message in an app (Orca, Antigravity,
 /// Cursor, VS Code, Claude, ChatGPT, etc.), wait briefly to let the send settle, confirm the user
-/// is still inside that same app, and automatically jump to the next queued thread/window/tab
-/// belonging strictly to that same app.
+/// is still idle on that exact surface (not speaking, not dictating, not already switched away,
+/// and not delayed past the freshness deadline), and automatically jump to the next queued
+/// thread/window/tab belonging strictly to that same app.
 pub(crate) fn maybe_auto_advance_within_app_after_submit(
     state: AppState,
     submitted_win: ActiveWindowInfo,
+    episode_id: Option<String>,
 ) {
     if !is_auto_next_enabled_for_window(&state, &submitted_win) {
         return;
     }
+    let expected_gen = state.thread_watches.bump_flow_auto_advance_gen();
+    let expected_voice_gen = state.voice_session_gen.load(Ordering::SeqCst);
+    let scheduled_at = Instant::now();
+    let from_context_label = Some(format_window_context_display(&submitted_win));
+
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(FLOW_AUTO_ADVANCE_DELAY_MS)).await;
-        if !is_auto_next_enabled_for_window(&state, &submitted_win) {
+        if let Err(reason) = check_auto_next_preconditions(
+            &state,
+            &submitted_win,
+            expected_gen,
+            expected_voice_gen,
+            scheduled_at,
+        ) {
+            let elapsed_ms = scheduled_at.elapsed().as_millis() as u64;
+            tracing::debug!(
+                ?reason,
+                app = %submitted_win.app_name,
+                elapsed_ms,
+                "Auto-next aborted before prune"
+            );
+            spawn_dev_auto_next_event(
+                &state,
+                "aborted",
+                episode_id.clone(),
+                submitted_win.app_name.clone(),
+                from_context_label.clone(),
+                None,
+                None,
+                None,
+                Some(elapsed_ms),
+                Some(reason.as_str().to_string()),
+            );
             return;
         }
-        let still_in_same_app = state
-            .focused_window
-            .read()
-            .as_ref()
-            .is_some_and(|cur| is_still_in_same_app(cur, &submitted_win));
-        if !still_in_same_app {
+        let prune_ms = if adapters::orca::is_orca_app(&submitted_win) {
+            let prune_started = Instant::now();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(FLOW_AUTO_ADVANCE_PRUNE_TIMEOUT_MS),
+                prune_stale_working_orca_items_live(&state),
+            )
+            .await;
+            Some(prune_started.elapsed().as_millis() as u64)
+        } else {
+            None
+        };
+        // Re-verify EVERY precondition right before focusing so a slow subprocess or speech
+        // starting during the prune window can NEVER yank focus mid-talk.
+        if let Err(reason) = check_auto_next_preconditions(
+            &state,
+            &submitted_win,
+            expected_gen,
+            expected_voice_gen,
+            scheduled_at,
+        ) {
+            let elapsed_ms = scheduled_at.elapsed().as_millis() as u64;
+            tracing::info!(
+                ?reason,
+                app = %submitted_win.app_name,
+                prune_ms = prune_ms.unwrap_or(0),
+                elapsed_ms,
+                "Auto-next aborted right before focus jump"
+            );
+            spawn_dev_auto_next_event(
+                &state,
+                "aborted",
+                episode_id.clone(),
+                submitted_win.app_name.clone(),
+                from_context_label.clone(),
+                None,
+                None,
+                prune_ms,
+                Some(elapsed_ms),
+                Some(reason.as_str().to_string()),
+            );
             return;
-        }
-        if adapters::orca::is_orca_app(&submitted_win) {
-            prune_stale_working_orca_items_live(&state).await;
         }
         let snapshot = current_snapshot(&state);
         let Some(next) = select_next_same_app_flow_item(&snapshot.items, &submitted_win).cloned()
         else {
             return;
         };
-        match focus_attention_item_impl(&state, &next.id).await {
+        match focus_attention_item_with_trigger(
+            &state,
+            &next.id,
+            "auto_next",
+            episode_id.clone(),
+            Some(&submitted_win),
+        )
+        .await
+        {
             Ok(true) => {
+                let elapsed_ms = scheduled_at.elapsed().as_millis() as u64;
                 tracing::info!(
                     item_id = %next.id,
                     title = %next.title,
                     app = %submitted_win.app_name,
+                    prune_ms = prune_ms.unwrap_or(0),
+                    elapsed_ms,
                     "Auto-next advanced within app to next queued thread"
+                );
+                spawn_dev_auto_next_event(
+                    &state,
+                    "jumped",
+                    episode_id,
+                    submitted_win.app_name.clone(),
+                    from_context_label,
+                    Some(next.id.clone()),
+                    Some(next.title.clone()),
+                    prune_ms,
+                    Some(elapsed_ms),
+                    None,
                 );
                 emit_attention_snapshot_with_auto_advance(&state, Some(next.title), true, None);
             }
             Ok(false) => {}
             Err(err) => {
+                let elapsed_ms = scheduled_at.elapsed().as_millis() as u64;
                 tracing::debug!(
                     %err,
                     item_id = %next.id,
                     app = %submitted_win.app_name,
                     "Auto-next skipped after focus error"
+                );
+                spawn_dev_auto_next_event(
+                    &state,
+                    "aborted",
+                    episode_id,
+                    submitted_win.app_name.clone(),
+                    from_context_label,
+                    Some(next.id.clone()),
+                    Some(next.title.clone()),
+                    prune_ms,
+                    Some(elapsed_ms),
+                    Some(format!("focus_error:{err}")),
                 );
             }
         }
@@ -1607,97 +2089,147 @@ pub(crate) async fn focus_attention_item_impl(
     state: &AppState,
     id: &str,
 ) -> Result<bool, String> {
+    focus_attention_item_with_trigger(state, id, "attention_jump", None, None).await
+}
+
+async fn focus_attention_item_with_trigger(
+    state: &AppState,
+    id: &str,
+    trigger: &'static str,
+    episode_id: Option<String>,
+    from_win: Option<&ActiveWindowInfo>,
+) -> Result<bool, String> {
     let item = state
         .attention_queue
         .read()
         .get(id)
         .ok_or_else(|| format!("attention item not found: {id}"))?;
 
-    let focused = match item.focus_target {
-        AttentionFocusTarget::OpenUrl { url } => {
-            tokio::task::spawn_blocking(move || open_safe_url_os(&url))
-                .await
-                .map_err(|e| format!("open URL task error: {e}"))??
-        }
-        AttentionFocusTarget::FocusWindow {
-            app_name,
-            pid,
-            window_title_contains,
-        } => {
-            let target_pid = pid.or_else(|| {
-                find_matching_window_pid(state, &app_name, window_title_contains.as_deref())
-            });
-            let Some(resolved_pid) = target_pid else {
-                return Err(format!("could not find a running window for '{app_name}'"));
-            };
-            let already_in_same_pid = state
-                .focused_window
-                .read()
-                .as_ref()
-                .and_then(|w| w.pid)
-                == Some(resolved_pid);
-            let title_filter = window_title_contains
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            tokio::task::spawn_blocking(move || {
-                if let Some(ref title) = title_filter {
-                    if focus_app_window_by_title(Some(resolved_pid), Some(title)) {
-                        return true;
-                    }
-                    // When switching from a different app (manual Jump & Talk), still bring the
-                    // target app forward if its window title drifted. When already inside the
-                    // same PID (within-app Auto-next), return false so we don't falsely dismiss.
-                    if !already_in_same_pid {
-                        return activate_app_by_pid(Some(resolved_pid));
-                    }
-                    false
-                } else {
-                    activate_app_by_pid(Some(resolved_pid))
-                }
-            })
-            .await
-            .map_err(|e| format!("window activation task error: {e}"))?
-        }
-        AttentionFocusTarget::AdapterTarget {
-            adapter_id,
-            payload,
-        } => {
-            if adapter_id.eq_ignore_ascii_case("orca") {
-                let switched = match resolve_orca_focus_plan(&payload)? {
-                    OrcaFocusPlan::SwitchTerminal(handle) => {
-                        adapters::switch_to_orca_terminal(&handle)
-                            .await
-                            .map_err(|e| format!("Orca switch failed: {e}"))?
-                    }
-                    OrcaFocusPlan::ActivateWorktree(wt_id) => {
-                        adapters::activate_orca_worktree(&wt_id)
-                            .await
-                            .map_err(|e| format!("Orca worktree activate failed: {e}"))?
-                    }
-                    OrcaFocusPlan::BringOrcaForwardOnly => {
-                        // Orca CLI does not yet support activating `folder:` workspaces;
-                        // bring Orca forward cleanly below and return `false` so the queue
-                        // item stays visible until selected in Orca's sidebar or replied inline.
-                        false
-                    }
-                };
-                if let Some(orca_pid) = find_matching_window_pid(state, "Orca", None) {
-                    let _ = tokio::task::spawn_blocking(move || activate_app_by_pid(Some(orca_pid)))
-                        .await;
-                }
-                switched
-            } else {
-                return Err(format!(
-                    "unsupported adapter focus target: '{adapter_id}'"
-                ));
+    let fallback_win = if from_win.is_none() {
+        state.focused_window.read().clone()
+    } else {
+        None
+    };
+    let origin = from_win.or(fallback_win.as_ref());
+    state.thread_watches.record_programmatic_focus(
+        trigger,
+        episode_id.clone(),
+        origin
+            .map(|w| w.app_name.clone())
+            .unwrap_or_else(|| item.source_label.clone()),
+        origin.map(normalized_window_surface_key),
+        origin.map(format_window_context_display),
+        Some(item.id.clone()),
+        item.title.clone(),
+    );
+
+    let focus_result: Result<bool, String> = async {
+        match item.focus_target {
+            AttentionFocusTarget::OpenUrl { url } => {
+                tokio::task::spawn_blocking(move || open_safe_url_os(&url))
+                    .await
+                    .map_err(|e| format!("open URL task error: {e}"))?
             }
+            AttentionFocusTarget::FocusWindow {
+                app_name,
+                pid,
+                window_title_contains,
+            } => {
+                let target_pid = pid.or_else(|| {
+                    find_matching_window_pid(state, &app_name, window_title_contains.as_deref())
+                });
+                let Some(resolved_pid) = target_pid else {
+                    return Err(format!("could not find a running window for '{app_name}'"));
+                };
+                let already_in_same_pid = state
+                    .focused_window
+                    .read()
+                    .as_ref()
+                    .and_then(|w| w.pid)
+                    == Some(resolved_pid);
+                let title_filter = window_title_contains
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                tokio::task::spawn_blocking(move || {
+                    if let Some(ref title) = title_filter {
+                        if focus_app_window_by_title(Some(resolved_pid), Some(title)) {
+                            return true;
+                        }
+                        // When switching from a different app (manual Jump & Talk), still bring the
+                        // target app forward if its window title drifted. When already inside the
+                        // same PID (within-app Auto-next), return false so we don't falsely dismiss.
+                        if !already_in_same_pid {
+                            return activate_app_by_pid(Some(resolved_pid));
+                        }
+                        false
+                    } else {
+                        activate_app_by_pid(Some(resolved_pid))
+                    }
+                })
+                .await
+                .map_err(|e| format!("window activation task error: {e}"))
+            }
+            AttentionFocusTarget::AdapterTarget {
+                adapter_id,
+                payload,
+            } => {
+                if adapter_id.eq_ignore_ascii_case("orca") {
+                    let switched = match resolve_orca_focus_plan(&payload)? {
+                        OrcaFocusPlan::SwitchTerminal(handle) => {
+                            adapters::switch_to_orca_terminal(&handle)
+                                .await
+                                .map_err(|e| format!("Orca switch failed: {e}"))?
+                        }
+                        OrcaFocusPlan::ActivateWorktree(wt_id) => {
+                            adapters::activate_orca_worktree(&wt_id)
+                                .await
+                                .map_err(|e| format!("Orca worktree activate failed: {e}"))?
+                        }
+                        OrcaFocusPlan::BringOrcaForwardOnly => {
+                            // Orca CLI does not yet support activating `folder:` workspaces;
+                            // bring Orca forward cleanly below and return `false` so the queue
+                            // item stays visible until selected in Orca's sidebar or replied inline.
+                            false
+                        }
+                    };
+                    if let Some(orca_pid) = find_matching_window_pid(state, "Orca", None) {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            activate_app_by_pid(Some(orca_pid))
+                        })
+                        .await;
+                    }
+                    Ok(switched)
+                } else {
+                    Err(format!(
+                        "unsupported adapter focus target: '{adapter_id}'"
+                    ))
+                }
+            }
+        }
+    }
+    .await;
+
+    let focused = match focus_result {
+        Ok(true) => true,
+        Ok(false) => {
+            state.thread_watches.clear_programmatic_focus_if_unconsumed();
+            false
+        }
+        Err(err) => {
+            state.thread_watches.clear_programmatic_focus_if_unconsumed();
+            return Err(err);
         }
     };
 
     if focused {
-        dismiss_item(state, &item.id);
+        let action = if trigger == "auto_next" {
+            "jumped_auto_next"
+        } else {
+            "jumped_manual"
+        };
+        dismiss_item_with_action(state, &item.id, action, episode_id);
     }
     Ok(focused)
 }
@@ -2430,5 +2962,181 @@ mod tests {
             None,
             "Which option do you prefer?",
         )));
+    }
+
+    #[test]
+    fn auto_next_preconditions_block_mid_talk_manual_pane_switch_and_stale_delays() {
+        let submitted = ActiveWindowInfo {
+            app_name: "Orca".into(),
+            window_title: "● Orca".into(),
+            pid: Some(41106),
+            context_key: Some(
+                "orca:wt1::/repo/computer-hud|pane:aaa:111".into(),
+            ),
+            ..Default::default()
+        };
+        let same_pane = submitted.clone();
+        let same_worktree_prefix_lag = ActiveWindowInfo {
+            context_key: Some("orca:wt1::/repo/computer-hud".into()),
+            ..submitted.clone()
+        };
+        let different_pane_same_worktree = ActiveWindowInfo {
+            context_key: Some(
+                "orca:wt1::/repo/computer-hud|pane:bbb:222".into(),
+            ),
+            ..submitted.clone()
+        };
+        let different_worktree = ActiveWindowInfo {
+            context_key: Some("orca:wt2::/repo/other".into()),
+            ..submitted.clone()
+        };
+
+        let base = || AutoNextPreconditionInput {
+            enabled_for_window: true,
+            expected_gen: 7,
+            current_gen: 7,
+            elapsed_ms: 350,
+            expected_voice_gen: 42,
+            current_voice_gen: 42,
+            user_speaking_or_dictating: false,
+            current_win: Some(&same_pane),
+            submitted_win: &submitted,
+        };
+
+        // Positive: idle on same surface within freshness window advances cleanly.
+        assert_eq!(evaluate_auto_next_preconditions(&base()), Ok(()));
+        assert_eq!(
+            evaluate_auto_next_preconditions(&AutoNextPreconditionInput {
+                current_win: Some(&same_worktree_prefix_lag),
+                ..base()
+            }),
+            Ok(())
+        );
+
+        // Negative guards: user started talking / new voice session / active VAD.
+        assert_eq!(
+            evaluate_auto_next_preconditions(&AutoNextPreconditionInput {
+                current_voice_gen: 43,
+                ..base()
+            }),
+            Err(AutoNextAbortReason::VoiceSessionChanged)
+        );
+        assert_eq!(
+            evaluate_auto_next_preconditions(&AutoNextPreconditionInput {
+                user_speaking_or_dictating: true,
+                ..base()
+            }),
+            Err(AutoNextAbortReason::UserSpeakingOrDictating)
+        );
+
+        // Negative guards: user already manually switched Orca panes or worktrees.
+        assert_eq!(
+            evaluate_auto_next_preconditions(&AutoNextPreconditionInput {
+                current_win: Some(&different_pane_same_worktree),
+                ..base()
+            }),
+            Err(AutoNextAbortReason::FocusMovedOffSubmittedSurface)
+        );
+        assert_eq!(
+            evaluate_auto_next_preconditions(&AutoNextPreconditionInput {
+                current_win: Some(&different_worktree),
+                ..base()
+            }),
+            Err(AutoNextAbortReason::FocusMovedOffSubmittedSurface)
+        );
+
+        // Negative guards: stale delay (e.g., 3.4s slow CLI stall) or superseded submit.
+        assert_eq!(
+            evaluate_auto_next_preconditions(&AutoNextPreconditionInput {
+                elapsed_ms: FLOW_AUTO_ADVANCE_MAX_AGE_MS + 1,
+                ..base()
+            }),
+            Err(AutoNextAbortReason::StaleDelayExceeded)
+        );
+        assert_eq!(
+            evaluate_auto_next_preconditions(&AutoNextPreconditionInput {
+                current_gen: 8,
+                ..base()
+            }),
+            Err(AutoNextAbortReason::SupersededByNewerSubmit)
+        );
+        assert_eq!(
+            evaluate_auto_next_preconditions(&AutoNextPreconditionInput {
+                enabled_for_window: false,
+                ..base()
+            }),
+            Err(AutoNextAbortReason::Disabled)
+        );
+    }
+
+    #[test]
+    fn programmatic_focus_tags_auto_next_once_and_detects_quick_undo_jump() {
+        let mgr = ThreadWatchManager::new();
+        mgr.record_programmatic_focus(
+            "auto_next",
+            Some("card-ep-42".into()),
+            "Orca".into(),
+            Some("orca:worktree:alpha:pane:0".into()),
+            Some("Orca · alpha".into()),
+            Some("item-beta".into()),
+            "beta".into(),
+        );
+
+        // Activity-log trigger consumes once, preventing a stale "click" from leaking onto the jump.
+        assert_eq!(
+            mgr.take_recent_programmatic_focus_trigger(std::time::Duration::from_secs(3)),
+            Some(("auto_next", Some("beta".to_string())))
+        );
+        assert_eq!(
+            mgr.take_recent_programmatic_focus_trigger(std::time::Duration::from_secs(3)),
+            None
+        );
+
+        let now = Instant::now();
+        // Before departure is observed, staying on origin does NOT trigger undo_jump.
+        assert!(mgr
+            .observe_focus_for_undo_jump("orca:worktree:alpha:pane:0", now)
+            .is_none());
+        // Departure to the target surface arms undo_jump detection.
+        assert!(mgr
+            .observe_focus_for_undo_jump("orca:worktree:beta:pane:0", now)
+            .is_none());
+        // Returning to origin within 10s records an undo_jump with episode correlation.
+        let (mark, elapsed_ms) = mgr
+            .observe_focus_for_undo_jump(
+                "orca:worktree:alpha:pane:0",
+                now + std::time::Duration::from_millis(900),
+            )
+            .expect("expected undo_jump detection on quick return");
+        assert_eq!(mark.episode_id.as_deref(), Some("card-ep-42"));
+        assert_eq!(mark.to_title, "beta");
+        assert!(elapsed_ms >= 900);
+        // Consumed after firing once.
+        assert!(mgr
+            .observe_focus_for_undo_jump(
+                "orca:worktree:alpha:pane:0",
+                now + std::time::Duration::from_secs(1),
+            )
+            .is_none());
+
+        // Returning after the 10s window expires without firing undo_jump.
+        mgr.record_programmatic_focus(
+            "auto_next",
+            None,
+            "Orca".into(),
+            Some("orca:worktree:alpha:pane:0".into()),
+            None,
+            None,
+            "gamma".into(),
+        );
+        assert!(mgr
+            .observe_focus_for_undo_jump("orca:worktree:gamma:pane:0", now)
+            .is_none());
+        assert!(mgr
+            .observe_focus_for_undo_jump(
+                "orca:worktree:alpha:pane:0",
+                now + std::time::Duration::from_secs(UNDO_AUTO_NEXT_WINDOW_SECS + 1),
+            )
+            .is_none());
     }
 }

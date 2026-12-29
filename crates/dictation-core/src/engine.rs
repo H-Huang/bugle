@@ -245,6 +245,65 @@ pub fn normalize_stream_word(word: &str) -> String {
         .to_lowercase()
 }
 
+/// Rejects backward anchors (`candidate_end < target_end`) whose proposed suffix
+/// `proposed_norm[candidate_end..]` repeats words already typed inside the skipped region
+/// `already_norm[candidate_end..target_end]`. Legitimate backward anchors occur when an
+/// earlier section shrank (e.g. filler removal), leaving genuinely new words after the anchor;
+/// false matches on an earlier occurrence of a repeated phrase (e.g. `"you know"`, `"and then"`,
+/// `"what do"`) immediately echo the skipped clause.
+fn would_rewind_duplicate_skipped_words(
+    already_norm: &[String],
+    proposed_norm: &[String],
+    candidate_end: usize,
+    target_end: usize,
+) -> bool {
+    if candidate_end >= target_end || candidate_end >= proposed_norm.len() {
+        return false;
+    }
+    let skipped = &already_norm[candidate_end..target_end.min(already_norm.len())];
+    let proposed = &proposed_norm[candidate_end..];
+    if skipped.is_empty() || proposed.is_empty() {
+        return false;
+    }
+    // 1. Immediate continuation echo: first appended word matches first skipped word.
+    if skipped.len() >= 2 && !skipped[0].is_empty() && proposed[0] == skipped[0] {
+        return true;
+    }
+    let lookahead_len = proposed.len().min(skipped.len() + 4);
+    let proposed_window = &proposed[..lookahead_len];
+    // 2. Shared consecutive 2-word bigram between skipped span and proposed suffix.
+    if skipped.len() >= 2 && proposed_window.len() >= 2 {
+        for sw in skipped.windows(2) {
+            if sw[0].is_empty() || sw[1].is_empty() {
+                continue;
+            }
+            if proposed_window.windows(2).any(|pw| pw == sw) {
+                return true;
+            }
+        }
+    }
+    // 3. >= 50% ordered word overlap across >= 3 skipped words.
+    if skipped.len() >= 3 {
+        let mut matched = 0usize;
+        let mut non_empty = 0usize;
+        let mut p_idx = 0usize;
+        for sw in skipped {
+            if sw.is_empty() {
+                continue;
+            }
+            non_empty += 1;
+            if let Some(rel) = proposed_window[p_idx..].iter().position(|pw| pw == sw) {
+                matched += 1;
+                p_idx += rel + 1;
+            }
+        }
+        if non_empty >= 3 && matched * 2 >= non_empty {
+            return true;
+        }
+    }
+    false
+}
+
 /// Computes the stabilized target string that should currently be present in the focused app's
 /// text box during live streaming dictation.
 ///
@@ -399,10 +458,65 @@ pub fn compute_live_target_text(
                 )
             }
         };
+    // Allow a 2-pass-agreed contraction when `already_typed` ended with a partially-typed
+    // multi-word phrase restart (e.g. `"What do you what do"` -> `"What do you think?"` or
+    // `"Yeah, check the check"` -> `"Yeah, check the"`) that collapsed once the repeated phrase
+    // completed and `collapse_spoken_disfluencies` removed the restart. Strictly requires:
+    // - 2 agreeing passes (`pause_commit && allow_pause_commit`),
+    // - 1–2 trailing words in `already_typed` that form a prefix of the immediately preceding
+    //   2–3 word distinct-word phrase, and
+    // - an in-tail edit strictly within `MAX_LIVE_BACKSPACES` (never crossing sentence boundaries).
+    let allow_disfluency_collapse_contraction = pause_commit
+        && allow_pause_commit
+        && limit >= 2
+        && limit < already_word_count
+        && limit + 2 >= already_word_count
+        && {
+            let div_idx = already_norm
+                .iter()
+                .zip(curr_norm[..limit].iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let already_tail = &already_norm[div_idx..];
+            let is_partial_phrase_restart = div_idx >= 2
+                && !already_tail.is_empty()
+                && already_tail.len() <= 2
+                && already_tail.iter().all(|w| !w.is_empty())
+                && (2..=3usize).any(|phrase_len| {
+                    div_idx >= phrase_len && {
+                        let prev_phrase = &already_norm[div_idx - phrase_len..div_idx];
+                        let has_distinct_words =
+                            prev_phrase.iter().any(|w| w != &prev_phrase[0]);
+                        has_distinct_words && prev_phrase.starts_with(already_tail)
+                    }
+                });
+            if !is_partial_phrase_restart {
+                false
+            } else {
+                let mut candidate_words: Vec<String> = curr_words[..limit]
+                    .iter()
+                    .map(|w| (*w).to_string())
+                    .collect();
+                if let Some(last) = candidate_words.last_mut() {
+                    let trimmed = last.trim_end_matches(['.', ',', ';', '?', '!']);
+                    if !trimmed.is_empty() {
+                        *last = trimmed.to_string();
+                    }
+                }
+                let candidate = candidate_words.join(" ");
+                let desired_stable = stabilize_prefix_words(already_typed, &candidate);
+                let total_chars = already_typed.chars().count();
+                let allowed_bs = total_chars
+                    .saturating_sub(locked_prefix_chars(already_typed, MAX_LIVE_BACKSPACES));
+                compute_text_replace_diff(already_typed, &desired_stable)
+                    .is_some_and(|(bs, _)| bs <= allowed_bs)
+            }
+        };
     if limit < already_word_count
         && !allow_compound_contraction
         && !allow_anchored_contraction
         && !allow_in_tail_rewrite_contraction
+        && !allow_disfluency_collapse_contraction
     {
         // An earlier locked word wobbled (e.g. "always on" <-> "always-on", "safe" <-> "saved",
         // "lock" <-> "locked") or `already_typed` has more words than `curr` after an earlier
@@ -414,32 +528,41 @@ pub fn compute_live_target_text(
         //    the held backward"), anchor on the 2-3 words immediately BEFORE the last word in
         //    both `prev` and `curr` and replace ONLY that single trailing word once agreed.
 
-        let find_anchor_end = |haystack: &[String], anchor: &[String]| -> Option<usize> {
-            let anchor_len = anchor.len();
-            if haystack.len() < anchor_len {
-                return None;
-            }
-            let target_end = already_word_count.min(haystack.len());
-            // Keep anchor alignment strictly local to the active cursor so common 2-3 word
-            // phrases (like "look at") can NEVER jump back to an earlier sentence from minutes
-            // ago and re-paste hundreds of characters of prior text!
-            let max_dist = if anchor_len == 1 { 4usize } else { 18usize };
-            let max_tail_offset = if anchor_len == 1 { 12usize } else { 24usize };
-            let mut best: Option<(usize, usize)> = None;
-            for start in 0..=haystack.len() - anchor_len {
-                if &haystack[start..start + anchor_len] == anchor {
-                    let end = start + anchor_len;
-                    if haystack.len().saturating_sub(end) > max_tail_offset {
-                        continue;
-                    }
-                    let dist = end.abs_diff(target_end);
-                    if dist <= max_dist && best.map(|(_, d)| dist < d).unwrap_or(true) {
-                        best = Some((end, dist));
+        let find_anchor_end =
+            |haystack: &[String], anchor: &[String], anchor_target_end: usize| -> Option<usize> {
+                let anchor_len = anchor.len();
+                if haystack.len() < anchor_len {
+                    return None;
+                }
+                let target_end = anchor_target_end.min(haystack.len());
+                // Keep anchor alignment strictly local to the active cursor so common 2-3 word
+                // phrases (like "look at") can NEVER jump back to an earlier sentence from minutes
+                // ago and re-paste hundreds of characters of prior text!
+                let max_dist = if anchor_len == 1 { 4usize } else { 18usize };
+                let max_tail_offset = if anchor_len == 1 { 12usize } else { 24usize };
+                let mut best: Option<(usize, usize)> = None;
+                for start in 0..=haystack.len() - anchor_len {
+                    if &haystack[start..start + anchor_len] == anchor {
+                        let end = start + anchor_len;
+                        if haystack.len().saturating_sub(end) > max_tail_offset {
+                            continue;
+                        }
+                        if would_rewind_duplicate_skipped_words(
+                            &already_norm,
+                            haystack,
+                            end,
+                            anchor_target_end,
+                        ) {
+                            continue;
+                        }
+                        let dist = end.abs_diff(target_end);
+                        if dist <= max_dist && best.map(|(_, d)| dist < d).unwrap_or(true) {
+                            best = Some((end, dist));
+                        }
                     }
                 }
-            }
-            best.map(|(end, _)| end)
-        };
+                best.map(|(end, _)| end)
+            };
 
         let agreed_suffix_after = |p_end: usize, c_end: usize| -> usize {
             let mut suffix_agreed = 0usize;
@@ -492,8 +615,8 @@ pub fn compute_live_target_text(
                 continue;
             }
             if let (Some(p_end), Some(c_end)) = (
-                find_anchor_end(&prev_norm, anchor),
-                find_anchor_end(&curr_norm, anchor),
+                find_anchor_end(&prev_norm, anchor, already_word_count),
+                find_anchor_end(&curr_norm, anchor, already_word_count),
             ) {
                 let suffix_limit = agreed_suffix_after(p_end, c_end);
                 if suffix_limit > 0 {
@@ -515,6 +638,20 @@ pub fn compute_live_target_text(
                                 .collect();
                             if !punct.is_empty() {
                                 typed_last.push_str(&punct);
+                            }
+                        } else if typed_last.ends_with(['.', '!', '?'])
+                            && !curr_anchor_last.ends_with(['.', ',', ';', ':', '!', '?'])
+                            && curr_words.get(c_end).is_some_and(|next_w| {
+                                next_w.chars().next().is_some_and(|c| c.is_lowercase())
+                            })
+                        {
+                            // If provisional terminal punctuation was flushed on a pause/countdown
+                            // arm and the speaker resumed continuing the same sentence in lowercase
+                            // ("Any other changes I need to add?" -> "...add right now"), strip the
+                            // stale `?`/`.` so live diff cleanly replaces it with 1 backspace.
+                            let stripped = typed_last.trim_end_matches(['.', '!', '?']);
+                            if !stripped.is_empty() {
+                                *typed_last = stripped.to_string();
                             }
                         }
                     }
@@ -546,8 +683,8 @@ pub fn compute_live_target_text(
                         continue;
                     }
                     if let (Some(p_end), Some(c_end)) = (
-                        find_anchor_end(&prev_norm, anchor),
-                        find_anchor_end(&curr_norm, anchor),
+                        find_anchor_end(&prev_norm, anchor, penult_end),
+                        find_anchor_end(&curr_norm, anchor, penult_end),
                     ) {
                         let suffix_limit = agreed_suffix_after(p_end, c_end);
                         if suffix_limit > 0
@@ -723,10 +860,21 @@ pub fn stabilize_prefix_words(already_typed: &str, desired: &str) -> String {
             d_norm[di].is_empty() && a_words[ai] == d_words[di]
         };
         if same {
-            // Preserve exact already-typed spelling/casing/punctuation for all matched words, EXCEPT if
-            // the final matched word is also the last word of `already_typed` and `desired` purely appends
-            // terminal punctuation to it (e.g. "world" -> "world?" is a 0-backspace append!).
-            if ai + 1 == a_words.len() && d_words[di].starts_with(a_words[ai]) {
+            // Preserve exact already-typed spelling/casing/punctuation for all matched words, EXCEPT:
+            // 1. If the final matched word is also the last word of `already_typed` and `desired`
+            //    purely appends terminal punctuation to it (e.g. "world" -> "world?" is a 0-backspace append!).
+            // 2. If the final matched word of `already_typed` ends with provisional terminal
+            //    punctuation (`?`, `!`, `.`) that `desired` dropped because the speaker continued
+            //    the same sentence in lowercase (e.g. "add?" -> "add right now" is a 1-backspace strip!).
+            let strips_provisional_end_punct = ai + 1 == a_words.len()
+                && a_words[ai].ends_with(['.', '!', '?'])
+                && a_words[ai].trim_end_matches(['.', '!', '?']) == d_words[di]
+                && d_words
+                    .get(di + 1)
+                    .is_some_and(|next_w| next_w.chars().next().is_some_and(|c| c.is_lowercase()));
+            if (ai + 1 == a_words.len() && d_words[di].starts_with(a_words[ai]))
+                || strips_provisional_end_punct
+            {
                 out_words.push(d_words[di].to_string());
             } else {
                 out_words.push(a_words[ai].to_string());
@@ -1019,61 +1167,6 @@ pub fn compute_safe_tail_diff_detailed(
         }
     };
 
-    // Reject backward anchors (`candidate_end < target_end`) whose proposed suffix
-    // `desired_norm[candidate_end..]` repeats words already typed inside the skipped region
-    // `already_norm[candidate_end..target_end]`. Legitimate backward anchors occur when an
-    // earlier section shrank (e.g. filler removal), leaving genuinely new words after the anchor;
-    // false matches on an earlier occurrence of a repeated phrase (e.g. `"you know"`, `"and then"`)
-    // immediately echo the skipped clause.
-    let would_rewind_duplicate_skipped_words =
-        |candidate_end: usize, target_end: usize| -> bool {
-            if candidate_end >= target_end || candidate_end >= desired_norm.len() {
-                return false;
-            }
-            let skipped = &already_norm[candidate_end..target_end.min(already_norm.len())];
-            let proposed = &desired_norm[candidate_end..];
-            if skipped.is_empty() || proposed.is_empty() {
-                return false;
-            }
-            // 1. Immediate continuation echo: first appended word matches first skipped word.
-            if skipped.len() >= 2 && !skipped[0].is_empty() && proposed[0] == skipped[0] {
-                return true;
-            }
-            let lookahead_len = proposed.len().min(skipped.len() + 4);
-            let proposed_window = &proposed[..lookahead_len];
-            // 2. Shared consecutive 2-word bigram between skipped span and proposed suffix.
-            if skipped.len() >= 2 && proposed_window.len() >= 2 {
-                for sw in skipped.windows(2) {
-                    if sw[0].is_empty() || sw[1].is_empty() {
-                        continue;
-                    }
-                    if proposed_window.windows(2).any(|pw| pw == sw) {
-                        return true;
-                    }
-                }
-            }
-            // 3. >= 50% ordered word overlap across >= 3 skipped words.
-            if skipped.len() >= 3 {
-                let mut matched = 0usize;
-                let mut non_empty = 0usize;
-                let mut p_idx = 0usize;
-                for sw in skipped {
-                    if sw.is_empty() {
-                        continue;
-                    }
-                    non_empty += 1;
-                    if let Some(rel) = proposed_window[p_idx..].iter().position(|pw| pw == sw) {
-                        matched += 1;
-                        p_idx += rel + 1;
-                    }
-                }
-                if non_empty >= 3 && matched * 2 >= non_empty {
-                    return true;
-                }
-            }
-            false
-        };
-
     let find_tail_anchor = |anchor_lens: &[usize]| -> Option<usize> {
         for &anchor_len in anchor_lens {
             if already_norm.len() < anchor_len || desired_norm.len() < anchor_len {
@@ -1091,22 +1184,47 @@ pub fn compute_safe_tail_diff_detailed(
             }
             let max_dist = if anchor_len == 1 { 2usize } else { 24usize };
 
-            // Pick the match whose end index is closest to `already_words.len()` (avoids re-typing earlier clauses).
+            // Pick the match that maximizes the contiguous trailing suffix shared with
+            // `already_norm` (up to 8 words) so a repeated 2–3 word tail (e.g. `"what do you
+            // what do you"`, `"I don't know. I don't know"`) always aligns at the TRUE end even
+            // when an earlier locked section grew by 1–2 words; break ties by smallest `dist`.
             let target_end = already_words.len();
-            let mut best: Option<(usize, usize)> = None;
+            let mut best: Option<(usize, usize, usize)> = None;
             for start in 0..=desired_norm.len() - anchor_len {
                 if &desired_norm[start..start + anchor_len] == anchor {
                     let end = start + anchor_len;
                     let dist = end.abs_diff(target_end);
                     if dist <= max_dist
-                        && !would_rewind_duplicate_skipped_words(end, target_end)
-                        && best.map(|(_, d)| dist < d).unwrap_or(true)
+                        && !would_rewind_duplicate_skipped_words(
+                            &already_norm,
+                            &desired_norm,
+                            end,
+                            target_end,
+                        )
                     {
-                        best = Some((end, dist));
+                        let max_ext = end.min(already_norm.len()).min(8);
+                        let mut matched_len = anchor_len;
+                        while matched_len < max_ext
+                            && !already_norm[already_norm.len() - 1 - matched_len].is_empty()
+                            && already_norm[already_norm.len() - 1 - matched_len]
+                                == desired_norm[end - 1 - matched_len]
+                        {
+                            matched_len += 1;
+                        }
+                        let better = match best {
+                            None => true,
+                            Some((_, best_len, best_dist)) => {
+                                matched_len > best_len
+                                    || (matched_len == best_len && dist < best_dist)
+                            }
+                        };
+                        if better {
+                            best = Some((end, matched_len, dist));
+                        }
                     }
                 }
             }
-            if let Some((end, _)) = best {
+            if let Some((end, _, _)) = best {
                 return Some(end);
             }
         }
@@ -1167,7 +1285,12 @@ pub fn compute_safe_tail_diff_detailed(
                         let end = start + anchor_len;
                         let dist = end.abs_diff(penult_end);
                         if dist <= max_penult_dist
-                            && !would_rewind_duplicate_skipped_words(end, penult_end)
+                            && !would_rewind_duplicate_skipped_words(
+                                &already_norm,
+                                &desired_norm,
+                                end,
+                                penult_end,
+                            )
                             && best.map(|(_, d)| dist < d).unwrap_or(true)
                         {
                             best = Some((end, dist));
@@ -3351,11 +3474,44 @@ impl LiveDictationEngine {
                             }
                         }
                         // Reject equal-length or shorter in-place wobbles without new words,
-                        // and never append mid-word fragments (e.g. `keep` cutting inside a word).
+                        // mid-word fragments (e.g. `keep` cutting inside a word), and in-place
+                        // clause rewrites/restarts that echo `deleted_words` near the front of
+                        // `inserted_words` (e.g. `"What do you think"` -> `"Um what do you what do
+                        // you"` when `"think"` is held back or mutated). Without this echo guard,
+                        // a 0-backspace fallback would append the rewritten clause directly after
+                        // the locked sentence and duplicate it.
                         let starts_mid_word = keep > 0
                             && !typed_chars[keep - 1].is_whitespace()
                             && !diff.insert.starts_with(char::is_whitespace);
-                        if inserted_words.len() <= deleted_words.len() || starts_mid_word {
+                        let echo_window_len = (deleted_words.len() + 2).min(inserted_words.len());
+                        let echo_window = &inserted_words[..echo_window_len];
+                        let echoes_deleted_bigram = deleted_words.windows(2).any(|dw| {
+                            !dw[0].is_empty()
+                                && !dw[1].is_empty()
+                                && echo_window.windows(2).any(|iw| iw == dw)
+                        });
+                        let echoes_deleted_majority = {
+                            let mut matched = 0usize;
+                            let mut non_empty = 0usize;
+                            let mut idx = 0usize;
+                            for dw in &deleted_words {
+                                if dw.is_empty() {
+                                    continue;
+                                }
+                                non_empty += 1;
+                                if let Some(rel) = echo_window[idx..].iter().position(|iw| iw == dw)
+                                {
+                                    matched += 1;
+                                    idx += rel + 1;
+                                }
+                            }
+                            matched >= 2 && matched * 2 >= non_empty
+                        };
+                        if inserted_words.len() <= deleted_words.len()
+                            || starts_mid_word
+                            || echoes_deleted_bigram
+                            || echoes_deleted_majority
+                        {
                             return None;
                         }
                         let mut append = String::new();
@@ -6608,5 +6764,193 @@ mod tests {
             apply_tail_edit(already, diff.backspaces, &diff.insert),
             "So um like I uh really want to check the latency benchmark right now."
         );
+    }
+
+    #[test]
+    fn confirmed_sentence_lock_never_echo_appends_rewritten_clause() {
+        // Real streaming repro (Parakeet TDT single-model mode):
+        // After 3 identical passes confirm "What do you think?" and arm confirmed_sentence_lock_chars,
+        // a pass that rewrites the front of that locked clause while holding back or mutating the
+        // final word ("Um what do you what do you think?" -> desired "...Um what do you what do you",
+        // or "Actually what do you thinking about?") MUST NOT blindly 0-backspace-append the rewritten
+        // clause right after "What do you think".
+        let mut engine = LiveDictationEngine::new(false);
+        let p0 = engine
+            .plan_pass(
+                16_000,
+                "The submission hasn't really been slow, so I'm thinking we should actually remove that. What do you think?",
+            )
+            .expect("p0");
+        engine.commit_pass(&p0, true);
+        for i in 2..=4usize {
+            let p = engine
+                .plan_pass(
+                    i * 16_000,
+                    "The submission hasn't really been slow, so I'm thinking we should actually remove that. What do you think?",
+                )
+                .expect("confirm pass");
+            engine.commit_pass(&p, true);
+        }
+        assert!(engine.typed_text.ends_with("remove that. What do you think"));
+        assert!(engine.confirmed_sentence_lock_chars > 0);
+
+        // 1. Oscillating pass inserting leading filler + repeated phrase while holding back "think?":
+        let osc = engine
+            .plan_pass(
+                5 * 16_000,
+                "The submission hasn't really been slow, so I'm thinking we should actually remove that. Um what do you what do you think?",
+            )
+            .expect("osc pass");
+        assert_eq!(
+            osc.delta, None,
+            "confirmed-sentence lock must reject echo rewrite instead of appending 'Um what do you what do you': {:?}",
+            osc.delta
+        );
+        engine.commit_pass(&osc, false);
+
+        // 2. Neighboring case: non-filler leading rewrite + mutated final word ("think" -> "thinking"):
+        let rewrite = engine
+            .plan_pass(
+                6 * 16_000,
+                "The submission hasn't really been slow, so I'm thinking we should actually remove that. Wait what do you thinking about this?",
+            )
+            .expect("rewrite pass");
+        assert_eq!(
+            rewrite.delta, None,
+            "confirmed-sentence lock must reject echo rewrite when final word mutates: {:?}",
+            rewrite.delta
+        );
+
+        // 3. Negative guard: genuinely new sentence replacing a dropped short confirmed sentence
+        //    ("Good point." -> "That makes total sense right now.") must STILL append cleanly with 0 backspaces.
+        let mut guard_engine = LiveDictationEngine::new(false);
+        for i in 1..=4usize {
+            let p = guard_engine
+                .plan_pass(i * 16_000, "Good point.")
+                .expect("guard confirm");
+            guard_engine.commit_pass(&p, true);
+        }
+        assert_eq!(guard_engine.typed_text, "Good point");
+        assert!(guard_engine.confirmed_sentence_lock_chars > 0);
+        let next = guard_engine
+            .plan_pass(5 * 16_000, "That makes total sense right now.")
+            .expect("new sentence");
+        assert_eq!(next.strategy, Some(DiffStrategy::LockedPrefixAnchorAppend));
+        assert_eq!(next.delta, Some((0, " That makes total sense right".to_string())));
+    }
+
+    #[test]
+    fn partial_phrase_restart_contracts_cleanly_when_disfluency_collapses() {
+        // Positive case 1: 3-word phrase restart where 2 words got typed before the 3rd word
+        // arrived and `collapse_spoken_disfluencies` collapsed `"What do you what do you think?"`
+        // into `"What do you think?"`.
+        let desired = compute_live_target_text(
+            "What do you think?",
+            "What do you think?",
+            "What do you what do",
+            true,
+        );
+        assert_eq!(desired.as_deref(), Some("What do you think"));
+        let diff = compute_safe_tail_diff_detailed(
+            "What do you what do",
+            desired.as_deref().unwrap(),
+            MAX_LIVE_BACKSPACES,
+        )
+        .expect("should repair partially typed restart");
+        assert_eq!(
+            apply_tail_edit("What do you what do", diff.backspaces, &diff.insert),
+            "What do you think"
+        );
+
+        // Positive case 2: 2-word phrase restart (`"Yeah, check the check"` -> `"Yeah, check the"`).
+        let desired2 = compute_live_target_text(
+            "Yeah, check the",
+            "Yeah, check the",
+            "Yeah, check the check",
+            true,
+        );
+        assert_eq!(desired2.as_deref(), Some("Yeah, check the"));
+
+        // Negative guard 1: single-pass oscillation (`allow_pause_commit = false`) must NOT contract.
+        assert_eq!(
+            compute_live_target_text(
+                "What do you think?",
+                "What do you think?",
+                "What do you what do",
+                false,
+            ),
+            None
+        );
+
+        // Negative guard 2: deliberate single-word repetition (`"Hello hello hello"` -> `"Hello hello"`)
+        // must NOT be contracted.
+        assert_eq!(
+            compute_live_target_text("Hello hello", "Hello hello", "Hello hello hello", true),
+            None
+        );
+
+        // Negative guard 3: non-restart trailing word drop (`"What does this work for"` -> `"What does this work"`)
+        // must stay rejected.
+        assert_eq!(
+            compute_live_target_text(
+                "What does this work",
+                "What does this work",
+                "What does this work for",
+                true,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn tail_anchor_prefers_longest_matching_suffix_over_closer_repeated_earlier_phrase() {
+        // When an earlier locked section grows by 2 words (`"I'm I'm"` + `"Um"`), the earlier copy
+        // of a repeated 3-word tail (`"what do you"`) can sit closer to `already_words.len()` than
+        // the true end (`"what do you what do you"`). Preferring the longest contiguous matching
+        // suffix aligns at the true end and appends only `" think"` instead of a 3rd `"what do you"`.
+        let already = "The submission hasn't really been slow, so I'm thinking we should actually remove that. What do you what do you";
+        let desired = "The submission hasn't really been slow, so I'm I'm thinking we should actually remove that. Um what do you what do you think";
+        let diff = compute_safe_tail_diff_detailed(already, desired, MAX_LIVE_BACKSPACES)
+            .expect("should anchor at the true end");
+        assert_eq!(diff.backspaces, 0);
+        assert_eq!(diff.strategy, DiffStrategy::LockedPrefixAnchorAppend);
+        assert_eq!(diff.insert, " think");
+    }
+
+    #[test]
+    fn provisional_terminal_punct_strips_on_lowercase_continuation_and_stays_on_new_sentence() {
+        // After provisional `?` is flushed when Smart Turn arms a countdown, if the user resumes
+        // speaking the SAME sentence in lowercase, `exact_tail` strips the stale `?` cleanly
+        // (1 backspace + continuation) instead of leaving `"add? right now"`.
+        let already = "Any other changes I need to add?";
+        let same_sentence = compute_live_target_text(
+            "Any other changes I need to add right now?",
+            "Any other changes I need to add right now?",
+            already,
+            true,
+        )
+        .expect("should produce continuation target");
+        assert_eq!(same_sentence, "Any other changes I need to add right now");
+        let diff = compute_safe_tail_diff_detailed(already, &same_sentence, MAX_LIVE_BACKSPACES)
+            .expect("should diff cleanly");
+        assert_eq!(diff.backspaces, 1);
+        assert_eq!(diff.insert, " right now");
+
+        // If the user starts a NEW capitalized sentence, the `?` stays intact with 0 backspaces.
+        let new_sentence = compute_live_target_text(
+            "Any other changes I need to add? Also check tests.",
+            "Any other changes I need to add? Also check tests.",
+            already,
+            true,
+        )
+        .expect("should produce new-sentence target");
+        assert_eq!(
+            new_sentence,
+            "Any other changes I need to add? Also check tests"
+        );
+        let diff2 = compute_safe_tail_diff_detailed(already, &new_sentence, MAX_LIVE_BACKSPACES)
+            .expect("should append new sentence cleanly");
+        assert_eq!(diff2.backspaces, 0);
+        assert_eq!(diff2.insert, " Also check tests");
     }
 }

@@ -1095,6 +1095,7 @@ export interface McpClientStatus {
 
 export interface McpToolLatencyStats {
   calls: number;
+  errorCalls?: number;
   avgMs: number;
   p95Ms: number;
   maxMs: number;
@@ -1112,6 +1113,7 @@ export interface McpSlowCall {
 
 export interface McpUsageStats {
   totalCalls: number;
+  errorCalls?: number;
   lastCalledAt?: string | null;
   lastTool?: string | null;
   toolCounts: Record<string, number>;
@@ -1119,6 +1121,50 @@ export interface McpUsageStats {
   slowCalls?: number;
   toolLatencies?: Record<string, McpToolLatencyStats>;
   recentSlowCalls?: McpSlowCall[];
+}
+
+export interface McpToolUsageBucketStats {
+  toolName: string;
+  calls: number;
+  share: number;
+  errorCalls: number;
+  errorRate: number;
+  slowCalls: number;
+  avgMs: number;
+  p95Ms: number;
+  maxMs: number;
+  avgPayloadBytes: number;
+  maxPayloadBytes: number;
+  lastUsedMs: number;
+}
+
+export interface McpClientUsageStats {
+  clientName: string;
+  calls: number;
+  share: number;
+  errorCalls: number;
+  lastUsedMs: number;
+}
+
+export interface McpDailyUsageBucket {
+  day: string;
+  calls: number;
+  errorCalls: number;
+}
+
+export interface McpToolUsageAnalyticsSummary {
+  sinceDays: number;
+  totalCalls: number;
+  errorCalls: number;
+  errorRate: number;
+  slowCalls: number;
+  totalPayloadBytes: number;
+  uniqueToolsUsed: number;
+  registeredToolCount: number;
+  byTool: McpToolUsageBucketStats[];
+  unusedTools: string[];
+  byClient: McpClientUsageStats[];
+  byDay: McpDailyUsageBucket[];
 }
 
 export interface StageLatencySummary {
@@ -1684,6 +1730,7 @@ export interface MemoryDbTableCounts {
   devFrictionSignals: number;
   devFlags: number;
   shortcutUsageEvents?: number;
+  mcpToolEvents?: number;
   workEpisodes: number;
   workEvents: number;
 }

@@ -393,7 +393,7 @@ describe("getFollowupQuestions & AmbientSuggestionStrip", () => {
     ).toEqual({
       hasBody: true,
       width: 360,
-      height: 90,
+      height: 94,
     });
 
     expect(
@@ -405,7 +405,7 @@ describe("getFollowupQuestions & AmbientSuggestionStrip", () => {
     ).toEqual({
       hasBody: true,
       width: 400,
-      height: 90,
+      height: 94,
     });
 
     expect(
@@ -506,7 +506,7 @@ describe("getFollowupQuestions & AmbientSuggestionStrip", () => {
     ).toEqual({
       hasBody: true,
       width: 460,
-      height: 90,
+      height: 94,
     });
 
     expect(
@@ -519,7 +519,7 @@ describe("getFollowupQuestions & AmbientSuggestionStrip", () => {
     ).toEqual({
       hasBody: true,
       width: 360,
-      height: 144,
+      height: 148,
     });
   });
 

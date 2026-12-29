@@ -62,6 +62,7 @@ import type {
   InstalledAdapter,
   InstalledTool,
   McpClientStatus,
+  McpToolUsageAnalyticsSummary,
   McpUsageStats,
   OwnerVoiceprintStatus,
   OwnerVoiceTestResult,
@@ -666,6 +667,9 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   const [devFlagFeedback, setDevFlagFeedback] = useState<string | null>(null);
   const [mcpClients, setMcpClients] = useState<McpClientStatus[]>([]);
   const [mcpUsage, setMcpUsage] = useState<McpUsageStats | null>(null);
+  const [mcpAnalytics, setMcpAnalytics] =
+    useState<McpToolUsageAnalyticsSummary | null>(null);
+  const [mcpAnalyticsDays, setMcpAnalyticsDays] = useState<number>(30);
   const [pipelinePerf, setPipelinePerf] = useState<PipelinePerfReport | null>(
     null
   );
@@ -1177,6 +1181,14 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           .getPipelinePerfStats()
           .then((report) => {
             if (!disposed && report) setPipelinePerf(report);
+          })
+          .catch(() => {});
+      }
+      if (tab === "developer" && typeof api.getMcpUsageAnalytics === "function") {
+        api
+          .getMcpUsageAnalytics(mcpAnalyticsDays)
+          .then((summary) => {
+            if (!disposed && summary) setMcpAnalytics(summary);
           })
           .catch(() => {});
       }
@@ -7608,6 +7620,14 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           })
                           .catch(() => {})
                           .finally(() => setRefreshingPerf(false));
+                        if (typeof api.getMcpUsageAnalytics === "function") {
+                          void api
+                            .getMcpUsageAnalytics(mcpAnalyticsDays)
+                            .then((summary) => {
+                              if (summary) setMcpAnalytics(summary);
+                            })
+                            .catch(() => {});
+                        }
                       }}
                       className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-200 transition hover:bg-white/10 disabled:opacity-50"
                     >
@@ -7811,6 +7831,149 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                             )}
                           </tbody>
                         </table>
+                      </div>
+                    )}
+
+                    {mcpAnalytics && (
+                      <div className="space-y-2 rounded-lg border border-white/[0.07] bg-slate-950/60 p-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-[10.5px] font-medium text-slate-200">
+                            Persistent MCP Usage ({mcpAnalytics.sinceDays}d)
+                          </div>
+                          <div className="flex items-center gap-1">
+                            {[7, 30, 90].map((d) => (
+                              <button
+                                key={d}
+                                type="button"
+                                onClick={() => {
+                                  setMcpAnalyticsDays(d);
+                                  if (typeof api.getMcpUsageAnalytics === "function") {
+                                    void api
+                                      .getMcpUsageAnalytics(d)
+                                      .then((summary) => {
+                                        if (summary) setMcpAnalytics(summary);
+                                      })
+                                      .catch(() => {});
+                                  }
+                                }}
+                                className={`rounded px-1.5 py-0.5 text-[9.5px] font-medium transition ${
+                                  mcpAnalyticsDays === d
+                                    ? "bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/40"
+                                    : "bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200"
+                                }`}
+                              >
+                                {d}d
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-300">
+                          <span className="rounded bg-white/[0.05] px-1.5 py-0.5">
+                            Calls:{" "}
+                            <strong className="text-slate-100">
+                              {mcpAnalytics.totalCalls}
+                            </strong>
+                          </span>
+                          <span className="rounded bg-white/[0.05] px-1.5 py-0.5">
+                            Tools used:{" "}
+                            <strong className="text-slate-100">
+                              {mcpAnalytics.uniqueToolsUsed}/{mcpAnalytics.registeredToolCount}
+                            </strong>
+                          </span>
+                          <span className="rounded bg-white/[0.05] px-1.5 py-0.5">
+                            Errors:{" "}
+                            <strong
+                              className={
+                                mcpAnalytics.errorCalls > 0
+                                  ? "text-rose-300"
+                                  : "text-emerald-300"
+                              }
+                            >
+                              {mcpAnalytics.errorCalls} (
+                              {(mcpAnalytics.errorRate * 100).toFixed(1)}%)
+                            </strong>
+                          </span>
+                          <span className="rounded bg-white/[0.05] px-1.5 py-0.5">
+                            Total payload:{" "}
+                            <strong className="text-slate-100">
+                              {(mcpAnalytics.totalPayloadBytes / 1024).toFixed(1)} KB
+                            </strong>
+                          </span>
+                        </div>
+                        {mcpAnalytics.byClient.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1 text-[9.5px] text-slate-400">
+                            <span>Clients:</span>
+                            {mcpAnalytics.byClient.map((c) => (
+                              <span
+                                key={c.clientName}
+                                className="rounded bg-white/[0.04] px-1.5 py-0.5 font-mono text-slate-300"
+                              >
+                                {c.clientName}: {c.calls}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {mcpAnalytics.byTool.length > 0 ? (
+                          <div className="overflow-hidden rounded border border-white/[0.06] bg-slate-950/70">
+                            <table className="w-full border-collapse text-left font-mono text-[10px]">
+                              <thead>
+                                <tr className="border-b border-white/[0.07] text-slate-400">
+                                  <th className="px-2 py-1 font-sans font-medium">Tool</th>
+                                  <th className="px-2 py-1 text-right font-medium">calls</th>
+                                  <th className="px-2 py-1 text-right font-medium">share</th>
+                                  <th className="px-2 py-1 text-right font-medium">err</th>
+                                  <th className="px-2 py-1 text-right font-medium">p95</th>
+                                  <th className="px-2 py-1 text-right font-medium">avg KB</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {mcpAnalytics.byTool.slice(0, 12).map((row) => (
+                                  <tr
+                                    key={row.toolName}
+                                    className="border-b border-white/[0.04] last:border-b-0"
+                                  >
+                                    <td className="px-2 py-1 text-sky-200">{row.toolName}</td>
+                                    <td className="px-2 py-1 text-right text-slate-200">
+                                      {row.calls}
+                                    </td>
+                                    <td className="px-2 py-1 text-right text-slate-400">
+                                      {(row.share * 100).toFixed(0)}%
+                                    </td>
+                                    <td
+                                      className={`px-2 py-1 text-right ${
+                                        row.errorCalls > 0
+                                          ? "text-rose-300"
+                                          : "text-slate-500"
+                                      }`}
+                                    >
+                                      {row.errorCalls}
+                                    </td>
+                                    <td className="px-2 py-1 text-right text-slate-300">
+                                      {row.p95Ms.toFixed(1)}ms
+                                    </td>
+                                    <td className="px-2 py-1 text-right text-slate-400">
+                                      {(row.avgPayloadBytes / 1024).toFixed(1)}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        ) : (
+                          <div className="text-[10px] text-slate-400">
+                            No persistent MCP tool calls logged in this window yet.
+                          </div>
+                        )}
+                        {mcpAnalytics.unusedTools.length > 0 && (
+                          <div className="text-[9.5px] leading-relaxed text-slate-400">
+                            <span className="font-medium text-slate-300">
+                              Unused ({mcpAnalytics.unusedTools.length}):
+                            </span>{" "}
+                            <span className="font-mono">
+                              {mcpAnalytics.unusedTools.join(", ")}
+                            </span>
+                          </div>
+                        )}
                       </div>
                     )}
 

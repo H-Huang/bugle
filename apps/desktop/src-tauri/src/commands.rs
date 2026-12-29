@@ -1796,6 +1796,39 @@ pub(crate) fn spawn_dev_utterance_recording(
     anomalies: Vec<String>,
     processed_pcm_16k: Option<Vec<f32>>,
 ) {
+    spawn_dev_utterance_recording_with_meta(
+        state,
+        source,
+        app_name,
+        context_label,
+        raw_transcript,
+        typed_text,
+        final_text,
+        model,
+        vad_threshold,
+        dropped_words,
+        anomalies,
+        processed_pcm_16k,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_dev_utterance_recording_with_meta(
+    state: AppState,
+    source: &'static str,
+    app_name: String,
+    context_label: Option<String>,
+    raw_transcript: String,
+    typed_text: Option<String>,
+    final_text: String,
+    model: String,
+    vad_threshold: f32,
+    dropped_words: Vec<String>,
+    anomalies: Vec<String>,
+    processed_pcm_16k: Option<Vec<f32>>,
+    submit_meta: Option<DevSubmitDecisionMeta>,
+) {
     let cfg = state.settings.read().dev_recorder.clone();
     if !effective_dev_recorder_enabled(&cfg) || state.audio.is_dev_ring_privacy_paused() {
         return;
@@ -1887,6 +1920,7 @@ pub(crate) fn spawn_dev_utterance_recording(
                 anomalies: &anomalies,
                 raw_pcm_16k: raw_pcm.as_deref(),
                 processed_pcm_16k: processed_pcm_16k.as_deref(),
+                submit_meta,
             },
         ) {
             Ok(recorded) => {
@@ -3315,6 +3349,22 @@ pub(crate) async fn get_mcp_clients_status(
 #[tauri::command]
 pub(crate) fn get_mcp_usage_stats(state: State<'_, AppState>) -> agent_bus::McpUsageStats {
     state.mcp_usage.read().clone()
+}
+
+#[tauri::command]
+pub(crate) async fn get_mcp_usage_analytics(
+    state: State<'_, AppState>,
+    days: Option<u32>,
+) -> Result<context_engine::McpToolUsageAnalyticsSummary, String> {
+    let clamped_days = days.unwrap_or(30).clamp(1, 365);
+    let store = state.store.clone();
+    let registered = agent_bus::mcp_registered_tool_names();
+    tokio::task::spawn_blocking(move || {
+        store.query_mcp_tool_usage_analytics(clamped_days, &registered)
+    })
+    .await
+    .map_err(|e| format!("MCP analytics worker error: {e}"))?
+    .map_err(|e| format!("Failed to query MCP analytics: {e}"))
 }
 
 #[tauri::command]

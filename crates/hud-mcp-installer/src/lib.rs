@@ -37,9 +37,12 @@ Whenever the user refers to what they are currently seeing, watching, reading, o
 - `list_visible_windows` — list all non-redacted visible windows across all displays (use this when the user is chatting in an IDE/Orca while looking at Chrome or another app in a second window/monitor).\n\
 - `capture_screen` — take a fresh screenshot right now; pass optional `windowId`, `appName`, or `title` to capture a specific non-focused window without switching focus, or omit them for the active window.\n\
 - `get_current_context` — active app, title, URL, extracted Accessibility/OCR text, recent transcripts, and latest screenshot path.\n\
-- `get_timeline` — chronological recent app/tab switches and spoken turns.\n\
+- `get_recent_moments` — inspect the last 0–180s of clicks, tab/app switches, and newly-appeared UI text (toasts, modals, error banners); pass `contactSheet: true` for a numbered grid JPEG.\n\
+- `get_timeline` — chronological recent app/tab switches and spoken turns (pass `includeVoiceEvents: true` to interleave voice/Auto-next events).\n\
 - `search_memory` — full-text search across past screens and diarized transcripts.\n\
-- `get_transcript_window` — recent spoken/meeting quotes."
+- `get_transcript_window` — recent spoken/meeting quotes.\n\
+- `list_attention_items` / `list_hud_cards` — inspect queued attention items (pass `includeHistory: true` for recent jumps/resolutions) and active HUD cards.\n\
+- `get_runtime_status` / `get_recent_voice_events` / `inspect_voice_bundle` / `get_recent_runtime_logs` — read-only diagnostics for voice, Smart Turn, Auto-next, and HUD behavior."
     )
 }
 

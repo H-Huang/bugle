@@ -292,6 +292,119 @@ async fn main() {
         std::process::exit(1);
     }
 
+    if args[1] == "--stream" {
+        if args.len() < 4 {
+            eprintln!("Usage: replay_wav --stream <model_id> <wav_path> [step_ms]");
+            std::process::exit(1);
+        }
+        let model_id = &args[2];
+        let wav_path = &args[3];
+        let step_ms: usize = args
+            .get(4)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(200);
+        let pcm = load_wav_16k(wav_path);
+        let _ = ensure_silero_vad_model().await;
+        let vad = dictation_core::engine::VadBackend {
+            is_available: perception::is_silero_vad_available,
+            speech_sample_bounds_from: |slice, min_rel, min_frames| {
+                let analysis = perception::analyze_silero_vad_speech(slice)?;
+                Some(analysis.speech_sample_bounds_from(
+                    min_rel,
+                    DEFAULT_SILERO_SPEECH_THRESHOLD,
+                    min_frames,
+                ))
+            },
+            has_human_speech: |slice, min_frames| {
+                perception::silero_has_human_speech(
+                    slice,
+                    DEFAULT_SILERO_SPEECH_THRESHOLD,
+                    min_frames,
+                )
+            },
+        };
+        let mut engine = dictation_core::engine::LiveDictationEngine::new(false)
+            .with_vad_backend(vad);
+        let use_pipeline = !args.iter().any(|a| a == "--no-pipeline");
+        let text_pipeline = dictation_core::DictationTextPipeline::new(use_pipeline, &[]);
+        let cfg = SttConfig {
+            model: model_id.to_string(),
+            final_pass_beam_size: 3,
+            language: "en-US".to_string(),
+            ..SttConfig::default()
+        };
+        let step_samples = (step_ms * 16).max(320);
+        let mut pass_num = 0usize;
+        let mut prev_rollovers = 0usize;
+        let mut cursor = step_samples;
+        while cursor <= pcm.len() {
+            let slice = &pcm[..cursor];
+            if let Some(win) = engine.slice_window_from(0, slice) {
+                while prev_rollovers < engine.rollover_events.len() {
+                    let ev = &engine.rollover_events[prev_rollovers];
+                    println!(
+                        "  [ROLLOVER {:?}] at {:.2}s: win {:.2}s -> {:.2}s (prefix={:?})",
+                        ev.kind,
+                        ev.sample_count as f64 / 16_000.0,
+                        ev.prev_window_start as f64 / 16_000.0,
+                        ev.new_window_start as f64 / 16_000.0,
+                        engine.committed_window_prefix,
+                    );
+                    prev_rollovers += 1;
+                }
+                let res = transcribe_embedded_whisper_pcm_detailed(
+                    &cfg,
+                    win.to_vec(),
+                    None,
+                    false,
+                    true,
+                    None,
+                    |_| {},
+                )
+                .await
+                .expect("stream transcribe");
+                let cleaned = if use_pipeline {
+                    text_pipeline.apply(&res.text)
+                } else {
+                    res.text.clone()
+                };
+                pass_num += 1;
+                if let Some(plan) = engine.plan_pass(cursor, &cleaned) {
+                    let typed_ok = plan.delta.is_some();
+                    let _ = engine.commit_pass(&plan, typed_ok);
+                    println!(
+                        "P{:02} @{:5.2}s [win={:.2}s..{:.2}s] raw={:?} clean={:?}\n    delta={:?} strat={:?} typed={:?}",
+                        pass_num,
+                        cursor as f64 / 16_000.0,
+                        engine.window_start_sample as f64 / 16_000.0,
+                        (engine.window_start_sample + win.len()) as f64 / 16_000.0,
+                        res.text,
+                        cleaned,
+                        plan.delta,
+                        plan.strategy,
+                        engine.typed_text,
+                    );
+                } else {
+                    println!(
+                        "P{:02} @{:5.2}s [win={:.2}s] raw={:?} clean={:?} -> NONE",
+                        pass_num,
+                        cursor as f64 / 16_000.0,
+                        engine.window_start_sample as f64 / 16_000.0,
+                        res.text,
+                        cleaned,
+                    );
+                }
+            }
+            if cursor == pcm.len() {
+                break;
+            }
+            cursor = (cursor + step_samples).min(pcm.len());
+        }
+        println!("\nFINAL TYPED: {:?}", engine.typed_text);
+        perception::clear_whisper_cache();
+        return;
+    }
+
     if args[1] == "--parity" {
         // Optional repeatable `--pair <ref_model>:<quant_model>:<beam>` before WAV paths.
         let mut pairs: Vec<(String, String, u8)> = Vec::new();

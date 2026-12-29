@@ -12,8 +12,10 @@ pub use clips::{
 };
 pub use dev_telemetry::{
     count_shortcut_keys, DevFlagRow, DevFrictionAnalyticsSummary, DevFrictionBucketStats,
-    DevFrictionSignalRow, DevUtteranceRow, MemoryDbTableCounts, ShortcutUsageAnalyticsSummary,
-    ShortcutUsageBucketStats, ShortcutUsageEventRow, DEFAULT_DEV_TELEMETRY_RETENTION_DAYS,
+    DevFrictionSignalRow, DevUtteranceRow, McpClientUsageStats, McpDailyUsageBucket,
+    McpToolEventRow, McpToolUsageAnalyticsSummary, McpToolUsageBucketStats, MemoryDbTableCounts,
+    ShortcutUsageAnalyticsSummary, ShortcutUsageBucketStats, ShortcutUsageEventRow,
+    DEFAULT_DEV_TELEMETRY_RETENTION_DAYS, MCP_SLOW_CALL_ANALYTICS_THRESHOLD_MS,
 };
 pub use moments::{
     CaptureTrigger, HotUiMoment, HotUiMomentSummary, MAX_HOT_MOMENTS, MAX_HOT_MOMENT_AGE_SECS,

@@ -3,6 +3,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -71,7 +72,6 @@ import { useAmbientMorphingHud } from "./lib/useAmbientMorphingHud";
 import type { SettingsTabKey } from "./settings/settingsIndex";
 import { detectIsMac, formatHotkey } from "./lib/platform";
 import { PermissionsBanner } from "./settings/PermissionsBanner";
-import { AudioLevelBars } from "./tools/AudioLevelBars";
 import { PromptBar } from "./tools/PromptBar";
 import { Keycap } from "./components/Keycap";
 import type { ActiveTranscriptInspect } from "./tools/TranscriptInspector";
@@ -156,7 +156,6 @@ const READING_QUICK_PROMPTS = [
   "Summarize this page",
   "Key takeaways",
 ] as const;
-const COMMAND_DECK_VOICE_SCALES = [0.45, 0.9, 1.0, 0.7, 0.5] as const;
 const MAX_INSPECT_CARDS = 50;
 
 function isErrorMessage(text?: string | null): boolean {
@@ -4027,13 +4026,18 @@ export default function App() {
     });
   }, [settings, settings?.hudWindowSize, compact]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!showCompactDictationStrip) return;
     const el = compactLiveScrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [showCompactDictationStrip, compactDisplayText]);
+  }, [
+    showCompactDictationStrip,
+    compactDisplayText,
+    voiceState,
+    showCompactSubmitFeedbackStrip,
+  ]);
 
   hudLocalShortcutsRef.current = {
     isStreaming,
@@ -4371,177 +4375,204 @@ export default function App() {
           )}
 
         {/* Compact Live Dictation / Ask HUD Strip — shows live speech when HUD is collapsed */}
-        {showCompactDictationStrip && (
-          <div
-            data-testid="compact-dictation-strip"
-            className={`relative flex h-[48px] shrink-0 items-center gap-2 border-t px-2.5 py-1.5 transition-colors ${
-              voiceState === "listening"
-                ? activeAskListeningCard
-                  ? "border-sky-400/30 bg-sky-950/45 text-sky-50"
-                  : "border-rose-400/25 bg-rose-950/35 text-rose-50"
-                : voiceState === "transcribing"
-                  ? "border-amber-400/25 bg-amber-950/30 text-amber-50"
-                  : "border-emerald-400/25 bg-emerald-950/25 text-emerald-50"
-            }`}
-          >
-            <div className="shrink-0">
-              {activeAutoSendCard && voiceState === "listening" ? (
-                <AutoSendRing
-                  startedAtMs={activeAutoSendStartedAtMs}
-                  totalMs={activeAutoSendTotalMs}
-                  armedOnly={activeAutoSendArmedOnly}
-                  size={24}
-                />
-              ) : voiceState === "listening" ? (
-                <span
-                  className={`inline-flex h-5 w-5 items-center justify-center rounded-full ${
-                    activeAskListeningCard
-                      ? "bg-sky-500/25 text-sky-300"
-                      : "bg-rose-500/20 text-rose-300"
-                  }`}
-                >
-                  <Mic className="h-3 w-3 animate-pulse" />
-                </span>
-              ) : voiceState === "transcribing" ? (
-                <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-amber-500/20 text-amber-300">
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                </span>
-              ) : (
-                <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-300">
-                  <Check className="h-3 w-3" />
-                </span>
-              )}
-            </div>
-            <div
-              ref={compactLiveScrollRef}
-              className="max-h-[36px] min-w-0 flex-1 overflow-y-auto text-[12px] leading-[1.35] select-text"
-            >
-              {compactDisplayText ? (
-                <span className="whitespace-pre-wrap break-words font-medium text-white">
-                  {compactDisplayText}
-                </span>
-              ) : (
-                <span className="italic text-slate-400">
-                  {voiceState === "listening"
+        {showCompactDictationStrip &&
+          (() => {
+            const showCompactSendBtn = Boolean(
+              (activeAskListeningCard || activeAutoSendCard) &&
+                voiceState === "listening"
+            );
+            const showCompactCancelBtn = Boolean(
+              activeAutoSendCard && voiceState === "listening"
+            );
+            const compactCardFlagged = Boolean(
+              compactFlagSaved ||
+                latestDictationCard?.metadata?.dictationFlaggedPath
+            );
+            const suppressDuplicateSubmitFeedback = Boolean(
+              showCompactSubmitFeedbackStrip && voiceState === "idle"
+            );
+            const showCompactThumbsUpBtn = Boolean(
+              !activeAskListeningCard &&
+                latestDictationCard &&
+                voiceState === "idle" &&
+                !latestDictationCard.metadata?.dictationFlaggedPath &&
+                !suppressDuplicateSubmitFeedback
+            );
+            const showCompactFlagBtn = Boolean(
+              !activeAskListeningCard &&
+                latestDictationCard &&
+                (!suppressDuplicateSubmitFeedback ||
+                  (compactDictationHasAlert && !compactCardFlagged))
+            );
+            const showCompactStopBtn = voiceState === "listening";
+            const hasCompactActions =
+              showCompactSendBtn ||
+              showCompactCancelBtn ||
+              showCompactThumbsUpBtn ||
+              showCompactFlagBtn ||
+              showCompactStopBtn;
+
+            return (
+              <div
+                data-testid="compact-dictation-strip"
+                className={`relative flex h-[52px] shrink-0 items-center gap-2 border-t px-2.5 py-1.5 transition-colors ${
+                  voiceState === "listening"
                     ? activeAskListeningCard
-                      ? activeSendKeywordOptions
-                        ? `Ask HUD · press ${hotkeyLabels.sendAsk} or say ${activeSendKeywordOptions} to send`
-                        : `Ask HUD · press ${hotkeyLabels.sendAsk} to send`
-                      : "Listening…"
+                      ? "border-sky-400/30 bg-sky-950/45 text-sky-50"
+                      : "border-rose-400/25 bg-rose-950/35 text-rose-50"
                     : voiceState === "transcribing"
-                      ? "Finishing…"
-                      : ""}
-                </span>
-              )}
-            </div>
-            <div className="flex shrink-0 items-center gap-1">
-              {(activeAskListeningCard || activeAutoSendCard) &&
-                voiceState === "listening" && (
-                  <button
-                    type="button"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={handleSendActiveAskVoice}
-                    aria-label={`Send now (${hotkeyLabels.sendAsk})`}
-                    title={`Send now (${hotkeyLabels.sendAsk})`}
-                    className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-medium text-sky-50 transition hover:bg-sky-500/40"
-                  >
-                    <Send className="h-2.5 w-2.5" />
-                    <span>Send</span>
-                    <Keycap label={hotkeyLabels.sendAsk} size="xs" tone="sky" />
-                  </button>
-                )}
-              {activeAutoSendCard && voiceState === "listening" && (
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={handleCancelActiveAutoSend}
-                  aria-label={`Cancel auto-send${!activeAutoSendArmedOnly ? ` (${hotkeyLabels.cancelAutoSend})` : ""}`}
-                  title={`Cancel auto-send${!activeAutoSendArmedOnly ? ` (${hotkeyLabels.cancelAutoSend})` : ""}`}
-                  className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-slate-100 transition hover:bg-white/15"
-                >
-                  <X className="h-2.5 w-2.5" />
-                  <span>Cancel</span>
-                  {!activeAutoSendArmedOnly && (
-                    <Keycap label={hotkeyLabels.cancelAutoSend} size="xs" />
+                      ? "border-amber-400/25 bg-amber-950/30 text-amber-50"
+                      : "border-emerald-400/25 bg-emerald-950/25 text-emerald-50"
+                }`}
+              >
+                <div className="shrink-0">
+                  {activeAutoSendCard && voiceState === "listening" ? (
+                    <AutoSendRing
+                      startedAtMs={activeAutoSendStartedAtMs}
+                      totalMs={activeAutoSendTotalMs}
+                      armedOnly={activeAutoSendArmedOnly}
+                      size={24}
+                    />
+                  ) : voiceState === "listening" ? (
+                    <span
+                      className={`inline-flex h-5 w-5 items-center justify-center rounded-full ${
+                        activeAskListeningCard
+                          ? "bg-sky-500/25 text-sky-300"
+                          : "bg-rose-500/20 text-rose-300"
+                      }`}
+                    >
+                      <Mic className="h-3 w-3 animate-pulse" />
+                    </span>
+                  ) : voiceState === "transcribing" ? (
+                    <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-amber-500/20 text-amber-300">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    </span>
+                  ) : (
+                    <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-300">
+                      <Check className="h-3 w-3" />
+                    </span>
                   )}
-                </button>
-              )}
-              {!activeAskListeningCard && latestDictationCard && (
-                <>
-                  {voiceState === "idle" &&
-                    !latestDictationCard.metadata?.dictationFlaggedPath && (
+                </div>
+                <div
+                  ref={compactLiveScrollRef}
+                  data-testid="compact-dictation-text"
+                  className="hud-scroll-hidden max-h-[36px] min-w-0 flex-1 overflow-y-auto text-[12px] leading-[18px] select-text"
+                >
+                  {compactDisplayText ? (
+                    <span className="block whitespace-pre-wrap break-words font-medium leading-[18px] text-white">
+                      {compactDisplayText}
+                    </span>
+                  ) : (
+                    <span className="block italic leading-[18px] text-slate-400">
+                      {voiceState === "listening"
+                        ? activeAskListeningCard
+                          ? activeSendKeywordOptions
+                            ? `Ask HUD · press ${hotkeyLabels.sendAsk} or say ${activeSendKeywordOptions} to send`
+                            : `Ask HUD · press ${hotkeyLabels.sendAsk} to send`
+                          : "Listening…"
+                        : voiceState === "transcribing"
+                          ? "Finishing…"
+                          : ""}
+                    </span>
+                  )}
+                </div>
+                {hasCompactActions && (
+                  <div className="flex shrink-0 items-center gap-1">
+                    {showCompactSendBtn && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={handleSendActiveAskVoice}
+                        aria-label={`Send now (${hotkeyLabels.sendAsk})`}
+                        title={`Send now (${hotkeyLabels.sendAsk})`}
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-sky-400/40 bg-sky-500/25 px-1.5 py-0.5 text-[10px] font-medium text-sky-50 transition hover:bg-sky-500/40"
+                      >
+                        <Send className="h-2.5 w-2.5" />
+                        <span>Send</span>
+                        <Keycap label={hotkeyLabels.sendAsk} size="xs" tone="sky" />
+                      </button>
+                    )}
+                    {showCompactCancelBtn && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={handleCancelActiveAutoSend}
+                        aria-label={`Cancel auto-send${!activeAutoSendArmedOnly ? ` (${hotkeyLabels.cancelAutoSend})` : ""}`}
+                        title={`Cancel auto-send${!activeAutoSendArmedOnly ? ` (${hotkeyLabels.cancelAutoSend})` : ""}`}
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-white/15 bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-slate-100 transition hover:bg-white/15"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                        <span>Cancel</span>
+                        {!activeAutoSendArmedOnly && (
+                          <Keycap label={hotkeyLabels.cancelAutoSend} size="xs" />
+                        )}
+                      </button>
+                    )}
+                    {showCompactThumbsUpBtn && (
                       <button
                         type="button"
                         onMouseDown={(e) => e.preventDefault()}
                         onClick={() => void handleThumbsUpFromCompact()}
                         aria-label="Thumbs up dictation"
                         title="Good dictation & timing (saves positive example)"
-                        className="inline-flex items-center rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-medium text-slate-300 transition hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-100"
+                        className="inline-flex shrink-0 items-center rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-medium text-slate-300 transition hover:border-emerald-400/40 hover:bg-emerald-500/15 hover:text-emerald-100"
                       >
                         <ThumbsUp className="h-2.5 w-2.5" />
                       </button>
                     )}
-                  <button
-                    type="button"
-                    disabled={compactFlagSaved && voiceState !== "idle"}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => void handleFlagFromCompact()}
-                    aria-label="Thumbs down or edit dictation"
-                    className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
-                      compactFlagSaved ||
-                      latestDictationCard.metadata?.dictationFlaggedPath
-                        ? "border-emerald-400/40 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
-                        : compactDictationHasAlert
-                          ? "border-amber-400/40 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
-                          : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-amber-400/35 hover:bg-amber-500/15 hover:text-amber-100"
-                    }`}
-                    title={
-                      voiceState !== "idle"
-                        ? compactFlagSaved
-                          ? "Feedback saved — ready for next dictation episode"
-                          : "Thumbs down (saves clip & starts fresh episode)"
-                        : "Thumbs down — pick quick tags, edit transcript, or note what went wrong"
-                    }
-                  >
-                    {compactFlagSaved ||
-                    latestDictationCard.metadata?.dictationFlaggedPath ? (
-                      <>
-                        <Check className="h-2.5 w-2.5" />
-                        <span>Saved</span>
-                      </>
-                    ) : compactDictationHasAlert ? (
-                      <>
-                        <AlertTriangle className="h-2.5 w-2.5" />
-                        <span>Missed word?</span>
-                      </>
-                    ) : (
-                      <ThumbsDown className="h-2.5 w-2.5" />
+                    {showCompactFlagBtn && (
+                      <button
+                        type="button"
+                        disabled={compactFlagSaved && voiceState !== "idle"}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => void handleFlagFromCompact()}
+                        aria-label="Thumbs down or edit dictation"
+                        className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                          compactCardFlagged
+                            ? "border-emerald-400/40 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
+                            : compactDictationHasAlert
+                              ? "border-amber-400/40 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
+                              : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-amber-400/35 hover:bg-amber-500/15 hover:text-amber-100"
+                        }`}
+                        title={
+                          voiceState !== "idle"
+                            ? compactFlagSaved
+                              ? "Feedback saved — ready for next dictation episode"
+                              : "Thumbs down (saves clip & starts fresh episode)"
+                            : "Thumbs down — pick quick tags, edit transcript, or note what went wrong"
+                        }
+                      >
+                        {compactCardFlagged ? (
+                          <>
+                            <Check className="h-2.5 w-2.5" />
+                            <span>Saved</span>
+                          </>
+                        ) : compactDictationHasAlert ? (
+                          <>
+                            <AlertTriangle className="h-2.5 w-2.5" />
+                            <span>Missed word?</span>
+                          </>
+                        ) : (
+                          <ThumbsDown className="h-2.5 w-2.5" />
+                        )}
+                      </button>
                     )}
-                  </button>
-                </>
-              )}
-              {voiceState === "listening" && (
-                <>
-                  <AudioLevelBars
-                    channel="voice"
-                    scales={COMMAND_DECK_VOICE_SCALES}
-                    gain={2.2}
-                    barClassName="w-[2px] rounded-full bg-rose-400 transition-transform duration-75"
-                  />
-                  <button
-                    type="button"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={handleToggleVoice}
-                    className="rounded-md border border-rose-400/35 bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-100 transition hover:bg-rose-500/35"
-                    title="Stop dictation"
-                  >
-                    Stop
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-        )}
+                    {showCompactStopBtn && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={handleToggleVoice}
+                        className="shrink-0 whitespace-nowrap rounded-md border border-rose-400/35 bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-medium text-rose-100 transition hover:bg-rose-500/35"
+                        title="Stop dictation"
+                      >
+                        Stop
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
         {/* Brief Post-Submit Thumbs Up / Thumbs Down Feedback Strip in Compact HUD */}
         {showCompactSubmitFeedbackStrip && recentSubmittedFeedback && (
@@ -4557,7 +4588,7 @@ export default function App() {
                 </span>
               </div>
             ) : recentSubmittedFeedback.expandedDown ? (
-              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+              <div className="hud-scroll-hidden flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
                 {POST_SUBMIT_QUICK_FEEDBACK_OPTIONS.map((opt) => (
                   <button
                     key={opt.id}

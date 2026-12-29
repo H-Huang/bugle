@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const MAX_ATTENTION_ITEMS: usize = 32;
+pub const MAX_ATTENTION_HISTORY: usize = 25;
 pub const MAX_ATTENTION_TITLE_CHARS: usize = 160;
 pub const MAX_ATTENTION_SUBTITLE_CHARS: usize = 180;
 pub const MAX_ATTENTION_REASON_CHARS: usize = 80;
@@ -339,10 +340,29 @@ pub fn sanitize_attention_request(
     })
 }
 
-/// Pure in-memory deduplicated, priority-ordered attention queue.
+/// Compact record of a recent Attention Queue lifecycle transition (enqueued, updated, resolved,
+/// auto-resolved, snoozed, expired, pruned, or jumped via Auto-next / manual Jump & Talk).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionHistoryEntry {
+    pub ts: DateTime<Utc>,
+    pub action: String,
+    pub item_id: String,
+    pub dedupe_key: String,
+    pub source_label: String,
+    pub priority: AttentionPriority,
+    pub reason: String,
+    pub title: String,
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Pure in-memory deduplicated, priority-ordered attention queue with a bounded transition history.
 #[derive(Debug, Default)]
 pub struct AttentionQueueState {
     items: Vec<AttentionItem>,
+    history: std::collections::VecDeque<AttentionHistoryEntry>,
 }
 
 impl AttentionQueueState {
@@ -350,11 +370,53 @@ impl AttentionQueueState {
         Self::default()
     }
 
+    fn push_history(
+        &mut self,
+        now: DateTime<Utc>,
+        action: &str,
+        item: &AttentionItem,
+        detail: Option<String>,
+    ) {
+        if self.history.len() >= MAX_ATTENTION_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(AttentionHistoryEntry {
+            ts: now,
+            action: action.to_string(),
+            item_id: item.id.clone(),
+            dedupe_key: item.dedupe_key.clone(),
+            source_label: item.source_label.clone(),
+            priority: item.priority,
+            reason: item.reason.clone(),
+            title: item.title.clone(),
+            preview: item.preview.clone(),
+            detail,
+        });
+    }
+
+    /// Returns up to `limit` newest Attention Queue transitions (most recent first).
+    pub fn recent_history(&self, limit: usize) -> Vec<AttentionHistoryEntry> {
+        self.history
+            .iter()
+            .rev()
+            .take(limit.min(MAX_ATTENTION_HISTORY))
+            .cloned()
+            .collect()
+    }
+
     pub fn prune_expired(&mut self, now: DateTime<Utc>) -> bool {
-        let before = self.items.len();
-        self.items
-            .retain(|item| item.expires_at.is_none_or(|exp| exp > now));
-        self.items.len() != before
+        let mut expired = Vec::new();
+        self.items.retain(|item| {
+            let keep = item.expires_at.is_none_or(|exp| exp > now);
+            if !keep {
+                expired.push(item.clone());
+            }
+            keep
+        });
+        for item in &expired {
+            self.push_history(now, "expired", item, None);
+        }
+        !expired.is_empty()
     }
 
     fn sort(&mut self) {
@@ -369,7 +431,7 @@ impl AttentionQueueState {
     /// Upserts an item by `dedupe_key` (clearing any prior snooze because new activity arrived).
     pub fn upsert(&mut self, mut item: AttentionItem, now: DateTime<Utc>) -> AttentionItem {
         self.prune_expired(now);
-        if let Some(existing) = self
+        let action = if let Some(existing) = self
             .items
             .iter_mut()
             .find(|e| e.dedupe_key == item.dedupe_key)
@@ -379,10 +441,13 @@ impl AttentionQueueState {
             item.updated_at = now;
             item.snoozed_until = None;
             *existing = item.clone();
+            "updated"
         } else {
             item.updated_at = now;
             self.items.push(item.clone());
-        }
+            "enqueued"
+        };
+        self.push_history(now, action, &item, None);
         self.sort();
         if self.items.len() > MAX_ATTENTION_ITEMS {
             self.items.truncate(MAX_ATTENTION_ITEMS);
@@ -396,27 +461,75 @@ impl AttentionQueueState {
 
     /// Dismisses an item by either `id` or `dedupe_key`. Returns `true` if removed.
     pub fn resolve(&mut self, id_or_dedupe_key: &str) -> bool {
+        self.resolve_with_action(id_or_dedupe_key, "resolved", None)
+    }
+
+    /// Dismisses an item by either `id` or `dedupe_key` and records an explicit history action.
+    pub fn resolve_with_action(
+        &mut self,
+        id_or_dedupe_key: &str,
+        action: &str,
+        detail: Option<String>,
+    ) -> bool {
         let key = id_or_dedupe_key.trim();
-        let before = self.items.len();
-        self.items
-            .retain(|item| item.id != key && item.dedupe_key != key);
-        self.items.len() != before
+        let mut removed = Vec::new();
+        self.items.retain(|item| {
+            let keep = item.id != key && item.dedupe_key != key;
+            if !keep {
+                removed.push(item.clone());
+            }
+            keep
+        });
+        let now = Utc::now();
+        for item in &removed {
+            self.push_history(now, action, item, detail.clone());
+        }
+        !removed.is_empty()
     }
 
     /// Removes all items matching `predicate` and returns the number removed.
-    pub fn remove_matching<F>(&mut self, mut predicate: F) -> usize
+    pub fn remove_matching<F>(&mut self, predicate: F) -> usize
     where
         F: FnMut(&AttentionItem) -> bool,
     {
-        let before = self.items.len();
-        self.items.retain(|item| !predicate(item));
-        before - self.items.len()
+        self.remove_matching_with_action(predicate, "pruned", None)
+    }
+
+    /// Removes all items matching `predicate` and records each removal with `action`.
+    pub fn remove_matching_with_action<F>(
+        &mut self,
+        mut predicate: F,
+        action: &str,
+        detail: Option<String>,
+    ) -> usize
+    where
+        F: FnMut(&AttentionItem) -> bool,
+    {
+        let mut removed = Vec::new();
+        self.items.retain(|item| {
+            let drop_it = predicate(item);
+            if drop_it {
+                removed.push(item.clone());
+            }
+            !drop_it
+        });
+        let now = Utc::now();
+        for item in &removed {
+            self.push_history(now, action, item, detail.clone());
+        }
+        removed.len()
     }
 
     pub fn snooze(&mut self, id: &str, duration_secs: u64, now: DateTime<Utc>) -> bool {
         let secs = duration_secs.clamp(60, 24 * 3600) as i64;
-        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+        let snoozed = if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
             item.snoozed_until = Some(now + Duration::seconds(secs));
+            Some(item.clone())
+        } else {
+            None
+        };
+        if let Some(item) = snoozed {
+            self.push_history(now, "snoozed", &item, Some(format!("{secs}s")));
             return true;
         }
         false
@@ -429,14 +542,26 @@ impl AttentionQueueState {
         now: DateTime<Utc>,
     ) -> usize {
         self.prune_expired(now);
-        let before = self.items.len();
+        let mut removed = Vec::new();
         self.items.retain(|item| {
-            !item
+            let matched = item
                 .auto_resolve
                 .as_ref()
-                .is_some_and(|rule| rule.matches_window(win))
+                .is_some_and(|rule| rule.matches_window(win));
+            if matched {
+                removed.push(item.clone());
+            }
+            !matched
         });
-        before - self.items.len()
+        let detail = win
+            .context_label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!win.app_name.trim().is_empty()).then(|| win.app_name.clone()));
+        for item in &removed {
+            self.push_history(now, "auto_resolved", item, detail.clone());
+        }
+        removed.len()
     }
 
     /// Returns a snapshot of currently unsnoozed, unexpired items sorted by priority.
@@ -589,5 +714,42 @@ mod tests {
             ..Default::default()
         };
         assert!(rule.matches_window(&target_win));
+    }
+
+    #[test]
+    fn attention_queue_records_bounded_transition_history_newest_first() {
+        let mut q = AttentionQueueState::new();
+        let t0 = Utc::now();
+        let item = sanitize_attention_request(
+            sample_req("orca:alpha", AttentionPriority::Blocked, "alpha — approval"),
+            t0,
+        )
+        .unwrap();
+        let saved = q.upsert(item, t0);
+        assert!(q.snooze(&saved.id, 300, t0 + Duration::seconds(2)));
+        assert!(q.resolve_with_action(
+            &saved.id,
+            "jumped_auto_next",
+            Some("episode-1".to_string())
+        ));
+
+        let hist = q.recent_history(10);
+        assert_eq!(hist.len(), 3);
+        assert_eq!(hist[0].action, "jumped_auto_next");
+        assert_eq!(hist[0].detail.as_deref(), Some("episode-1"));
+        assert_eq!(hist[1].action, "snoozed");
+        assert_eq!(hist[2].action, "enqueued");
+        assert_eq!(hist[2].title, "alpha — approval");
+
+        // Verify ring cap never exceeds MAX_ATTENTION_HISTORY.
+        for i in 0..(MAX_ATTENTION_HISTORY + 10) {
+            let req = sanitize_attention_request(
+                sample_req(&format!("k-{i}"), AttentionPriority::Ready, &format!("t-{i}")),
+                t0 + Duration::seconds(i as i64 + 10),
+            )
+            .unwrap();
+            q.upsert(req, t0 + Duration::seconds(i as i64 + 10));
+        }
+        assert_eq!(q.recent_history(100).len(), MAX_ATTENTION_HISTORY);
     }
 }
