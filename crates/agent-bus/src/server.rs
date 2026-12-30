@@ -239,6 +239,10 @@ pub type DevVoiceBundleCallback =
 pub type DevRuntimeLogsCallback = Arc<dyn Fn(Option<String>, usize) -> Vec<String> + Send + Sync>;
 
 pub type RuntimeStatusCallback = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+/// Non-blocking snapshot of active foreground user-interaction reasons (e.g. `"dictation"`,
+/// `"voice_stop"`, `"ask_stream"`), reported on localhost `GET /health` so dev hot-swaps never
+/// interrupt live speech or an in-flight Ask reply.
+pub type ForegroundBusyCallback = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 pub type CaptureWindowCallback = Arc<
     dyn Fn(WindowCaptureSelector) -> Result<(TargetedWindowCaptureResult, Option<CapturedFrame>)>
@@ -381,6 +385,7 @@ pub struct BusServerState {
     pub on_dev_voice_bundle: Option<DevVoiceBundleCallback>,
     pub on_dev_runtime_logs: Option<DevRuntimeLogsCallback>,
     pub on_runtime_status: Option<RuntimeStatusCallback>,
+    pub on_foreground_busy: Option<ForegroundBusyCallback>,
     pub on_capture_window: CaptureWindowCallback,
     pub(crate) visible_windows_cache: VisibleWindowsCache,
     pub clips_dir: Arc<RwLock<Option<String>>>,
@@ -459,6 +464,7 @@ impl BusServerState {
             on_dev_voice_bundle: None,
             on_dev_runtime_logs: None,
             on_runtime_status: None,
+            on_foreground_busy: None,
             on_capture_window: default_capture_window_cb,
             visible_windows_cache: Arc::new(RwLock::new(None)),
             clips_dir: Arc::new(RwLock::new(None)),
@@ -613,6 +619,14 @@ impl BusServerState {
         self.on_dev_voice_bundle = Some(on_dev_voice_bundle);
         self.on_dev_runtime_logs = Some(on_dev_runtime_logs);
         self.on_runtime_status = Some(on_runtime_status);
+        self
+    }
+
+    pub fn with_foreground_busy_callback(
+        mut self,
+        on_foreground_busy: ForegroundBusyCallback,
+    ) -> Self {
+        self.on_foreground_busy = Some(on_foreground_busy);
         self
     }
 
@@ -914,11 +928,18 @@ fn check_auth(headers: &HeaderMap, query_token: Option<&str>, expected: &str) ->
     false
 }
 
-async fn health_handler() -> impl IntoResponse {
+async fn health_handler(State(state): State<BusServerState>) -> impl IntoResponse {
+    let busy_reasons = state
+        .on_foreground_busy
+        .as_ref()
+        .map(|cb| cb())
+        .unwrap_or_default();
     Json(json!({
         "ok": true,
         "service": format!("{}-agent-bus", shared_types::brand::APP_SLUG),
         "version": env!("CARGO_PKG_VERSION"),
+        "busy": !busy_reasons.is_empty(),
+        "busyReasons": busy_reasons,
     }))
 }
 
@@ -3909,6 +3930,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(health.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(health.get("busy").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            health.get("busyReasons").and_then(|v| v.as_array()).map(Vec::len),
+            Some(0)
+        );
 
         // 7. Dismiss card via MCP tool
         let dismiss = client
@@ -3983,6 +4009,46 @@ mod tests {
         assert!(is_allowed_host_header(&HeaderValue::from_static("[::1]:47291")));
         assert!(!is_allowed_host_header(&HeaderValue::from_static("evil.rebind.example:47291")));
         assert!(!is_allowed_host_header(&HeaderValue::from_static("localhost.evil.com")));
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_reports_foreground_busy_callback() {
+        let store = Arc::new(ContextStore::new(
+            16,
+            16,
+            std::env::temp_dir().join("bugle-health-busy-test.json"),
+        ));
+        let cards = Arc::new(RwLock::new(Vec::new()));
+        let (tx, _rx) = broadcast::channel(8);
+        let busy_flag = Arc::new(AtomicBool::new(true));
+        let busy_for_cb = busy_flag.clone();
+        let state = BusServerState::new("tok".to_string(), store, cards, tx, None)
+            .with_foreground_busy_callback(Arc::new(move || {
+                if busy_for_cb.load(Ordering::SeqCst) {
+                    vec!["dictation".to_string()]
+                } else {
+                    Vec::new()
+                }
+            }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, build_router(state)).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/health");
+        let h1: Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+        assert_eq!(h1.get("busy").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(h1.get("busyReasons"), Some(&json!(["dictation"])));
+
+        busy_flag.store(false, Ordering::SeqCst);
+        let h2: Value = client.get(&url).send().await.unwrap().json().await.unwrap();
+        assert_eq!(h2.get("busy").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(h2.get("busyReasons"), Some(&json!([])));
+
+        server_handle.abort();
     }
 
     #[tokio::test]

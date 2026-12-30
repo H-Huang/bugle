@@ -971,6 +971,7 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 );
             }
 
+            let _send_guard = state.enter_outbound_send();
             match dispatch_to_adapter(&target_cfg, &formatted).await {
                 Ok(summary) => {
                     if target_cfg.kind == AgentTargetKind::ManagedAntigravity {

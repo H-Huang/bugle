@@ -1234,6 +1234,7 @@ pub(crate) fn maybe_start_live_dictation(
                             target = %current_display,
                             "external dictation Smart Auto-Submit firing in background while HUD focused"
                         );
+                        let _send_guard = st.enter_outbound_send();
                         let resolved_target = st.adapter_registry.resolve(&current_win);
                         let delivered = if resolved_target.submit.submit_key
                             == hud_sdk::AdapterSubmitKey::AdapterCustom
@@ -1797,6 +1798,7 @@ pub(crate) fn maybe_start_live_dictation(
                                 cd.submit_key,
                             );
                             if cd.can_accelerate_on_switch {
+                                let _send_guard = st.enter_outbound_send();
                                 let delivered = match dispatch {
                                     dictation_core::SwitchSubmitDispatch::AdapterCustom => {
                                         dispatch_submit_via_adapter(
@@ -2223,6 +2225,7 @@ pub(crate) fn maybe_start_live_dictation(
                         }
                     };
                     let delivered = execute_external_dictation_submit(
+                        &st,
                         current_pid,
                         res.submit_key,
                         kw_strip,
@@ -2992,6 +2995,7 @@ pub(crate) fn maybe_start_live_dictation(
                         set_card_auto_send_countdown_metadata(&st, &current_card_id, None);
                     }
                     let delivered = execute_external_dictation_submit(
+                        &st,
                         current_pid,
                         confirmed_kw.submit_key,
                         Some((confirmed_kw.backspaces, confirmed_kw.suffix_insert.clone())),
@@ -3101,6 +3105,7 @@ pub(crate) fn maybe_start_live_dictation(
                         .as_ref()
                         .map(|(bs, suffix, _)| (*bs, suffix.clone()));
                     let delivered = execute_external_dictation_submit(
+                        &st,
                         fired.target.target_pid,
                         fired.submit_key,
                         pre_submit_edit,
@@ -5246,6 +5251,7 @@ pub(crate) fn maybe_start_live_dictation(
                                             );
                                         }
                                         let delivered = execute_external_dictation_submit(
+                                            &st,
                                             current_pid,
                                             submit_res.submit_key,
                                             Some((bs, suffix)),
@@ -5938,10 +5944,12 @@ pub(crate) fn seal_submitted_dictation_and_open_next(
 }
 
 pub(crate) async fn execute_external_dictation_submit(
+    state: &AppState,
     target_pid: Option<u32>,
     submit_key: dictation_core::SubmitKeyKind,
     keyword_strip: Option<(usize, String)>,
 ) -> bool {
+    let _send_guard = state.enter_outbound_send();
     let use_cmd_enter = submit_key == dictation_core::SubmitKeyKind::CmdReturn;
     tokio::task::spawn_blocking(move || {
         if let Some((bs, suffix)) = keyword_strip {

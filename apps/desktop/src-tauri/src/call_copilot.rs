@@ -2484,6 +2484,7 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
                 "focusedSubmitResolution": submit_policy_json,
             })
         });
+        let busy_state = state.clone();
         let bus_state = BusServerState::new(
             state.mcp_token.read().clone(),
             state.store.clone(),
@@ -2502,6 +2503,7 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
             dev_runtime_logs_cb,
             runtime_status_cb,
         )
+        .with_foreground_busy_callback(Arc::new(move || busy_state.foreground_busy_reasons()))
         .with_clips_dir(state.mcp_clips_dir.clone())
         .with_mcp_usage(state.mcp_usage.clone())
         .with_git_head(current_git_head_cached())

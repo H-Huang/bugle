@@ -168,6 +168,7 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         mode_lock: Arc::new(tokio::sync::Mutex::new(())),
         voice_session_gen: Arc::new(AtomicU64::new(0)),
         voice_stopping_gen: Arc::new(AtomicU64::new(crate::VOICE_STOPPING_GEN_IDLE)),
+        outbound_send_in_flight: Arc::new(AtomicUsize::new(0)),
         watcher_notify: Arc::new(tokio::sync::Notify::new()),
         whisper_preload_task: Arc::new(Mutex::new(None)),
         activity_log_tx,
@@ -1037,4 +1038,86 @@ async fn wake_word_hot_pivot_atomic_handoff_respects_voice_stopping_and_cleans_u
         !state.cards.read().iter().any(|c| c.id == orphan_card.id),
         "self-exiting AskKeywordListener guard must dismiss its Streaming card"
     );
+}
+
+#[test]
+fn foreground_busy_reasons_covers_dictation_pending_send_and_mid_send() {
+    let tmp = TempTestDir::new("bugle-foreground-busy-test");
+    let state = make_isolated_test_app_state(tmp.path());
+
+    // 1. Fresh idle state reports zero busy reasons.
+    assert!(
+        state.foreground_busy_reasons().is_empty(),
+        "idle state should not block dev hot-swap"
+    );
+
+    // 2. Active dictation (utterance in progress) reports "dictation".
+    state
+        .dictation_priority_count
+        .store(1, Ordering::SeqCst);
+    assert_eq!(state.foreground_busy_reasons(), vec!["dictation"]);
+    state
+        .dictation_priority_count
+        .store(0, Ordering::SeqCst);
+    assert!(state.foreground_busy_reasons().is_empty());
+
+    // 3. Before sending: Smart Auto-Submit / Ask Auto-Send countdown ring reports "pending_send".
+    let mut countdown_card = HudCard::new(
+        "Voice Type",
+        None,
+        "Run the unit tests",
+        "dictation",
+        HudCardStatus::Done,
+    );
+    countdown_card.metadata = serde_json::json!({
+        "autoSendCountdown": { "totalMs": 3200, "startedAtMs": 12345 }
+    });
+    let inserted = state.upsert_card(countdown_card);
+    assert_eq!(state.foreground_busy_reasons(), vec!["pending_send"]);
+
+    // Clearing the countdown metadata returns to idle.
+    state.dismiss_card(&inserted.id);
+    assert!(state.foreground_busy_reasons().is_empty());
+
+    // 4. Before sending: Ask prompt bar focus and PTT release transition report "pending_send".
+    state.prompt_bar_focused.store(true, Ordering::Relaxed);
+    assert_eq!(state.foreground_busy_reasons(), vec!["pending_send"]);
+    state.prompt_bar_focused.store(false, Ordering::Relaxed);
+    state.ptt_release_pending.store(true, Ordering::SeqCst);
+    assert_eq!(state.foreground_busy_reasons(), vec!["pending_send"]);
+    state.ptt_release_pending.store(false, Ordering::SeqCst);
+    assert!(state.foreground_busy_reasons().is_empty());
+
+    // 5. Mid-send: RAII OutboundSendGuard reports "sending" (including nested guards) and clears on drop.
+    {
+        let outer = state.enter_outbound_send();
+        assert_eq!(state.foreground_busy_reasons(), vec!["sending"]);
+        {
+            let inner = state.enter_outbound_send();
+            assert_eq!(state.foreground_busy_reasons(), vec!["sending"]);
+            drop(inner);
+        }
+        assert_eq!(
+            state.foreground_busy_reasons(),
+            vec!["sending"],
+            "outer send guard must keep sending active until all outbound submits finish"
+        );
+        drop(outer);
+    }
+    assert!(
+        state.foreground_busy_reasons().is_empty(),
+        "dropping all send guards must return to idle"
+    );
+
+    // 6. Voice drain / TTS playback also defer hot-swap.
+    state.voice_stopping_gen.store(7, Ordering::SeqCst);
+    *state.tts_active_card_id.lock() = Some("card-1".to_string());
+    let reasons = state.foreground_busy_reasons();
+    assert!(reasons.contains(&"voice_stop".to_string()));
+    assert!(reasons.contains(&"tts".to_string()));
+    state
+        .voice_stopping_gen
+        .store(crate::VOICE_STOPPING_GEN_IDLE, Ordering::SeqCst);
+    *state.tts_active_card_id.lock() = None;
+    assert!(state.foreground_busy_reasons().is_empty());
 }

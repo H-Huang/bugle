@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -28,6 +29,12 @@ const REBUILD_DEBOUNCE_MS = Number.parseInt(
   process.env.DEV_REBUILD_DEBOUNCE_MS || "1800",
   10
 );
+const HOTSWAP_DEFER_MAX_MS = Number.parseInt(
+  process.env.DEV_HOTSWAP_DEFER_MAX_MS || "180000",
+  10
+);
+const HOTSWAP_POLL_MS = 650;
+const HOTSWAP_IDLE_SETTLE_MS = 800;
 const VITE_HOST = process.env.DEV_VITE_HOST || "localhost";
 const VITE_PORT = Number.parseInt(process.env.DEV_VITE_PORT || "1420", 10);
 const PASS_ARGS = process.argv.slice(2);
@@ -86,6 +93,156 @@ let cachedRustcTargetLibdir = undefined;
 
 function log(msg) {
   process.stderr.write(`\n[dev-watch] ${msg}\n`);
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function resolveBugleMcpPort() {
+  const fromEnv = Number.parseInt(process.env.BUGLE_MCP_PORT || "", 10);
+  if (Number.isInteger(fromEnv) && fromEnv >= 1024 && fromEnv <= 65535) {
+    return fromEnv;
+  }
+  const settingsCandidates =
+    process.platform === "darwin"
+      ? [
+          path.join(
+            os.homedir(),
+            "Library",
+            "Application Support",
+            "bugle",
+            "settings.json"
+          ),
+        ]
+      : process.platform === "win32"
+        ? [
+            path.join(
+              process.env.APPDATA || os.homedir(),
+              "bugle",
+              "settings.json"
+            ),
+          ]
+        : [path.join(os.homedir(), ".config", "bugle", "settings.json")];
+  for (const candidate of settingsCandidates) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(candidate, "utf8"));
+      if (parsed && parsed.mcpEnabled === false) {
+        return null;
+      }
+      const port = Number(parsed?.mcpPort);
+      if (Number.isInteger(port) && port >= 1024 && port <= 65535) {
+        return port;
+      }
+    } catch {
+      // Ignore missing or unreadable settings.json
+    }
+  }
+  return 38421;
+}
+
+function fetchAppBusyStatus(port) {
+  return new Promise((resolve) => {
+    const req = http.get(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/health",
+        timeout: 450,
+      },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          resolve(null);
+          return;
+        }
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          body += chunk;
+          if (body.length > 8192) {
+            req.destroy();
+          }
+        });
+        res.on("end", () => {
+          try {
+            const data = JSON.parse(body);
+            resolve({
+              busy: Boolean(data?.busy),
+              reasons: Array.isArray(data?.busyReasons)
+                ? data.busyReasons.filter((r) => typeof r === "string")
+                : [],
+            });
+          } catch {
+            resolve(null);
+          }
+        });
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on("error", () => resolve(null));
+  });
+}
+
+async function waitForAppIdleBeforeHotSwap() {
+  if (!appChild || stopping || HOTSWAP_DEFER_MAX_MS <= 0) {
+    return;
+  }
+  const port = resolveBugleMcpPort();
+  if (!port) {
+    return;
+  }
+  const initial = await fetchAppBusyStatus(port);
+  if (!initial || !initial.busy) {
+    return;
+  }
+
+  const startedAt = Date.now();
+  let lastReasonsKey = initial.reasons.join(", ") || "foreground activity";
+  log(
+    `Deferring hot-swap while Bugle is busy (${lastReasonsKey}) — will swap as soon as you finish.`
+  );
+
+  while (!stopping && appChild && Date.now() - startedAt < HOTSWAP_DEFER_MAX_MS) {
+    await sleepMs(HOTSWAP_POLL_MS);
+    if (stopping || !appChild) return;
+    const status = await fetchAppBusyStatus(port);
+    if (!status) {
+      // Server stopped or unreachable — safe to proceed.
+      return;
+    }
+    if (!status.busy) {
+      // Brief settle confirmation so trailing auto-submit keystrokes complete before teardown.
+      await sleepMs(HOTSWAP_IDLE_SETTLE_MS);
+      if (stopping || !appChild) return;
+      const confirm = await fetchAppBusyStatus(port);
+      if (!confirm || !confirm.busy) {
+        const waitedSecs = ((Date.now() - startedAt) / 1000).toFixed(1);
+        log(`Bugle is idle after ${waitedSecs}s — proceeding with hot-swap.`);
+        return;
+      }
+      const key = confirm.reasons.join(", ") || "foreground activity";
+      if (key !== lastReasonsKey) {
+        lastReasonsKey = key;
+        log(`Still deferring hot-swap (${lastReasonsKey})...`);
+      }
+    } else {
+      const key = status.reasons.join(", ") || "foreground activity";
+      if (key !== lastReasonsKey) {
+        lastReasonsKey = key;
+        log(`Still deferring hot-swap (${lastReasonsKey})...`);
+      }
+    }
+  }
+
+  if (!stopping && appChild) {
+    log(
+      `Hot-swap deferral reached ${Math.round(HOTSWAP_DEFER_MAX_MS / 1000)}s limit — proceeding with hot-swap.`
+    );
+  }
 }
 
 function stripAnsi(s) {
@@ -1425,7 +1582,9 @@ function runDebouncedBuild(reason) {
           `Build succeeded in ${secs}s (no binary changes) — keeping running HUD alive.`
         );
       } else {
-        log(`Build succeeded in ${secs}s — hot-swapping desktop binary.`);
+        log(`Build succeeded in ${secs}s — preparing hot-swap.`);
+        await waitForAppIdleBeforeHotSwap();
+        if (stopping) return;
         await ensurePersistentVite();
         await stopAppGracefully();
         if (!stopping) {

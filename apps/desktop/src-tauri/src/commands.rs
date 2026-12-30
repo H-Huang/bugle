@@ -3447,6 +3447,7 @@ pub(crate) async fn trigger_card_action(
                 Some(state.store.latest_json_path().as_path()),
                 target_cfg.include_screenshot_path,
             );
+            let _send_guard = state.enter_outbound_send();
             dispatch_to_adapter(&target_cfg, &formatted)
                 .await
                 .map_err(|e| e.to_string())

@@ -283,6 +283,9 @@ pub struct AppState {
     /// Generation currently being drained by `spawn_stop_voice_and_route`, or
     /// `VOICE_STOPPING_GEN_IDLE` (`u64::MAX`) when no stop is in flight.
     voice_stopping_gen: Arc<AtomicU64>,
+    /// Active outbound submit/send operations (Enter / Cmd+Enter keystroke injection, Orca
+    /// targeted pane submit, or agent adapter dispatch) guarded via `enter_outbound_send()`.
+    outbound_send_in_flight: Arc<AtomicUsize>,
     watcher_notify: Arc<tokio::sync::Notify>,
     whisper_preload_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     activity_log_tx: std::sync::mpsc::Sender<(HudCard, Option<shared_types::ActiveWindowInfo>)>,
@@ -299,7 +302,21 @@ pub struct AppState {
 
 pub(crate) const VOICE_STOPPING_GEN_IDLE: u64 = u64::MAX;
 
+/// RAII guard that keeps `AppState.outbound_send_in_flight > 0` while an external Enter submit,
+/// Orca targeted pane submit, or agent adapter dispatch is executing.
+pub(crate) struct OutboundSendGuard(Arc<AtomicUsize>);
+
+impl Drop for OutboundSendGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl AppState {
+    pub(crate) fn enter_outbound_send(&self) -> OutboundSendGuard {
+        self.outbound_send_in_flight.fetch_add(1, Ordering::AcqRel);
+        OutboundSendGuard(self.outbound_send_in_flight.clone())
+    }
     pub(crate) fn is_voice_stopping(&self) -> bool {
         self.voice_stopping_gen.load(Ordering::SeqCst) != VOICE_STOPPING_GEN_IDLE
     }
@@ -317,6 +334,89 @@ impl AppState {
         self.call_mode_active.load(Ordering::Relaxed)
             || self.dashcam_sys_audio_active.load(Ordering::Relaxed)
             || self.tool_sys_audio_lease_active.load(Ordering::Relaxed)
+    }
+
+    /// Non-blocking snapshot of active foreground user interactions:
+    /// - `"dictation"` — actively speaking / recording / streaming dictation passes
+    /// - `"pending_send"` — utterance finished and waiting to send (Smart Auto-Submit / Auto-Send
+    ///   countdown ring ticking, Ask prompt bar focused / send shortcut armed / keyword listener
+    ///   armed, or push-to-talk start/release transition in flight)
+    /// - `"sending"` — outbound Enter / Orca submit / adapter dispatch actively mid-send
+    /// - `"voice_stop"` — draining stop-voice & route pass
+    /// - `"ask_stream"` — streaming an Ask HUD answer
+    /// - `"voice_flag"` / `"voice_enroll"` / `"tts"` — voice flag, enrollment, or TTS playback
+    ///
+    /// Exposed on localhost `GET /health` so `scripts/dev-watch.mjs` defers binary hot-swaps until
+    /// the user finishes speaking AND any pending/in-flight send completes.
+    pub(crate) fn foreground_busy_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        let dictation_active = self.is_dictation_priority_active()
+            || self.live_dictation.try_lock().is_none_or(|g| g.is_some())
+            || self
+                .prompt_bar_dictation
+                .try_lock()
+                .is_none_or(|g| g.is_some())
+            || self
+                .anchor_pill_dictation
+                .try_lock()
+                .is_none_or(|g| g.is_some());
+        if dictation_active {
+            reasons.push("dictation".to_string());
+        }
+        let countdown_active = self.cards.try_read().is_none_or(|cards| {
+            cards.iter().any(|c| {
+                c.metadata
+                    .get("autoSendCountdown")
+                    .is_some_and(|v| !v.is_null())
+            })
+        });
+        let pending_send = countdown_active
+            || self
+                .ask_keyword_listener
+                .try_lock()
+                .is_none_or(|g| g.is_some())
+            || self
+                .armed_ask_send_shortcut
+                .try_lock()
+                .is_none_or(|g| g.is_some())
+            || self
+                .armed_cancel_auto_send_shortcut
+                .try_lock()
+                .is_none_or(|g| g.is_some())
+            || self.prompt_bar_focused.load(Ordering::Relaxed)
+            || self.ptt_start_in_flight.load(Ordering::SeqCst)
+            || self.ptt_release_pending.load(Ordering::SeqCst)
+            || self.ptt_toggle_active.load(Ordering::Relaxed);
+        if pending_send {
+            reasons.push("pending_send".to_string());
+        }
+        if self.outbound_send_in_flight.load(Ordering::Acquire) > 0 {
+            reasons.push("sending".to_string());
+        }
+        if self.is_voice_stopping() {
+            reasons.push("voice_stop".to_string());
+        }
+        if self.voice_flag.try_lock().is_none_or(|g| g.is_some()) {
+            reasons.push("voice_flag".to_string());
+        }
+        if self.owner_enroll_capture_active.load(Ordering::Relaxed) {
+            reasons.push("voice_enroll".to_string());
+        }
+        if self
+            .active_stream_task
+            .try_lock()
+            .is_none_or(|g| g.as_ref().is_some_and(|h| !h.inner().is_finished()))
+        {
+            reasons.push("ask_stream".to_string());
+        }
+        if self
+            .tts_active_card_id
+            .try_lock()
+            .is_none_or(|g| g.is_some())
+        {
+            reasons.push("tts".to_string());
+        }
+        reasons
     }
 
     /// Returns true when an owner voiceprint is cached in RAM for the currently active speaker backend.
@@ -1056,6 +1156,7 @@ pub fn run() {
         mode_lock: Arc::new(tokio::sync::Mutex::new(())),
         voice_session_gen: Arc::new(AtomicU64::new(0)),
         voice_stopping_gen: Arc::new(AtomicU64::new(VOICE_STOPPING_GEN_IDLE)),
+        outbound_send_in_flight: Arc::new(AtomicUsize::new(0)),
         watcher_notify: Arc::new(tokio::sync::Notify::new()),
         whisper_preload_task: Arc::new(Mutex::new(None)),
         activity_log_tx: spawn_activity_log_writer(persistent_store),
