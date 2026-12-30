@@ -89,6 +89,10 @@ export default defineConfig({
               label: "Meeting Transcriber",
               slug: "use-cases/meeting-transcriber",
             },
+            {
+              label: "Research & Reading",
+              slug: "use-cases/research-and-reading",
+            },
           ],
         },
         {

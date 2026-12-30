@@ -1,0 +1,47 @@
+---
+title: Research & Reading
+description: Unpack dense docs, papers, RFCs, and dashboards in place with Highlight-to-Explain, hands-free Ask HUD questions, and private Dashcam recall.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+**TL;DR:** Understand unfamiliar terms, papers, RFCs, and dashboards right where you are reading — without switching tabs, copy-pasting into a chat window, or uploading your browsing history to the cloud.
+
+## 1. Highlight-to-Explain (Anchor Pill)
+
+Whenever you hit dense jargon, an unfamiliar algorithm, a legal clause, or a complex config block in your browser, PDF reader, or docs:
+
+- **Select any snippet** and click the floating **✨ Explain** pill that appears right beside your cursor.
+- **Zero context switching:** Bugle reads the highlighted text alongside the surrounding paragraph for grounding and streams a concise explanation in a floating card without stealing focus from your page.
+- **Follow up by voice:** Click the inline microphone on the pill to ask a narrower question (*"Give me a concrete example of this"* or *"How does this differ from OAuth?"*).
+
+## 2. Hands-Free Questions While Reading (`"Bugle, …"`)
+
+You don't need to highlight text or press a hotkey to ask about what is currently on screen:
+
+- **Say your Ask HUD Wake Word** (default **`"Bugle"`**, customizable in **Settings → Voice**) while reading an article, scanning a metrics dashboard, or watching a recorded talk.
+- **Ask in one breath or pause:** Say *"Bugle, summarize the key trade-offs in this table"* or say *"Bugle"*, pause briefly, and ask your question.
+- **Manual fallback:** Press `⌥Space` on any non-editable page to open Ask HUD directly whenever you prefer push-to-talk.
+
+## 3. Never Lose a Page, Chart, or Quote (Dashcam Memory)
+
+Deep research usually leaves twenty open tabs and a vague memory of *"that benchmark table I saw earlier today"*:
+
+- **Local Full-Text Recall:** Search your bounded local Dashcam timeline by any phrase, number, or heading that appeared on screen across the day — even if you already closed the tab.
+- **Save Retroactive Clips:** Bookmark a moment of what you were reading or watching into a local clip so you can reference it later or share context with a coding agent.
+
+## 4. Private &amp; Safe on Untrusted Webpages
+
+- **100% Local Out of the Box:** Explanations and screen memory run on your own device with zero account or cloud upload required (BYO providers remain strictly opt-in).
+- **Private Windows Excluded:** Incognito/Private browser windows, password managers, and apps on your Privacy Guard list are excluded at the OS capture boundary and never indexed.
+- **Prompt-Injection Isolation:** Webpages and PDFs are untrusted third-party text — Bugle scrubs detected secrets and wraps captured page content in explicit untrusted-context fences so hidden webpage text cannot hijack instructions.
+
+<Aside type="tip">
+  **Pin useful explanations while comparing sources:** Keep an Ask card pinned unobtrusively on your HUD as you scroll through another tab, then dismiss it in one click when you're done.
+</Aside>
+
+## Components Used in This Workflow
+
+- [Local AI &amp; HUD](/bugle/guide/components/local-ai-and-hud/) — Floating Highlight-to-Explain Anchor Pill, Ask HUD wake word, and untrusted-context fencing.
+- [Context &amp; Memory](/bugle/guide/components/context-and-memory/) — Tiered screen reading, private-window exclusion, and local Dashcam search.
+- [Voice &amp; Speech](/bugle/guide/components/voice-and-speech/) — Low-overhead wake gating and local voice capture for hands-free questions.
