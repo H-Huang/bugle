@@ -1,62 +1,119 @@
-export type ShowcaseScenarioId =
-  | "dictation"
-  | "attention"
-  | "explain"
-  | "meeting";
+export type TourTargetId =
+  | "rail-mic"
+  | "prompt-box"
+  | "autosend-stage"
+  | "mcp-stage"
+  | "rail-queue"
+  | "attention-strip"
+  | "explain-pill"
+  | "explain-popover"
+  | "hud-call";
 
-export interface ShowcaseScenarioMeta {
-  id: ShowcaseScenarioId;
-  badge: string;
-  label: string;
-  shortDesc: string;
-  docHref: string;
-  docLabel: string;
+export type CalloutSide = "left" | "right" | "top" | "bottom";
+
+export interface WalkthroughStep {
+  id:
+    | "intro"
+    | "armed"
+    | "speaking"
+    | "autosubmit"
+    | "mcp"
+    | "sent"
+    | "attention"
+    | "explain-pill"
+    | "explain-popover"
+    | "call";
+  target: TourTargetId | null;
+  side: CalloutSide;
+  accent: "emerald" | "rose" | "sky" | "amber" | "indigo" | "purple";
+  title: string;
+  body: string;
 }
 
-export const SHOWCASE_SCENARIOS: ShowcaseScenarioMeta[] = [
+export const WALKTHROUGH_STEPS: WalkthroughStep[] = [
   {
-    id: "dictation",
-    badge: "01",
-    label: "Voice Type + Smart Auto-Submit",
-    shortDesc:
-      "Stream words directly into any app with Smart Turn countdown & Switch-to-Submit.",
-    docHref: "/bugle/guide/guides/auto-submit-and-keywords/",
-    docLabel: "Read Auto-Submit Guide →",
+    id: "intro",
+    target: null,
+    side: "bottom",
+    accent: "sky",
+    title: "See how Bugle works beside your apps",
+    body: "Take a quick walkthrough of always-on voice typing, auto-submit, local MCP context, Attention Queue, and Ghost mode.",
+  },
+  {
+    id: "armed",
+    target: "rail-mic",
+    side: "left",
+    accent: "emerald",
+    title: "Always-on mic, ready beside any app",
+    body: "Bugle floats on the side with its detached tool rail. Green means it's armed for your voice.",
+  },
+  {
+    id: "speaking",
+    target: "prompt-box",
+    side: "bottom",
+    accent: "rose",
+    title: "Speak naturally — words stream live",
+    body: "Your voice types straight into the focused input as you talk, with zero copy-paste.",
+  },
+  {
+    id: "autosubmit",
+    target: "autosend-stage",
+    side: "top",
+    accent: "sky",
+    title: "Auto-submits with ↵ Enter on pause",
+    body: "When you finish a thought, Smart Turn winds down and presses Enter for you automatically.",
+  },
+  {
+    id: "mcp",
+    target: "mcp-stage",
+    side: "top",
+    accent: "indigo",
+    title: "Agents pull your screen & memory via MCP",
+    body: "Claude Code calls Bugle's local MCP server to grab your open windows, recent moments, and transcripts automatically.",
+  },
+  {
+    id: "sent",
+    target: "rail-queue",
+    side: "left",
+    accent: "amber",
+    title: "Parallel agents surface when blocked",
+    body: "Keep moving while agents run — waiting threads light up on your rail the moment they need you.",
   },
   {
     id: "attention",
-    badge: "02",
-    label: "Attention Queue & Auto-Next",
-    shortDesc:
-      "Triage parallel coding agents and hop to the next blocked thread hands-free.",
-    docHref: "/bugle/guide/surfaces/mcp-and-extensibility/",
-    docLabel: "Read Agent Workflows →",
+    target: "attention-strip",
+    side: "left",
+    accent: "amber",
+    title: "Triage hands-free with Attention Queue",
+    body: "Jump right to the blocked tab, reply by voice, and let Auto-next hop to the next waiting thread.",
   },
   {
-    id: "explain",
-    badge: "03",
-    label: "Highlight → ✨ Explain",
-    shortDesc:
-      "Highlight code or text anywhere to spawn an instant local Qwen3.5 explainer.",
-    docHref: "/bugle/guide/surfaces/ask-hud-and-anchor-pill/",
-    docLabel: "Read Anchor Pill Guide →",
+    id: "explain-pill",
+    target: "explain-pill",
+    side: "bottom",
+    accent: "indigo",
+    title: "Highlight code → floating ✨ Explain pill",
+    body: "Select text in any editor or browser and a lightweight Explain pill appears right beside your cursor — click it or press Next.",
   },
   {
-    id: "meeting",
-    badge: "04",
-    label: "Live Call Copilot (No Bot)",
-    shortDesc:
-      "Local system-audio diarization, private stealth HUD, and one-click call recaps.",
-    docHref: "/bugle/guide/surfaces/record-and-dashcam/",
-    docLabel: "Read Record & Diarization →",
+    id: "explain-popover",
+    target: "explain-popover",
+    side: "left",
+    accent: "indigo",
+    title: "Instant local explanation & follow-ups",
+    body: "Get a fast on-device breakdown right over your code with one-tap follow-up chips — no tab switching or copy-paste.",
+  },
+  {
+    id: "call",
+    target: "hud-call",
+    side: "left",
+    accent: "purple",
+    title: "Live call copilot in Ghost mode",
+    body: "Diarized speakers and private AI prompts — invisible to screen share with zero meeting bots.",
   },
 ];
 
-/* -------------------------------------------------------------------------- */
-/* Scenario 1: Voice Type + Smart Auto-Submit                                 */
-/* -------------------------------------------------------------------------- */
-
-export const DICTATION_SCRIPT_WORDS = [
+export const DICTATION_WORDS = [
   "Run",
   "the",
   "parser",
@@ -68,240 +125,142 @@ export const DICTATION_SCRIPT_WORDS = [
   "input",
   "edge",
   "case",
-  "in",
-  "parser.ts",
 ];
 
-export const DICTATION_AGENT_REPLY = [
-  "Running `pnpm test src/parser.test.ts`…",
-  "✗ parsePayload(\"\") threw TypeError: Cannot read properties of undefined",
-  "Patched `src/parser.ts` (line 42): guard empty trim() before tokenization.",
-  "✓ 24/24 tests passing in 0.38s",
+export const AGENT_RUN_LINES = [
+  "$ pnpm test src/parser.test.ts",
+  "Patched src/parser.ts — guard empty trim() before tokenization",
+  "✓ 24/24 tests passing (0.31s)",
 ];
 
-/* -------------------------------------------------------------------------- */
-/* Scenario 2: Attention Queue & Auto-Next                                    */
-/* -------------------------------------------------------------------------- */
+export interface DemoMcpCall {
+  tool: string;
+  args: string;
+  result: string;
+}
 
-export type DemoAttentionPriority = "blocked" | "urgent" | "ready";
+export const MCP_TOOL_CALLS: DemoMcpCall[] = [
+  {
+    tool: "bugle.get_current_context",
+    args: "",
+    result: "VS Code (parser.ts:42) · Chrome (ENG-335 spec)",
+  },
+  {
+    tool: "bugle.search_memory",
+    args: '"empty input edge case"',
+    result: "2 hits · Arch Sync transcript + 4m ago screenshot",
+  },
+];
+
+export const MCP_CONTEXT_PILLS = [
+  "Active windows",
+  "Recent moments",
+  "Transcripts",
+];
 
 export interface DemoAttentionItem {
   id: string;
-  priority: DemoAttentionPriority;
-  sourceLabel: string;
-  reason: string;
+  priority: "blocked" | "urgent" | "ready";
+  source: string;
+  age: string;
   title: string;
-  subtitle: string;
-  preview: string;
-  appName: string;
-  contextPrimary: string;
-  contextSecondary: string;
-  terminalLines: { kind: "cmd" | "info" | "warn" | "err" | "ok"; text: string }[];
-  actionPrompt: string;
+  repo: string;
+  terminalLines: { kind: "info" | "warn" | "err" | "ok"; text: string }[];
+  actionLabel: string;
   resolvedLine: string;
 }
 
-export const ATTENTION_ITEMS: DemoAttentionItem[] = [
+export const ATTENTION_QUEUE: DemoAttentionItem[] = [
   {
-    id: "att-1",
+    id: "wt-api",
     priority: "blocked",
-    sourceLabel: "Orca",
-    reason: "Needs approval · 18s ago",
-    title: "Run schema migration dry-run?",
-    subtitle: "acme-api · fix-auth-refresh",
-    preview:
-      "Agent wants to execute `psql --dry-run -f migrations/014_tokens.sql` against local dev DB.",
-    appName: "Orca",
-    contextPrimary: "acme-api",
-    contextSecondary: "fix-auth-refresh",
+    source: "Orca",
+    age: "18s",
+    title: "Approve migration dry-run?",
+    repo: "acme-web",
     terminalLines: [
-      { kind: "info", text: "● Claude Code · acme-api (fix-auth-refresh)" },
-      { kind: "info", text: "Updated token rotation query in src/db/tokens.ts." },
-      {
-        kind: "warn",
-        text: "⚠ Permission required: run `psql --dry-run -f migrations/014_tokens.sql`",
-      },
+      { kind: "info", text: "Updated token rotation query in src/db/tokens.ts" },
+      { kind: "warn", text: "Allow `psql --dry-run -f 014_tokens.sql`?" },
     ],
-    actionPrompt: "Approve dry-run & continue",
-    resolvedLine: "✓ Approved via voice — dry-run passed (0 locks, 14ms).",
+    actionLabel: "Approve dry-run",
+    resolvedLine: "✓ Dry-run passed (0 locks, 14ms)",
   },
   {
-    id: "att-2",
-    priority: "urgent",
-    sourceLabel: "Orca",
-    reason: "Test failure · 1m ago",
-    title: "2 assertions failed in cache.test.ts",
-    subtitle: "acme-web · table-perf",
-    preview:
-      "Expected TTL eviction to drop stale rows after 300ms, received 2 retained entries.",
-    appName: "Orca",
-    contextPrimary: "acme-web",
-    contextSecondary: "table-perf",
-    terminalLines: [
-      { kind: "info", text: "● Codex · acme-web (table-perf)" },
-      { kind: "cmd", text: "$ pnpm vitest run src/cache.test.ts" },
-      {
-        kind: "err",
-        text: "✗ FAIL src/cache.test.ts — expected 0 retained entries, got 2",
-      },
-    ],
-    actionPrompt: "Tell agent: flush timer on key reset",
-    resolvedLine:
-      "✓ Voice prompt sent — agent patching LRU reset & re-running vitest…",
-  },
-  {
-    id: "att-3",
+    id: "wt-cli",
     priority: "ready",
-    sourceLabel: "Orca",
-    reason: "Completed · 2m ago",
-    title: "PR summary drafted for ENG-335",
-    subtitle: "acme-cli · release-notes",
-    preview:
-      "All 42 unit tests green. Ready for your quick review before opening draft PR.",
-    appName: "Orca",
-    contextPrimary: "acme-cli",
-    contextSecondary: "release-notes",
+    source: "Orca",
+    age: "2m",
+    title: "Draft PR ready for ENG-335",
+    repo: "acme-cli",
     terminalLines: [
-      { kind: "info", text: "● Claude Code · acme-cli (release-notes)" },
-      { kind: "ok", text: "✓ 42/42 tests passing · 4 files changed (+118 / -27)" },
-      { kind: "info", text: "Draft PR description ready for ENG-335." },
+      { kind: "ok", text: "✓ 42/42 tests passing (+118 / -27)" },
+      { kind: "info", text: "Draft PR description ready for review." },
     ],
-    actionPrompt: "Mark reviewed",
-    resolvedLine: "✓ Marked reviewed and cleared from Attention Queue.",
+    actionLabel: "Mark reviewed",
+    resolvedLine: "✓ Marked reviewed",
   },
 ];
 
-/* -------------------------------------------------------------------------- */
-/* Scenario 3: Highlight → ✨ Explain                                          */
-/* -------------------------------------------------------------------------- */
-
-export interface ExplainSnippet {
-  id: string;
-  label: string;
-  lineStart: number;
-  lineEnd: number;
-  selectedText: string;
-  question: string;
-  answer: string;
-  followups: {
-    question: string;
-    answer: string;
-  }[];
-}
-
 export const EXPLAIN_CODE_LINES = [
-  "export async function ensureFreshToken(session: Session) {",
-  "  if (Date.now() < session.expiresAt - 15_000) {",
-  "    return session.accessToken;",
+  "export async function ensureFreshToken(s: Session) {",
+  "  if (Date.now() < s.expiresAt - 15_000) {",
+  "    return s.accessToken;",
   "  }",
   "  const res = await fetch('/api/auth/refresh', {",
-  "    method: 'POST',",
-  "    credentials: 'include',",
+  "    method: 'POST', credentials: 'include',",
   "  });",
-  "  const data = await res.json();",
-  "  session.accessToken = data.token;",
-  "  session.expiresAt = Date.now() + data.ttlSec * 1000;",
-  "  return session.accessToken;",
+  "  const { token, ttlSec } = await res.json();",
+  "  s.accessToken = token;",
+  "  s.expiresAt = Date.now() + ttlSec * 1000;",
+  "  return s.accessToken;",
   "}",
 ];
 
-export const EXPLAIN_SNIPPETS: ExplainSnippet[] = [
+export const EXPLAIN_ANSWER =
+  "Refreshes the access token in place with two subtle risks:\n• **Race condition:** concurrent calls both hit `/refresh`.\n• **No `res.ok` guard:** a 401 still parses JSON and writes `undefined`.";
+
+export const EXPLAIN_FOLLOWUPS = [
   {
-    id: "refresh-race",
-    label: "Lines 5–11 · Token refresh block",
-    lineStart: 5,
-    lineEnd: 11,
-    selectedText:
-      "const res = await fetch('/api/auth/refresh', ...) → session.accessToken = data.token",
-    question: "What does this block do, and is anything risky?",
-    answer:
-      "It refreshes an expiring access token 15 seconds ahead of expiry and mutates `session` in place.\n\n**Two subtle issues:**\n• **Concurrent storm:** If two API calls hit expiry together, both fire `/api/auth/refresh` at once — rotating servers may invalidate the first token.\n• **Missing `res.ok` check:** A `401` or `502` response still runs `res.json()`, writing `undefined` into `session.accessToken`.",
-    followups: [
-      {
-        question: "How do I deduplicate concurrent refreshes?",
-        answer:
-          "Store an in-flight `refreshPromise: Promise<string> | null` on `session`. If already set, `return session.refreshPromise`; clear it inside a `finally` block so subsequent expiries refresh cleanly.",
-      },
-      {
-        question: "Why subtract 15_000 ms?",
-        answer:
-          "That's a **15-second skew buffer** — it refreshes slightly before the server's hard expiry so an in-flight HTTP request doesn't arrive 200ms late with a rejected JWT.",
-      },
-    ],
+    q: "How to deduplicate?",
+    a: "Cache an in-flight `refreshPromise` on `s` and clear it in `finally` so concurrent callers share one request.",
   },
   {
-    id: "expiry-guard",
-    label: "Lines 2–4 · Early return guard",
-    lineStart: 2,
-    lineEnd: 4,
-    selectedText:
-      "if (Date.now() < session.expiresAt - 15_000) return session.accessToken;",
-    question: "Explain this early-return expiry check",
-    answer:
-      "Fast path that avoids network calls whenever the cached JWT still has more than **15 seconds** of lifetime left.\n\nNote that it compares against client `Date.now()`, so if a laptop wakes from sleep with drifted clock skew, the first request may still see a `401` unless you handle retry-on-401.",
-    followups: [
-      {
-        question: "Should we use server time instead?",
-        answer:
-          "Compute `expiresAt` from `Date.now() + data.ttlSec * 1000` (relative TTL) rather than an absolute server timestamp — which this snippet already does on line 11, protecting against clock offset.",
-      },
-    ],
+    q: "Why subtract 15_000ms?",
+    a: "A 15-second skew buffer refreshes early so an in-flight request never arrives right after expiry.",
   },
 ];
 
-/* -------------------------------------------------------------------------- */
-/* Scenario 4: Live Call Copilot (No Bot)                                     */
-/* -------------------------------------------------------------------------- */
-
-export interface DemoTranscriptTurn {
-  id: string;
-  speaker: "Alice Chen" | "Sam Taylor" | "You";
-  role: "remote" | "self";
-  time: string;
-  text: string;
-}
-
-export const MEETING_TURNS: DemoTranscriptTurn[] = [
+export const CALL_TURNS = [
   {
-    id: "t-1",
-    speaker: "Alice Chen",
-    role: "remote",
-    time: "10:14:08",
-    text: "Our main latency spike was on cold starts — cache warmup took almost 4 seconds in staging.",
+    id: "c1",
+    speaker: "Alice",
+    self: false,
+    time: "10:14",
+    text: "Cold starts hit 4s in staging from unprimed tenant cache.",
   },
   {
-    id: "t-2",
-    speaker: "Sam Taylor",
-    role: "remote",
-    time: "10:14:21",
-    text: "If we preload the top 50 tenant configs at boot, we cut p95 down below 180ms without extra memory.",
+    id: "c2",
+    speaker: "Sam",
+    self: false,
+    time: "10:14",
+    text: "Preloading the top 50 tenants at boot drops p95 under 180ms.",
   },
   {
-    id: "t-3",
+    id: "c3",
     speaker: "You",
-    role: "self",
-    time: "10:14:35",
-    text: "Sounds good — can we gate the preload behind a flag so ENG-335 can roll out incrementally?",
-  },
-  {
-    id: "t-4",
-    speaker: "Alice Chen",
-    role: "remote",
-    time: "10:14:49",
-    text: "Yes, I'll own the feature flag and canary dashboard before Thursday's release cut.",
+    self: true,
+    time: "10:15",
+    text: "Let's gate it behind a flag so ENG-335 can roll out safely.",
   },
 ];
 
-export const MEETING_AI_CARDS: Record<
-  "ask" | "recap",
-  { title: string; body: string }
-> = {
+export const CALL_AI_CARDS = {
   ask: {
     title: "What to Ask",
-    body: "• **Fallback path:** What happens if the top-50 preload fails or times out during pod startup — fail open or block readiness?\n• **Memory ceiling:** Is the 50-tenant cap bounded by payload size as well as count?",
+    body: "• If top-50 preload times out at startup, do we fail open?\n• Is the 50-tenant cap bounded by memory size too?",
   },
   recap: {
     title: "Summary",
-    body: "• **Root cause:** 4s staging cold-start latency traced to unprimed tenant cache.\n• **Decision:** Preload top 50 tenant configs at boot (target p95 < 180ms), gated behind a rollout flag for `ENG-335`.\n• **Owner:** Alice Chen owns flag + canary dashboard before Thursday.",
+    body: "• **Cause:** 4s staging cold starts from cold tenant cache.\n• **Plan:** Flagged top-50 preload (p95 < 180ms) for `ENG-335`.",
   },
 };

@@ -1,23 +1,30 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
   ArrowUpRight,
-  Bell,
+  Bookmark,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Clock,
-  EyeOff,
+  ChevronUp,
+  CornerDownLeft,
   FastForward,
-  Flame,
+  Ghost,
   GripVertical,
+  Headphones,
+  Inbox,
+  Keyboard,
   Loader2,
   Mic,
-  MicOff,
   Minimize2,
+  Monitor,
   Pause,
   Play,
+  Plug,
   RotateCcw,
   Send,
   Settings,
@@ -26,25 +33,28 @@ import {
   Video,
   X,
 } from "lucide-react";
+import "./InteractiveAppShowcase.css";
 import {
-  ATTENTION_ITEMS,
-  DICTATION_AGENT_REPLY,
-  DICTATION_SCRIPT_WORDS,
+  AGENT_RUN_LINES,
+  ATTENTION_QUEUE,
+  CALL_AI_CARDS,
+  CALL_TURNS,
+  DICTATION_WORDS,
+  EXPLAIN_ANSWER,
   EXPLAIN_CODE_LINES,
-  EXPLAIN_SNIPPETS,
-  MEETING_AI_CARDS,
-  MEETING_TURNS,
-  SHOWCASE_SCENARIOS,
-  type DemoAttentionItem,
-  type DemoAttentionPriority,
-  type ShowcaseScenarioId,
+  EXPLAIN_FOLLOWUPS,
+  MCP_CONTEXT_PILLS,
+  MCP_TOOL_CALLS,
+  WALKTHROUGH_STEPS,
+  type CalloutSide,
+  type WalkthroughStep,
 } from "./showcaseData";
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                    */
 /* -------------------------------------------------------------------------- */
 
-function renderInlineMarkdown(text: string): React.ReactNode {
+function renderInline(text: string): React.ReactNode {
   const lines = text.split("\n");
   return lines.map((line, lineIdx) => {
     const tokens = line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
@@ -56,7 +66,7 @@ function renderInlineMarkdown(text: string): React.ReactNode {
           }
           if (tok.startsWith("`") && tok.endsWith("`")) {
             return (
-              <code key={i} className="bshow-inline-code">
+              <code key={i} className="bshow-code">
                 {tok.slice(1, -1)}
               </code>
             );
@@ -70,44 +80,26 @@ function renderInlineMarkdown(text: string): React.ReactNode {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Exact replica of Bugle's AutoSendRing SVG                                  */
+/* Exact AutoSendRing SVG                                                     */
 /* -------------------------------------------------------------------------- */
 
-function DemoAutoSendRing({
+function AutoSendRing({
   progress,
   remainingSecs,
-  armedOnly = false,
   size = 28,
 }: {
   progress: number;
   remainingSecs: number;
-  armedOnly?: boolean;
   size?: number;
 }) {
   const strokeWidth = 2.5;
   const radius = (size - strokeWidth * 2) / 2;
   const circumference = 2 * Math.PI * radius;
-  const clamped = Math.max(0, Math.min(1, progress));
-  const dashOffset = armedOnly ? 0 : circumference * (1 - clamped);
-  const urgent = !armedOnly && remainingSecs <= 0.7;
-
-  const trackColor = armedOnly ? "rgba(6, 78, 59, 0.9)" : "rgba(12, 74, 110, 0.9)";
-  const strokeColor = armedOnly
-    ? "#34d399"
-    : urgent
-      ? "#fcd34d"
-      : "#38bdf8";
+  const dashOffset = circumference * (1 - Math.max(0, Math.min(1, progress)));
+  const urgent = remainingSecs <= 0.6;
 
   return (
-    <span
-      className="bshow-ring"
-      style={{ width: size, height: size }}
-      aria-label={
-        armedOnly
-          ? "Armed to submit on switch"
-          : `Auto-sending in ${remainingSecs.toFixed(1)} seconds`
-      }
-    >
+    <span className="bshow-ring" style={{ width: size, height: size }}>
       <svg
         width={size}
         height={size}
@@ -119,7 +111,7 @@ function DemoAutoSendRing({
           cy={size / 2}
           r={radius}
           fill="none"
-          stroke={trackColor}
+          stroke="rgba(12, 74, 110, 0.9)"
           strokeWidth={strokeWidth}
         />
         <circle
@@ -127,64 +119,47 @@ function DemoAutoSendRing({
           cy={size / 2}
           r={radius}
           fill="none"
-          stroke={strokeColor}
+          stroke={urgent ? "#fcd34d" : "#38bdf8"}
           strokeWidth={strokeWidth}
           strokeLinecap="round"
           strokeDasharray={circumference}
           strokeDashoffset={dashOffset}
-          style={{ transition: "stroke-dashoffset 100ms linear" }}
+          style={{ transition: "stroke-dashoffset 90ms linear" }}
         />
       </svg>
-      <span className="bshow-ring-label">
-        {armedOnly ? (
-          <Send size={10} color="#a7f3d0" />
-        ) : (
-          <span
-            className="bshow-ring-num"
-            style={{ color: urgent ? "#fde68a" : "#e0f2fe" }}
-          >
-            {remainingSecs.toFixed(1)}
-          </span>
-        )}
+      <span
+        className="bshow-ring-num"
+        style={{ color: urgent ? "#fde68a" : "#e0f2fe" }}
+      >
+        {remainingSecs.toFixed(1)}
       </span>
     </span>
   );
 }
 
 /* -------------------------------------------------------------------------- */
-/* Compact animated voice waveform bars                                       */
+/* 5-bar Audio Level Indicator (matches DashcamToolRail)                      */
 /* -------------------------------------------------------------------------- */
 
-function DemoWaveform({ active }: { active: boolean }) {
+function RailBars({ tone }: { tone: "rose" | "emerald" }) {
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
-    if (!active) return;
     const id = window.setInterval(() => setTick((t) => t + 1), 110);
     return () => window.clearInterval(id);
-  }, [active]);
+  }, []);
 
-  const bars = 14;
+  const scales = [0.55, 0.92, 1.0, 0.84, 0.52];
   return (
-    <span className="bshow-wave" aria-hidden="true">
-      {Array.from({ length: bars }, (_, idx) => {
-        const wave = active
-          ? 0.22 +
-            0.78 *
-              Math.abs(
-                Math.sin((tick + idx * 0.65) * 0.85) *
-                  Math.cos((tick * 0.4 + idx) * 0.55)
-              )
-          : 0.16;
+    <span className="bshow-rail-bars" data-tone={tone} aria-hidden="true">
+      {scales.map((base, idx) => {
+        const h =
+          0.28 + 0.72 * base * Math.abs(Math.sin((tick + idx * 0.9) * 0.9));
         return (
           <span
             key={idx}
-            className="bshow-wave-bar"
-            data-active={active}
-            style={{
-              transform: `scaleY(${wave.toFixed(2)})`,
-              opacity: active ? 0.45 + wave * 0.55 : 0.3,
-            }}
+            className="bshow-rail-bar"
+            style={{ transform: `scaleY(${h.toFixed(2)})` }}
           />
         );
       })}
@@ -193,1324 +168,1656 @@ function DemoWaveform({ active }: { active: boolean }) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Main Interactive App Showcase                                              */
+/* Spotlight & Anchored Coachmark Geometry                                    */
 /* -------------------------------------------------------------------------- */
 
-type DictationPhase =
-  | "idle"
-  | "speaking"
-  | "countdown"
-  | "sent"
-  | "sent_switch"
-  | "cancelled";
+interface BoxRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
 
-export default function InteractiveAppShowcase({
-  initialScenario = "dictation",
-}: {
-  initialScenario?: ShowcaseScenarioId;
-}) {
-  const [scenario, setScenario] = useState<ShowcaseScenarioId>(initialScenario);
-  const [isPlaying, setIsPlaying] = useState(true);
-  const [stealthMode, setStealthMode] = useState(false);
+interface CalloutPos {
+  left: number;
+  top: number;
+  side: CalloutSide;
+}
 
-  /* --- Scenario 1: Dictation + Smart Auto-Submit state --- */
-  const [dictationPhase, setDictationPhase] =
-    useState<DictationPhase>("speaking");
-  const [spokenCount, setSpokenCount] = useState(0);
-  const [countdownMsLeft, setCountdownMsLeft] = useState(2200);
-  const [autoSubmitMode, setAutoSubmitMode] = useState<"timed" | "switchOnly">(
-    "timed"
-  );
-  const [voiceActionMode, setVoiceActionMode] = useState<"type" | "ask">("type");
-  const [agentReplyCount, setAgentReplyCount] = useState(0);
-  const COUNTDOWN_TOTAL_MS = 2200;
+interface BeamBridge {
+  fromX: number;
+  toX: number;
+  y: number;
+}
 
-  /* --- Scenario 2: Attention Queue & Auto-Next state --- */
-  const [queueItems, setQueueItems] =
-    useState<DemoAttentionItem[]>(ATTENTION_ITEMS);
-  const [selectedQueueIdx, setSelectedQueueIdx] = useState(0);
-  const [focusedWorktreeId, setFocusedWorktreeId] = useState("att-1");
-  const [autoNextEnabled, setAutoNextEnabled] = useState(true);
-  const [resolvedMap, setResolvedMap] = useState<Record<string, string>>({});
-  const [autoNextBanner, setAutoNextBanner] = useState<string | null>(null);
+type SubmitBeat = "counting" | "entering" | "submitted";
+type McpStage = 0 | 1 | 2;
 
-  /* --- Scenario 3: Highlight -> Explain Anchor Pill state --- */
-  const [activeSnippetId, setActiveSnippetId] = useState<string>("refresh-race");
-  const [pillStage, setPillStage] = useState<
-    "idle" | "pill" | "thinking" | "answered"
-  >("pill");
-  const [activeFollowupIdx, setActiveFollowupIdx] = useState<number | null>(
-    null
-  );
-  const [streamedExplainChars, setStreamedExplainChars] = useState(0);
+export default function InteractiveAppShowcase() {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const calloutRef = useRef<HTMLDivElement | null>(null);
 
-  /* --- Scenario 4: Live Call Copilot state --- */
-  const [visibleTurnCount, setVisibleTurnCount] = useState(1);
-  const [meetingAiMode, setMeetingAiMode] = useState<"none" | "ask" | "recap">(
-    "none"
-  );
+  const [stepIdx, setStepIdx] = useState(0);
+  const step = WALKTHROUGH_STEPS[stepIdx];
+  const isIntro = step.id === "intro";
+  const isLast = stepIdx === WALKTHROUGH_STEPS.length - 1;
+  const tourStepsCount = WALKTHROUGH_STEPS.length - 1;
 
-  const timerRef = useRef<number | null>(null);
+  // Interactive HUD chrome controls
+  const [compact, setCompact] = useState(false);
+  const [ghostOverride, setGhostOverride] = useState<boolean | null>(null);
+  const [dashcamPaused, setDashcamPaused] = useState(false);
+  const [voiceMode, setVoiceMode] = useState<"type" | "ask">("type");
+  const [autoNext, setAutoNext] = useState(true);
 
-  const clearTimer = () => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
+  // Per-step animated states
+  const [wordCount, setWordCount] = useState(0);
+  const [submitBeat, setSubmitBeat] = useState<SubmitBeat>("counting");
+  const [mcpStage, setMcpStage] = useState<McpStage>(0);
+  const [mcpRunKey, setMcpRunKey] = useState(0);
+  const [ringMs, setRingMs] = useState(1600);
+  const [sentBySwitch, setSentBySwitch] = useState(false);
+  const [attentionIdx, setAttentionIdx] = useState(0);
+  const [attentionResolved, setAttentionResolved] = useState(false);
+  const [followupIdx, setFollowupIdx] = useState<number | null>(null);
+  const [callAi, setCallAi] = useState<"ask" | "recap">("ask");
+
+  // Spotlight + moving coachmark + measured HUD→App beam bridge
+  const [spot, setSpot] = useState<BoxRect | null>(null);
+  const [callout, setCallout] = useState<CalloutPos | null>(null);
+  const [bridge, setBridge] = useState<BeamBridge | null>(null);
+
+  const ghostOn = ghostOverride ?? step.id === "call";
+
+  const goToStep = useCallback((next: number) => {
+    const clamped = Math.max(0, Math.min(WALKTHROUGH_STEPS.length - 1, next));
+    setStepIdx(clamped);
+    setCompact(false);
+    setGhostOverride(null);
+    const id = WALKTHROUGH_STEPS[clamped].id;
+    if (id === "speaking") {
+      setWordCount(0);
+      setSentBySwitch(false);
     }
-  };
-
-  /* Reset scenario state cleanly when switching tabs or clicking Replay */
-  const resetScenario = (target: ShowcaseScenarioId, autoPlay = true) => {
-    clearTimer();
-    setIsPlaying(autoPlay);
-    if (target === "dictation") {
-      setDictationPhase(autoPlay ? "speaking" : "idle");
-      setSpokenCount(0);
-      setCountdownMsLeft(COUNTDOWN_TOTAL_MS);
-      setAgentReplyCount(0);
-      setVoiceActionMode("type");
-    } else if (target === "attention") {
-      setQueueItems(ATTENTION_ITEMS);
-      setSelectedQueueIdx(0);
-      setFocusedWorktreeId("att-1");
-      setAutoNextEnabled(true);
-      setResolvedMap({});
-      setAutoNextBanner(null);
-    } else if (target === "explain") {
-      setActiveSnippetId("refresh-race");
-      setPillStage("pill");
-      setActiveFollowupIdx(null);
-      setStreamedExplainChars(0);
-    } else if (target === "meeting") {
-      setVisibleTurnCount(1);
-      setMeetingAiMode("none");
+    if (id === "autosubmit") {
+      setWordCount(DICTATION_WORDS.length);
+      setSubmitBeat("counting");
+      setRingMs(1600);
+      setSentBySwitch(false);
     }
-  };
+    if (id === "mcp") {
+      setWordCount(DICTATION_WORDS.length);
+      setMcpStage(0);
+      setMcpRunKey((k) => k + 1);
+    }
+    if (id === "sent") {
+      setWordCount(DICTATION_WORDS.length);
+    }
+    if (id === "attention") {
+      setAttentionIdx(0);
+      setAttentionResolved(false);
+    }
+    if (id === "explain-pill" || id === "explain-popover") {
+      setFollowupIdx(null);
+    }
+    if (id === "call") {
+      setCallAi("ask");
+    }
+  }, []);
 
-  const handleSelectScenario = (next: ShowcaseScenarioId) => {
-    setScenario(next);
-    resetScenario(next, true);
-  };
+  const goToStepById = useCallback(
+    (id: WalkthroughStep["id"]) => {
+      const idx = WALKTHROUGH_STEPS.findIndex((s) => s.id === id);
+      if (idx >= 0) goToStep(idx);
+    },
+    [goToStep]
+  );
 
-  /* ------------------------------------------------------------------------ */
-  /* Scripted Playback Engines                                                */
-  /* ------------------------------------------------------------------------ */
+  const handleNext = useCallback(() => {
+    goToStep(isLast ? 0 : stepIdx + 1);
+  }, [goToStep, isLast, stepIdx]);
 
-  // Scenario 1: Voice Typing -> Smart Turn Countdown -> Auto-Submit
+  const handlePrev = useCallback(() => {
+    if (stepIdx > 0) goToStep(stepIdx - 1);
+  }, [goToStep, stepIdx]);
+
+  // Keep Astro's dev-only toolbar tucked in the bottom-left (under the sidebar) on this page
   useEffect(() => {
-    if (scenario !== "dictation" || !isPlaying) return;
-
-    if (dictationPhase === "idle") {
-      timerRef.current = window.setTimeout(() => {
-        setSpokenCount(0);
-        setAgentReplyCount(0);
-        setCountdownMsLeft(COUNTDOWN_TOTAL_MS);
-        setDictationPhase("speaking");
-      }, 300);
-      return clearTimer;
-    }
-
-    if (dictationPhase === "speaking") {
-      if (spokenCount < DICTATION_SCRIPT_WORDS.length) {
-        timerRef.current = window.setTimeout(() => {
-          setSpokenCount((c) => c + 1);
-        }, 190);
-      } else {
-        timerRef.current = window.setTimeout(() => {
-          setCountdownMsLeft(COUNTDOWN_TOTAL_MS);
-          setDictationPhase("countdown");
-        }, 320);
+    type AstroToolbarEl = HTMLElement & {
+      setToolbarPlacement?: (
+        p: "bottom-left" | "bottom-center" | "bottom-right"
+      ) => void;
+    };
+    let prevPlacement: "bottom-left" | "bottom-center" | "bottom-right" | null =
+      null;
+    const apply = () => {
+      const el = document.querySelector(
+        "astro-dev-toolbar"
+      ) as AstroToolbarEl | null;
+      const root = el?.shadowRoot?.querySelector("#dev-toolbar-root");
+      if (!el || !root) return false;
+      const cur = root.getAttribute("data-placement");
+      if (
+        prevPlacement === null &&
+        (cur === "bottom-left" ||
+          cur === "bottom-center" ||
+          cur === "bottom-right")
+      ) {
+        prevPlacement = cur;
       }
-      return clearTimer;
-    }
+      if (cur !== "bottom-left") {
+        if (typeof el.setToolbarPlacement === "function") {
+          el.setToolbarPlacement("bottom-left");
+        } else {
+          root.setAttribute("data-placement", "bottom-left");
+        }
+      }
+      return true;
+    };
 
-    if (dictationPhase === "countdown") {
-      if (autoSubmitMode === "switchOnly") {
-        // Stay armed in switch-only mode so user can click Switch-to-Submit or Send now
+    let obs: MutationObserver | null = null;
+    if (!apply()) {
+      obs = new MutationObserver(() => {
+        if (apply()) obs?.disconnect();
+      });
+      obs.observe(document.body, { childList: true });
+    }
+    return () => {
+      obs?.disconnect();
+      if (prevPlacement && prevPlacement !== "bottom-left") {
+        const el = document.querySelector(
+          "astro-dev-toolbar"
+        ) as AstroToolbarEl | null;
+        el?.setToolbarPlacement?.(prevPlacement);
+      }
+    };
+  }, []);
+
+  // Keyboard arrow navigation
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
         return;
       }
-      if (countdownMsLeft > 0) {
-        timerRef.current = window.setTimeout(() => {
-          setCountdownMsLeft((ms) => Math.max(0, ms - 100));
-        }, 100);
-      } else {
-        setDictationPhase("sent");
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        handleNext();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        handlePrev();
       }
-      return clearTimer;
-    }
-
-    if (dictationPhase === "sent" || dictationPhase === "sent_switch") {
-      if (agentReplyCount < DICTATION_AGENT_REPLY.length) {
-        timerRef.current = window.setTimeout(() => {
-          setAgentReplyCount((c) => c + 1);
-        }, 420);
-        return clearTimer;
-      }
-    }
-  }, [
-    scenario,
-    isPlaying,
-    dictationPhase,
-    spokenCount,
-    countdownMsLeft,
-    autoSubmitMode,
-    agentReplyCount,
-  ]);
-
-  // Scenario 2: Scripted Attention Queue auto-demo
-  useEffect(() => {
-    if (scenario !== "attention" || !isPlaying) return;
-    if (queueItems.length === 0) return;
-    // Gently highlight the first jump if nothing has been resolved yet
-    if (Object.keys(resolvedMap).length === 0 && !autoNextBanner) {
-      timerRef.current = window.setTimeout(() => {
-        setAutoNextBanner("Ready — click Jump & Talk (⌥]) or Resolve & Auto-Next");
-      }, 900);
-      return clearTimer;
-    }
-  }, [scenario, isPlaying, queueItems.length, resolvedMap, autoNextBanner]);
-
-  // Scenario 3: Scripted Explain Pill -> Thinking -> Streamed Local Answer
-  const activeSnippet = useMemo(
-    () =>
-      EXPLAIN_SNIPPETS.find((s) => s.id === activeSnippetId) ??
-      EXPLAIN_SNIPPETS[0],
-    [activeSnippetId]
-  );
-
-  const currentExplainAnswer =
-    activeFollowupIdx !== null
-      ? activeSnippet.followups[activeFollowupIdx]?.answer ??
-        activeSnippet.answer
-      : activeSnippet.answer;
-
-  const currentExplainQuestion =
-    activeFollowupIdx !== null
-      ? activeSnippet.followups[activeFollowupIdx]?.question ??
-        activeSnippet.question
-      : activeSnippet.question;
-
-  useEffect(() => {
-    if (scenario !== "explain") return;
-
-    if (isPlaying && pillStage === "pill") {
-      timerRef.current = window.setTimeout(() => {
-        setPillStage("thinking");
-        setStreamedExplainChars(0);
-      }, 1300);
-      return clearTimer;
-    }
-
-    if (pillStage === "thinking") {
-      timerRef.current = window.setTimeout(() => {
-        setPillStage("answered");
-        setStreamedExplainChars(14);
-      }, 520);
-      return clearTimer;
-    }
-
-    if (
-      pillStage === "answered" &&
-      streamedExplainChars < currentExplainAnswer.length
-    ) {
-      timerRef.current = window.setTimeout(() => {
-        setStreamedExplainChars((n) =>
-          Math.min(currentExplainAnswer.length, n + 16)
-        );
-      }, 28);
-      return clearTimer;
-    }
-  }, [
-    scenario,
-    isPlaying,
-    pillStage,
-    streamedExplainChars,
-    currentExplainAnswer,
-  ]);
-
-  // Scenario 4: Scripted Diarized Call Transcript
-  useEffect(() => {
-    if (scenario !== "meeting" || !isPlaying) return;
-    if (visibleTurnCount < MEETING_TURNS.length) {
-      timerRef.current = window.setTimeout(() => {
-        setVisibleTurnCount((c) => c + 1);
-      }, 1450);
-      return clearTimer;
-    }
-    if (meetingAiMode === "none") {
-      timerRef.current = window.setTimeout(() => {
-        setMeetingAiMode("ask");
-      }, 950);
-      return clearTimer;
-    }
-  }, [scenario, isPlaying, visibleTurnCount, meetingAiMode]);
-
-  /* ------------------------------------------------------------------------ */
-  /* Derived HUD chrome state                                                 */
-  /* ------------------------------------------------------------------------ */
-
-  const spokenText = DICTATION_SCRIPT_WORDS.slice(0, spokenCount).join(" ");
-
-  const activeQueueItem =
-    queueItems[Math.min(selectedQueueIdx, Math.max(0, queueItems.length - 1))] ??
-    null;
-
-  const focusedThread =
-    ATTENTION_ITEMS.find((it) => it.id === focusedWorktreeId) ??
-    ATTENTION_ITEMS[0];
-
-  const hudBorderTone = useMemo(() => {
-    if (stealthMode) return "stealth";
-    if (scenario === "dictation" && dictationPhase === "speaking")
-      return "listening";
-    if (scenario === "meeting") return "meeting";
-    if (scenario === "attention") return "attention";
-    return "default";
-  }, [stealthMode, scenario, dictationPhase]);
-
-  const focusedAppInfo = useMemo(() => {
-    if (scenario === "dictation") {
-      return {
-        app: "Orca",
-        primary: "acme-api",
-        secondary: "fix-empty-input",
-        badge: null as string | null,
-      };
-    }
-    if (scenario === "attention") {
-      return {
-        app: focusedThread.appName,
-        primary: focusedThread.contextPrimary,
-        secondary: focusedThread.contextSecondary,
-        badge: null as string | null,
-      };
-    }
-    if (scenario === "explain") {
-      return {
-        app: "VS Code",
-        primary: "src/auth.ts",
-        secondary: "acme-api",
-        badge: null as string | null,
-      };
-    }
-    return {
-      app: "Zoom",
-      primary: "Architecture Sync",
-      secondary: "3 speakers",
-      badge: "Meeting",
     };
-  }, [scenario, focusedThread]);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [handleNext, handlePrev]);
 
-  const handleJumpAttention = (item: DemoAttentionItem) => {
-    setFocusedWorktreeId(item.id);
-    setAutoNextBanner(`Focused ${item.subtitle} — mic armed for voice reply`);
-  };
+  // Step 2: live word streaming
+  useEffect(() => {
+    if (step.id !== "speaking") return;
+    setWordCount(0);
+    let count = 0;
+    const id = window.setInterval(() => {
+      count += 1;
+      setWordCount(count);
+      if (count >= DICTATION_WORDS.length) {
+        window.clearInterval(id);
+      }
+    }, 145);
+    return () => window.clearInterval(id);
+  }, [step.id]);
 
-  const handleResolveAttention = (item: DemoAttentionItem) => {
-    setResolvedMap((prev) => ({ ...prev, [item.id]: item.resolvedLine }));
-    const remaining = queueItems.filter((q) => q.id !== item.id);
-    setQueueItems(remaining);
-    setSelectedQueueIdx(0);
-    if (autoNextEnabled && remaining.length > 0) {
-      const next = remaining[0];
-      setFocusedWorktreeId(next.id);
-      setAutoNextBanner(
-        `Auto-next jumped to ${next.subtitle} (${next.priority})`
-      );
-    } else if (remaining.length === 0) {
-      setAutoNextBanner("All caught up — Attention Queue clear!");
+  // Step 3: 3-beat Auto-Submit choreography (countdown → ↵ Enter flash → submitted & running → loop)
+  useEffect(() => {
+    if (step.id !== "autosubmit") return;
+    let alive = true;
+    let t1: number | null = null;
+    let t2: number | null = null;
+    let t3: number | null = null;
+    let iv: number | null = null;
+
+    const runCycle = () => {
+      if (!alive) return;
+      setSubmitBeat("counting");
+      setRingMs(1600);
+      let left = 1600;
+      iv = window.setInterval(() => {
+        left = Math.max(0, left - 100);
+        setRingMs(left);
+        if (left === 0 && iv !== null) {
+          window.clearInterval(iv);
+          iv = null;
+        }
+      }, 100);
+
+      t1 = window.setTimeout(() => {
+        if (!alive) return;
+        setSubmitBeat("entering");
+      }, 1650);
+
+      t2 = window.setTimeout(() => {
+        if (!alive) return;
+        setSubmitBeat("submitted");
+      }, 2400);
+
+      t3 = window.setTimeout(() => {
+        if (!alive) return;
+        runCycle();
+      }, 5800);
+    };
+
+    runCycle();
+    return () => {
+      alive = false;
+      if (iv !== null) window.clearInterval(iv);
+      if (t1 !== null) window.clearTimeout(t1);
+      if (t2 !== null) window.clearTimeout(t2);
+      if (t3 !== null) window.clearTimeout(t3);
+    };
+  }, [step.id]);
+
+  // Step 4: Smooth staggered MCP context handoff (0: beam + fetching → 1: call 1 ready → 2: call 2 + patch ready)
+  useEffect(() => {
+    if (step.id !== "mcp") return;
+    setMcpStage(0);
+    const t1 = window.setTimeout(() => setMcpStage(1), 620);
+    const t2 = window.setTimeout(() => setMcpStage(2), 1080);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [step.id, mcpRunKey]);
+
+  // Measure active spotlight target & position floating coachmark card
+  const measureSpotlight = useCallback(() => {
+    const root = rootRef.current;
+    if (!root || !step.target) {
+      setSpot(null);
+      setCallout(null);
+      setBridge(null);
+      return;
+    }
+    const rootRect = root.getBoundingClientRect();
+
+    let box: BoxRect | null = null;
+    let nextBridge: BeamBridge | null = null;
+    let targetEl: HTMLElement | null = null;
+    if (step.target === "autosend-stage" || step.target === "mcp-stage") {
+      // Frame both Orca's active surface AND Bugle's paired HUD card together
+      const leftSel =
+        step.target === "mcp-stage"
+          ? '[data-tour="mcp-call"]'
+          : '[data-tour="prompt-box"]';
+      const rightSel =
+        step.target === "mcp-stage"
+          ? '[data-tour="hud-mcp"]'
+          : '[data-tour="hud-card"]';
+      const a = root.querySelector<HTMLElement>(leftSel);
+      const b = root.querySelector<HTMLElement>(rightSel);
+      if (a && b) {
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        const left = Math.min(ra.left, rb.left) - rootRect.left;
+        const top = Math.min(ra.top, rb.top) - rootRect.top;
+        const right = Math.max(ra.right, rb.right) - rootRect.left;
+        const bottom = Math.max(ra.bottom, rb.bottom) - rootRect.top;
+        box = { left, top, width: right - left, height: bottom - top };
+
+        const fromX = rb.left - rootRect.left;
+        const toX = ra.right - rootRect.left;
+        if (fromX - toX > 24) {
+          const overlapTop = Math.max(ra.top, rb.top);
+          const overlapBottom = Math.min(ra.bottom, rb.bottom);
+          const midY =
+            overlapBottom > overlapTop
+              ? (overlapTop + overlapBottom) / 2
+              : (ra.top + ra.bottom + rb.top + rb.bottom) / 4;
+          nextBridge = {
+            fromX: Math.round(fromX),
+            toX: Math.round(toX),
+            y: Math.round(midY - rootRect.top),
+          };
+        }
+      }
     } else {
-      setAutoNextBanner(`Resolved ${item.subtitle} (Auto-next paused)`);
+      targetEl = root.querySelector<HTMLElement>(
+        `[data-tour="${step.target}"]`
+      );
+      if (targetEl) {
+        const r = targetEl.getBoundingClientRect();
+        box = {
+          left: r.left - rootRect.left,
+          top: r.top - rootRect.top,
+          width: r.width,
+          height: r.height,
+        };
+      }
     }
-  };
 
-  const handleTriggerExplain = (snippetId: string) => {
-    setIsPlaying(false);
-    setActiveSnippetId(snippetId);
-    setActiveFollowupIdx(null);
-    setPillStage("pill");
-    setStreamedExplainChars(0);
-  };
+    setBridge(nextBridge);
 
-  const handleExpandExplainPill = () => {
-    setPillStage("thinking");
-    setStreamedExplainChars(0);
-  };
-
-  const activeMeta =
-    SHOWCASE_SCENARIOS.find((s) => s.id === scenario) ?? SHOWCASE_SCENARIOS[0];
-
-  const priorityMeta = (p: DemoAttentionPriority) => {
-    if (p === "blocked") {
-      return { label: "Blocked", tone: "amber", Icon: AlertTriangle };
+    if (!box) {
+      setSpot(null);
+      setCallout(null);
+      return;
     }
-    if (p === "urgent") {
-      return { label: "Urgent", tone: "rose", Icon: Flame };
+
+    const pad =
+      step.target === "autosend-stage" || step.target === "mcp-stage" ? 12 : 8;
+    const padded: BoxRect = {
+      left: Math.max(8, box.left - pad),
+      top: Math.max(8, box.top - pad),
+      width: Math.min(rootRect.width - 16, box.width + pad * 2),
+      height: box.height + pad * 2,
+    };
+    setSpot(padded);
+
+    const cw = calloutRef.current?.offsetWidth || 308;
+    const ch = calloutRef.current?.offsetHeight || 144;
+    const gap = 16;
+    const margin = 14;
+    const bottomSafe = 46;
+
+    // Keep left-side coachmarks clear of Bugle's detached tool rail (Mic/Transcript/Queue/Save)
+    const railEl = targetEl?.closest(".bshow-hud")
+      ? root.querySelector<HTMLElement>(".bshow-rail")
+      : null;
+    const leftAnchor = railEl
+      ? Math.min(
+          padded.left,
+          railEl.getBoundingClientRect().left - rootRect.left
+        )
+      : padded.left;
+
+    const fits: Record<CalloutSide, boolean> = {
+      left: leftAnchor - gap - cw >= margin,
+      right: padded.left + padded.width + gap + cw <= rootRect.width - margin,
+      top: padded.top - gap - ch >= margin,
+      bottom:
+        padded.top + padded.height + gap + ch <= rootRect.height - bottomSafe,
+    };
+
+    const order: CalloutSide[] = [
+      step.side,
+      "bottom",
+      "top",
+      "left",
+      "right",
+    ];
+    const chosen = order.find((s) => fits[s]) ?? "bottom";
+
+    let cx = padded.left + padded.width / 2 - cw / 2;
+    let cy = padded.top + padded.height / 2 - ch / 2;
+
+    if (chosen === "left") {
+      cx = leftAnchor - gap - cw;
+    } else if (chosen === "right") {
+      cx = padded.left + padded.width + gap;
+    } else if (chosen === "top") {
+      cy = padded.top - gap - ch;
+    } else {
+      cy = padded.top + padded.height + gap;
     }
-    return { label: "Ready", tone: "emerald", Icon: CheckCircle2 };
-  };
+
+    cx = Math.max(margin, Math.min(rootRect.width - cw - margin, cx));
+    cy = Math.max(margin, Math.min(rootRect.height - ch - bottomSafe, cy));
+
+    setCallout({ left: Math.round(cx), top: Math.round(cy), side: chosen });
+  }, [step.side, step.target]);
+
+  useLayoutEffect(() => {
+    measureSpotlight();
+    const raf = window.requestAnimationFrame(measureSpotlight);
+    const t = window.setTimeout(measureSpotlight, 120);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(t);
+    };
+  }, [
+    measureSpotlight,
+    stepIdx,
+    submitBeat,
+    compact,
+    attentionIdx,
+    callAi,
+  ]);
+
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const ro = new ResizeObserver(() => measureSpotlight());
+    ro.observe(root);
+    window.addEventListener("resize", measureSpotlight);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", measureSpotlight);
+    };
+  }, [measureSpotlight]);
+
+  const spokenText =
+    step.id === "intro" || step.id === "armed"
+      ? ""
+      : DICTATION_WORDS.slice(
+          0,
+          step.id === "speaking" ? wordCount : DICTATION_WORDS.length
+        ).join(" ");
+
+  const listening = step.id === "speaking";
+  const inOrca =
+    step.id === "intro" ||
+    step.id === "armed" ||
+    step.id === "speaking" ||
+    step.id === "autosubmit" ||
+    step.id === "mcp" ||
+    step.id === "sent" ||
+    step.id === "attention";
+
+  const activeOrcaRepo =
+    step.id === "attention"
+      ? ATTENTION_QUEUE[attentionIdx].repo
+      : sentBySwitch && step.id === "sent"
+        ? "acme-web"
+        : "acme-api";
+
+  const queueCount =
+    step.id === "sent"
+      ? 2
+      : step.id === "attention"
+        ? attentionResolved
+          ? 1
+          : 2
+        : 0;
+
+  const hudBorder = ghostOn
+    ? "ghost"
+    : listening
+      ? "listening"
+      : step.id === "mcp"
+        ? "mcp"
+        : step.id === "call"
+          ? "meeting"
+          : step.id === "attention"
+            ? "attention"
+            : "default";
+
+  const inExplain =
+    step.id === "explain-pill" || step.id === "explain-popover";
+
+  const focusMeta = inOrca
+    ? { app: "Orca", chip: activeOrcaRepo, badge: null as string | null }
+    : inExplain
+      ? { app: "VS Code", chip: "auth.ts", badge: null as string | null }
+      : { app: "Zoom", chip: "Arch Sync", badge: "Meeting" };
+
+  const activeAttention = ATTENTION_QUEUE[attentionIdx];
+  const autoSubmitFired =
+    step.id === "autosubmit" &&
+    (submitBeat === "entering" || submitBeat === "submitted");
 
   return (
-    <div className="bshow-root not-content">
-      {/* Top Scenario Picker Tabs */}
-      <div className="bshow-tabs" role="tablist" aria-label="Bugle UI demos">
-        {SHOWCASE_SCENARIOS.map((item) => {
-          const active = item.id === scenario;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              className="bshow-tab"
-              data-active={active}
-              onClick={() => handleSelectScenario(item.id)}
-            >
-              <span className="bshow-tab-num">{item.badge}</span>
-              <span className="bshow-tab-label">{item.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Playback & Context Controls Ribbon */}
-      <div className="bshow-toolbar">
-        <div className="bshow-toolbar-desc">
-          <strong>{activeMeta.label}:</strong> {activeMeta.shortDesc}
-        </div>
-        <div className="bshow-toolbar-actions">
-          <button
-            type="button"
-            className="bshow-ctrl-btn"
-            onClick={() => setIsPlaying((p) => !p)}
-            title={isPlaying ? "Pause scripted demo" : "Resume scripted demo"}
-          >
-            {isPlaying ? <Pause size={13} /> : <Play size={13} />}
-            <span>{isPlaying ? "Pause" : "Play"}</span>
-          </button>
-          <button
-            type="button"
-            className="bshow-ctrl-btn"
-            onClick={() => resetScenario(scenario, true)}
-            title="Replay this scenario from the start"
-          >
-            <RotateCcw size={13} />
-            <span>Replay</span>
-          </button>
-          <a className="bshow-doc-link" href={activeMeta.docHref}>
-            {activeMeta.docLabel}
-          </a>
-        </div>
-      </div>
-
-      {/* Simulated macOS Desktop Stage */}
-      <div className="bshow-stage" data-stealth={stealthMode}>
-        {/* Simulated macOS Menu Bar */}
-        <div className="bshow-menubar">
-          <div className="bshow-menubar-left">
-            <span className="bshow-menubar-dot" />
-            <span className="bshow-menubar-app">{focusedAppInfo.app}</span>
-            <span className="bshow-menubar-item">File</span>
-            <span className="bshow-menubar-item">Edit</span>
-            <span className="bshow-menubar-item">View</span>
-          </div>
-          <div className="bshow-menubar-right">
-            <span className="bshow-menubar-pill">
-              <span className="bshow-rec-dot" />
-              Bugle Local · 100% On-Device
-            </span>
-            <span>Tue 10:15 AM</span>
-          </div>
-        </div>
-
-        {/* Desktop Canvas: Target Workspace (left) + Floating Bugle HUD (right) */}
-        <div className="bshow-desktop">
-          {/* ============================================================== */}
-          {/* LEFT: Simulated Target App Window                              */}
-          {/* ============================================================== */}
-          <div className="bshow-workspace">
-            {/* macOS Window Chrome */}
-            <div className="bshow-win-bar">
-              <div className="bshow-traffic" aria-hidden="true">
-                <span className="bshow-tl-r" />
-                <span className="bshow-tl-y" />
-                <span className="bshow-tl-g" />
-              </div>
-              <div className="bshow-win-title">
-                {scenario === "dictation" && (
-                  <>
-                    <Terminal size={12} />
-                    <span>Orca — acme-api / fix-empty-input</span>
-                  </>
-                )}
-                {scenario === "attention" && (
-                  <>
-                    <Terminal size={12} />
-                    <span>
-                      Orca — {focusedThread.subtitle} ({queueItems.length}{" "}
-                      waiting)
-                    </span>
-                  </>
-                )}
-                {scenario === "explain" && (
-                  <>
-                    <Sparkles size={12} />
-                    <span>VS Code — acme-api / src/auth.ts</span>
-                  </>
-                )}
-                {scenario === "meeting" && (
-                  <>
-                    <Video size={12} />
-                    <span>Zoom — Architecture Sync (No Meeting Bot)</span>
-                  </>
-                )}
-              </div>
-              <span className="bshow-win-tag">Synthetic Demo</span>
+    <div
+      ref={rootRef}
+      className="bshow-root not-content"
+      data-ghost={ghostOn}
+      data-step={step.id}
+    >
+      {/* Full-bleed desktop canvas */}
+      <div className="bshow-desktop">
+        {/* LEFT: Target App Window */}
+        <div className="bshow-window">
+          <div className="bshow-win-head">
+            <div className="bshow-dots" aria-hidden="true">
+              <span className="r" />
+              <span className="y" />
+              <span className="g" />
             </div>
-
-            {/* Scenario 1 Workspace: Coding Agent Terminal */}
-            {scenario === "dictation" && (
-              <div className="bshow-term-body">
-                <div className="bshow-term-line muted">
-                  ● Coding Agent · acme-api (branch: fix-empty-input)
-                </div>
-                <div className="bshow-term-line muted">
-                  Workspace clean · 14 files indexed · ready for instructions.
-                </div>
-
-                <div className="bshow-prompt-box" data-active={dictationPhase === "speaking"}>
-                  <span className="bshow-prompt-caret">❯</span>
-                  <span className="bshow-prompt-text">
-                    {spokenText || (
-                      <span className="bshow-prompt-placeholder">
-                        Speak naturally — words stream here live…
-                      </span>
-                    )}
-                    {(dictationPhase === "speaking" ||
-                      dictationPhase === "countdown") && (
-                      <span className="bshow-cursor" />
-                    )}
-                  </span>
-                  {dictationPhase === "countdown" && (
-                    <span className="bshow-prompt-badge">
-                      {autoSubmitMode === "switchOnly"
-                        ? "Armed · switch tab to send"
-                        : `Smart Turn · ${(countdownMsLeft / 1000).toFixed(1)}s`}
-                    </span>
-                  )}
-                  {(dictationPhase === "sent" ||
-                    dictationPhase === "sent_switch") && (
-                    <span className="bshow-prompt-badge ok">
-                      {dictationPhase === "sent_switch"
-                        ? "↵ Sent on switch"
-                        : "↵ Auto-submitted"}
-                    </span>
-                  )}
-                  {dictationPhase === "cancelled" && (
-                    <span className="bshow-prompt-badge warn">
-                      Ring cancelled — text kept
-                    </span>
-                  )}
-                </div>
-
-                {(dictationPhase === "sent" ||
-                  dictationPhase === "sent_switch") && (
-                  <div className="bshow-agent-reply">
-                    {DICTATION_AGENT_REPLY.slice(0, agentReplyCount).map(
-                      (line, idx) => (
-                        <div
-                          key={idx}
-                          className={`bshow-term-line ${
-                            line.startsWith("✓")
-                              ? "ok"
-                              : line.startsWith("✗")
-                                ? "err"
-                                : ""
-                          }`}
-                        >
-                          {renderInlineMarkdown(line)}
-                        </div>
-                      )
-                    )}
-                  </div>
-                )}
-
-                {/* Interactive Try-It Controls */}
-                <div className="bshow-try-bar">
-                  <span className="bshow-try-label">Try it:</span>
-                  <button
-                    type="button"
-                    className="bshow-try-chip"
-                    data-active={autoSubmitMode === "timed"}
-                    onClick={() => {
-                      setAutoSubmitMode("timed");
-                      if (dictationPhase === "countdown") {
-                        setCountdownMsLeft(COUNTDOWN_TOTAL_MS);
-                      }
-                    }}
-                  >
-                    Slow ring + switch
-                  </button>
-                  <button
-                    type="button"
-                    className="bshow-try-chip"
-                    data-active={autoSubmitMode === "switchOnly"}
-                    onClick={() => setAutoSubmitMode("switchOnly")}
-                  >
-                    Switch / keyword only
-                  </button>
-                  {dictationPhase === "countdown" && (
-                    <button
-                      type="button"
-                      className="bshow-try-chip accent"
-                      onClick={() => {
-                        setDictationPhase("sent_switch");
-                        setAgentReplyCount(0);
-                      }}
-                    >
-                      Simulate Switch Tab → Send
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Scenario 2 Workspace: Multi-Thread Agent Worktrees */}
-            {scenario === "attention" && (
-              <div className="bshow-att-workspace">
-                <div className="bshow-wt-tabs">
-                  {ATTENTION_ITEMS.map((wt) => {
-                    const isActive = wt.id === focusedThread.id;
-                    const isResolved = Boolean(resolvedMap[wt.id]);
-                    const p = priorityMeta(wt.priority);
-                    return (
-                      <button
-                        key={wt.id}
-                        type="button"
-                        className="bshow-wt-tab"
-                        data-active={isActive}
-                        onClick={() => setFocusedWorktreeId(wt.id)}
-                      >
-                        <span
-                          className="bshow-wt-dot"
-                          data-tone={isResolved ? "done" : p.tone}
-                        />
-                        <span>{wt.contextPrimary}</span>
-                        <span className="bshow-wt-sub">
-                          {wt.contextSecondary}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="bshow-term-body">
-                  {focusedThread.terminalLines.map((ln, idx) => (
-                    <div key={idx} className={`bshow-term-line ${ln.kind}`}>
-                      {ln.text}
-                    </div>
-                  ))}
-                  {resolvedMap[focusedThread.id] ? (
-                    <div className="bshow-term-line ok">
-                      {resolvedMap[focusedThread.id]}
-                    </div>
-                  ) : (
-                    <div className="bshow-att-action-row">
-                      <button
-                        type="button"
-                        className="bshow-try-chip accent"
-                        onClick={() => handleResolveAttention(focusedThread)}
-                      >
-                        <Mic size={11} />
-                        <span>
-                          {focusedThread.actionPrompt}
-                          {autoNextEnabled ? " → Auto-next" : ""}
-                        </span>
-                      </button>
-                    </div>
-                  )}
-                  {autoNextBanner && (
-                    <div className="bshow-autonext-toast">
-                      <FastForward size={12} />
-                      <span>{autoNextBanner}</span>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Scenario 3 Workspace: Code Editor + Floating ✨ Explain Pill */}
-            {scenario === "explain" && (
-              <div className="bshow-editor-wrap">
-                <div className="bshow-editor-bar">
-                  <span className="bshow-editor-hint">
-                    Click a highlighted block to move the floating{" "}
-                    <strong>✨ Explain</strong> pill:
-                  </span>
-                  <div className="bshow-editor-picks">
-                    {EXPLAIN_SNIPPETS.map((sn) => (
-                      <button
-                        key={sn.id}
-                        type="button"
-                        className="bshow-try-chip"
-                        data-active={sn.id === activeSnippet.id}
-                        onClick={() => handleTriggerExplain(sn.id)}
-                      >
-                        {sn.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="bshow-code-area">
-                  {EXPLAIN_CODE_LINES.map((code, idx) => {
-                    const lineNo = idx + 1;
-                    const highlighted =
-                      lineNo >= activeSnippet.lineStart &&
-                      lineNo <= activeSnippet.lineEnd;
-                    return (
-                      <div
-                        key={lineNo}
-                        className="bshow-code-line"
-                        data-highlighted={highlighted}
-                        onClick={() => {
-                          const match = EXPLAIN_SNIPPETS.find(
-                            (s) => lineNo >= s.lineStart && lineNo <= s.lineEnd
-                          );
-                          if (match) handleTriggerExplain(match.id);
-                        }}
-                      >
-                        <span className="bshow-line-num">{lineNo}</span>
-                        <span className="bshow-line-src">{code}</span>
-                      </div>
-                    );
-                  })}
-
-                  {/* Floating Anchor Pill / Expanded Popover overlaid on editor */}
-                  {pillStage === "pill" && (
-                    <div className="bshow-anchor-pill-pos">
-                      <div className="bshow-anchor-pill">
-                        <button
-                          type="button"
-                          className="bshow-anchor-pill-btn"
-                          onClick={handleExpandExplainPill}
-                        >
-                          <Sparkles size={13} color="#818cf8" />
-                          <span>Explain</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="bshow-anchor-pill-x"
-                          aria-label="Dismiss explain pill"
-                          onClick={() => setPillStage("idle")}
-                        >
-                          <X size={11} />
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {(pillStage === "thinking" || pillStage === "answered") && (
-                    <div className="bshow-anchor-popover">
-                      <div className="bshow-anchor-pop-head">
-                        <div className="bshow-anchor-pop-title">
-                          <GripVertical size={12} color="#64748b" />
-                          <Sparkles size={12} color="#818cf8" />
-                          <span>VS Code · src/auth.ts</span>
-                        </div>
-                        <div className="bshow-anchor-pop-right">
-                          {pillStage === "thinking" ? (
-                            <span className="bshow-pop-badge thinking">
-                              <Loader2 size={10} className="bshow-spin" />
-                              Thinking
-                            </span>
-                          ) : (
-                            <span className="bshow-pop-badge ready">
-                              180ms · local Qwen3.5
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            className="bshow-icon-xs"
-                            title="Collapse to pill"
-                            onClick={() => setPillStage("pill")}
-                          >
-                            <Minimize2 size={11} />
-                          </button>
-                          <button
-                            type="button"
-                            className="bshow-icon-xs"
-                            title="Dismiss"
-                            onClick={() => setPillStage("idle")}
-                          >
-                            <X size={11} />
-                          </button>
-                        </div>
-                      </div>
-                      <div className="bshow-anchor-pop-body">
-                        <div className="bshow-anchor-quote">
-                          “{activeSnippet.selectedText}”
-                        </div>
-                        <div className="bshow-anchor-q">
-                          {currentExplainQuestion}
-                        </div>
-                        <div className="bshow-anchor-a">
-                          {pillStage === "thinking" ? (
-                            <span className="bshow-muted">
-                              Analyzing highlighted lines locally…
-                            </span>
-                          ) : (
-                            renderInlineMarkdown(
-                              currentExplainAnswer.slice(
-                                0,
-                                streamedExplainChars
-                              )
-                            )
-                          )}
-                        </div>
-                        {pillStage === "answered" &&
-                          streamedExplainChars >= currentExplainAnswer.length && (
-                            <div className="bshow-anchor-chips">
-                              {activeSnippet.followups.map((fu, idx) => (
-                                <button
-                                  key={idx}
-                                  type="button"
-                                  className="bshow-followup-chip"
-                                  data-active={activeFollowupIdx === idx}
-                                  onClick={() => {
-                                    setActiveFollowupIdx(idx);
-                                    setPillStage("thinking");
-                                    setStreamedExplainChars(0);
-                                  }}
-                                >
-                                  <Sparkles size={10} />
-                                  <span>{fu.question}</span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Scenario 4 Workspace: Video Call (No Bot) */}
-            {scenario === "meeting" && (
-              <div className="bshow-call-grid">
-                {[
-                  {
-                    name: "Alice Chen",
-                    initials: "AC",
-                    role: "Backend Lead",
-                    speaking:
-                      MEETING_TURNS[visibleTurnCount - 1]?.speaker ===
-                      "Alice Chen",
-                  },
-                  {
-                    name: "Sam Taylor",
-                    initials: "ST",
-                    role: "Infra Engineer",
-                    speaking:
-                      MEETING_TURNS[visibleTurnCount - 1]?.speaker ===
-                      "Sam Taylor",
-                  },
-                  {
-                    name: "Alex Rivera",
-                    initials: "AR",
-                    role: "Product",
-                    speaking: false,
-                  },
-                  {
-                    name: "You (Local Mic)",
-                    initials: "YO",
-                    role: "Bugle Stealth HUD",
-                    speaking:
-                      MEETING_TURNS[visibleTurnCount - 1]?.speaker === "You",
-                  },
-                ].map((person) => (
-                  <div
-                    key={person.name}
-                    className="bshow-call-tile"
-                    data-speaking={person.speaking}
-                  >
-                    <div className="bshow-avatar">{person.initials}</div>
-                    <div className="bshow-call-meta">
-                      <span className="bshow-call-name">{person.name}</span>
-                      <span className="bshow-call-role">{person.role}</span>
-                    </div>
-                    {person.speaking && (
-                      <span className="bshow-speaking-pill">Speaking</span>
-                    )}
-                  </div>
-                ))}
-                <div className="bshow-call-footer">
-                  <span>
-                    Zero meeting bots · System audio + mic diarized locally
-                  </span>
-                  <button
-                    type="button"
-                    className="bshow-try-chip"
-                    data-active={stealthMode}
-                    onClick={() => setStealthMode((s) => !s)}
-                  >
-                    <EyeOff size={11} />
-                    <span>
-                      {stealthMode
-                        ? "Stealth ON (invisible to screen share)"
-                        : "Toggle Stealth Mode"}
-                    </span>
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* ============================================================== */}
-          {/* RIGHT: Floating Bugle HUD Overlay (Real App Visual Replica)    */}
-          {/* ============================================================== */}
-          <aside
-            className="bshow-hud"
-            data-border={hudBorderTone}
-            aria-label="Bugle floating HUD preview"
-          >
-            {stealthMode && (
-              <div className="bshow-stealth-ribbon">
-                <EyeOff size={11} />
-                <span>Stealth · Excluded from screen share &amp; capture</span>
-              </div>
-            )}
-
-            {/* 1. Slim Top Dashcam Header */}
-            <div className="bshow-hud-top">
-              <div className="bshow-hud-top-left">
-                <span className="bshow-hud-brand">
-                  <span className="bshow-rec-dot" />
-                  <span>Bugle</span>
-                </span>
-                <span
-                  className="bshow-mic-pill"
-                  data-live={
-                    scenario === "dictation" && dictationPhase === "speaking"
-                  }
-                >
-                  {scenario === "dictation" && dictationPhase === "speaking" ? (
-                    <>
-                      <Mic size={10} />
-                      <span>Listening</span>
-                    </>
-                  ) : scenario === "meeting" ? (
-                    <>
-                      <Mic size={10} />
-                      <span>Recording</span>
-                    </>
-                  ) : (
-                    <>
-                      <MicOff size={10} />
-                      <span>Armed</span>
-                    </>
-                  )}
-                </span>
-              </div>
-              <div className="bshow-hud-top-right">
-                <button
-                  type="button"
-                  className="bshow-hud-icon-btn"
-                  data-active={stealthMode}
-                  title="Toggle Stealth Mode (exclude from screen capture)"
-                  onClick={() => setStealthMode((s) => !s)}
-                >
-                  <EyeOff size={12} />
-                </button>
-                <button
-                  type="button"
-                  className="bshow-hud-icon-btn"
-                  data-active={scenario === "attention"}
-                  title="Attention Queue"
-                  onClick={() => handleSelectScenario("attention")}
-                >
-                  <Bell size={12} />
-                  {queueItems.length > 0 && (
-                    <span className="bshow-hud-badge">{queueItems.length}</span>
-                  )}
-                </button>
-                <span className="bshow-hud-icon-btn" aria-hidden="true">
-                  <Settings size={12} />
-                </span>
-              </div>
-            </div>
-
-            {/* 2. Focused App Band */}
-            <div
-              className="bshow-app-band"
-              data-mode={
-                scenario === "meeting"
-                  ? "meeting"
-                  : voiceActionMode === "type"
-                    ? "type"
-                    : "ask"
-              }
-            >
-              <button
-                type="button"
-                className="bshow-action-toggle"
-                data-mode={voiceActionMode}
-                title="Click to toggle Typing into vs Ask about"
-                onClick={() =>
-                  setVoiceActionMode((m) => (m === "type" ? "ask" : "type"))
-                }
-              >
-                {voiceActionMode === "type" ? "⌨ Typing into" : "✦ Ask about"}
-              </button>
-              <span className="bshow-app-name">{focusedAppInfo.app}</span>
-              <span className="bshow-sep">·</span>
-              <span className="bshow-ctx-pill">
-                <span className="bshow-ctx-dot" />
-                <span>{focusedAppInfo.primary}</span>
-              </span>
-              {focusedAppInfo.badge && (
-                <span className="bshow-scenario-badge">
-                  {focusedAppInfo.badge}
-                </span>
+            <div className="bshow-win-title">
+              {inOrca && (
+                <>
+                  <Terminal size={12} />
+                  <span>Orca</span>
+                </>
+              )}
+              {inExplain && (
+                <>
+                  <Sparkles size={12} />
+                  <span>auth.ts — VS Code</span>
+                </>
+              )}
+              {step.id === "call" && (
+                <>
+                  <Video size={12} />
+                  <span>Zoom — Arch Sync</span>
+                </>
               )}
             </div>
+          </div>
 
-            {/* 3. Attention Queue Strip (shown in Attention scenario) */}
-            {scenario === "attention" && activeQueueItem && (
-              <div
-                className="bshow-att-strip"
-                data-tone={priorityMeta(activeQueueItem.priority).tone}
-              >
-                <div className="bshow-att-head">
-                  <div className="bshow-att-badges">
-                    {(() => {
-                      const meta = priorityMeta(activeQueueItem.priority);
-                      const Icon = meta.Icon;
-                      return (
-                        <span className="bshow-prio-pill" data-tone={meta.tone}>
-                          <Icon size={10} />
-                          {meta.label}
-                        </span>
-                      );
-                    })()}
-                    <span className="bshow-src-pill">
-                      {activeQueueItem.sourceLabel}
-                    </span>
-                    <span className="bshow-att-reason">
-                      {activeQueueItem.reason}
-                    </span>
-                  </div>
-                  <div className="bshow-att-pager">
+          {/* Orca Workspace (Steps 1–5) */}
+          {inOrca && (
+            <div className="bshow-win-body">
+              <div className="bshow-wt-row">
+                {(["acme-api", "acme-web", "acme-cli"] as const).map((repo) => {
+                  const isActive = activeOrcaRepo === repo;
+                  const dotTone =
+                    repo === "acme-api"
+                      ? step.id === "mcp" ||
+                        step.id === "sent" ||
+                        autoSubmitFired
+                        ? "emerald"
+                        : "sky"
+                      : repo === "acme-web" &&
+                          (step.id === "sent" || step.id === "attention")
+                        ? attentionResolved && step.id === "attention"
+                          ? "emerald"
+                          : "amber"
+                        : repo === "acme-cli" &&
+                            (step.id === "sent" || step.id === "attention")
+                          ? "emerald"
+                          : "muted";
+                  return (
                     <button
+                      key={repo}
                       type="button"
-                      aria-label="Previous attention item"
-                      onClick={() =>
-                        setSelectedQueueIdx(
-                          (idx) =>
-                            (idx - 1 + queueItems.length) % queueItems.length
-                        )
-                      }
+                      className="bshow-wt"
+                      data-active={isActive}
+                      onClick={() => {
+                        if (step.id === "autosubmit" && repo === "acme-web") {
+                          setSentBySwitch(true);
+                          goToStepById("sent");
+                        } else if (step.id === "attention") {
+                          if (repo === "acme-web") setAttentionIdx(0);
+                          if (repo === "acme-cli") setAttentionIdx(1);
+                        }
+                      }}
                     >
-                      <ChevronLeft size={11} />
+                      <span className="bshow-wt-dot" data-tone={dotTone} />
+                      <span>{repo}</span>
                     </button>
-                    <span>
-                      {Math.min(selectedQueueIdx, queueItems.length - 1) + 1}/
-                      {queueItems.length}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="Next attention item"
-                      onClick={() =>
-                        setSelectedQueueIdx(
-                          (idx) => (idx + 1) % queueItems.length
-                        )
-                      }
-                    >
-                      <ChevronRight size={11} />
-                    </button>
-                  </div>
-                </div>
-
-                <div className="bshow-att-title">{activeQueueItem.title}</div>
-                <div className="bshow-att-sub">{activeQueueItem.subtitle}</div>
-                <div className="bshow-att-preview">
-                  {renderInlineMarkdown(activeQueueItem.preview)}
-                </div>
-
-                <div className="bshow-att-actions">
-                  <button
-                    type="button"
-                    className="bshow-jump-btn"
-                    onClick={() => handleJumpAttention(activeQueueItem)}
-                  >
-                    <ArrowUpRight size={12} />
-                    <span>Jump &amp; Talk</span>
-                    <kbd>⌥]</kbd>
-                  </button>
-                  <button
-                    type="button"
-                    className="bshow-flow-btn"
-                    data-enabled={autoNextEnabled}
-                    onClick={() => setAutoNextEnabled((v) => !v)}
-                  >
-                    <FastForward size={10} />
-                    <span>Auto-next · Orca</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="bshow-snooze-btn"
-                    onClick={() =>
-                      setSelectedQueueIdx(
-                        (idx) => (idx + 1) % queueItems.length
-                      )
-                    }
-                  >
-                    <Clock size={10} />
-                    <span>15m</span>
-                  </button>
-                </div>
+                  );
+                })}
               </div>
-            )}
 
-            {/* 4. Main HUD Card Stream */}
-            <div className="bshow-hud-body">
-              {/* --- Scenario 1 Cards --- */}
-              {scenario === "dictation" && (
-                <>
-                  <div className="bshow-wave-strip">
-                    <DemoWaveform active={dictationPhase === "speaking"} />
-                    <span className="bshow-wave-meta">
-                      {dictationPhase === "speaking"
-                        ? "Parakeet TDT · 42ms"
-                        : dictationPhase === "countdown"
-                          ? autoSubmitMode === "switchOnly"
-                            ? "Armed · switch or say send"
-                            : "Smart Turn · end-of-turn"
-                          : "Ready · ⌥ Space"}
-                    </span>
-                  </div>
-
-                  <article
-                    className="bshow-card"
-                    data-tone={
-                      dictationPhase === "speaking"
-                        ? "streaming"
-                        : "dictation"
-                    }
-                  >
-                    <div className="bshow-card-head">
-                      <div className="bshow-card-head-left">
-                        {dictationPhase === "speaking" ? (
-                          <Loader2
-                            size={13}
-                            color="#fb7185"
-                            className="bshow-spin"
-                          />
-                        ) : (
-                          <Mic size={13} color="#34d399" />
-                        )}
-                        <span className="bshow-card-title">
-                          {dictationPhase === "speaking"
-                            ? "Live Dictation"
-                            : "Dictation"}
-                        </span>
-                        {(dictationPhase === "sent" ||
-                          dictationPhase === "sent_switch") && (
-                          <span className="bshow-sent-pill">
-                            <Check size={10} />
-                            {dictationPhase === "sent_switch"
-                              ? "Sent on switch"
-                              : "Sent"}
-                          </span>
-                        )}
-                      </div>
-                      <span className="bshow-card-time">42ms</span>
+              <div className="bshow-term">
+                {step.id !== "attention" ? (
+                  <>
+                    <div className="bshow-line muted">
+                      ● Claude Code · acme-api (main)
                     </div>
 
-                    <p className="bshow-card-text">
-                      {spokenText || "Waiting for speech…"}
-                    </p>
-
-                    {dictationPhase === "countdown" && (
-                      <div className="bshow-autosend-row">
-                        <DemoAutoSendRing
-                          progress={
-                            1 - countdownMsLeft / COUNTDOWN_TOTAL_MS
+                    {/* Prompt / Auto-Submit Animation Container */}
+                    <div
+                      data-tour="prompt-box"
+                      className="bshow-prompt-stage"
+                      data-beat={step.id === "autosubmit" ? submitBeat : "idle"}
+                    >
+                      {/* Beat 3: Once Enter fires, prompt moves up into committed history */}
+                      {step.id === "autosubmit" && submitBeat === "submitted" ? (
+                        <>
+                          <div className="bshow-submitted-entry">
+                            <span className="bshow-caret ok">❯</span>
+                            <span className="bshow-submitted-text">
+                              {DICTATION_WORDS.join(" ")}
+                            </span>
+                            <span className="bshow-sent-pill">
+                              <CornerDownLeft size={10} />
+                              <span>Auto-submitted</span>
+                            </span>
+                          </div>
+                          <div className="bshow-agent-boot">
+                            <Loader2
+                              size={12}
+                              color="#38bdf8"
+                              className="bshow-spin"
+                            />
+                            <span>
+                              Running <code>pnpm test src/parser.test.ts</code>…
+                            </span>
+                          </div>
+                          <div className="bshow-prompt cleared">
+                            <span className="bshow-caret">❯</span>
+                            <span className="bshow-placeholder">
+                              Input cleared — ready for next prompt
+                            </span>
+                          </div>
+                        </>
+                      ) : (
+                        <div
+                          className="bshow-prompt"
+                          data-speaking={step.id === "speaking"}
+                          data-entering={
+                            step.id === "autosubmit" && submitBeat === "entering"
                           }
-                          remainingSecs={countdownMsLeft / 1000}
-                          armedOnly={autoSubmitMode === "switchOnly"}
-                        />
-                        <div className="bshow-autosend-meta">
-                          <span className="bshow-autosend-label">
-                            {autoSubmitMode === "switchOnly"
-                              ? "Switch tab or click Send"
-                              : "Auto-submitting to Orca"}
+                        >
+                          <span className="bshow-caret">❯</span>
+                          <span className="bshow-prompt-val">
+                            {spokenText || (
+                              <span className="bshow-placeholder">
+                                Ready for prompt…
+                              </span>
+                            )}
+                            {(step.id === "intro" ||
+                              step.id === "armed" ||
+                              step.id === "speaking" ||
+                              (step.id === "autosubmit" &&
+                                submitBeat === "counting")) && (
+                              <span className="bshow-cursor" />
+                            )}
                           </span>
-                          <div className="bshow-autosend-btns">
-                            <button
-                              type="button"
-                              className="bshow-mini-btn sky"
-                              onClick={() => {
-                                setDictationPhase("sent");
-                                setAgentReplyCount(0);
-                              }}
-                            >
-                              Send now <kbd>⌥↩</kbd>
-                            </button>
-                            <button
-                              type="button"
-                              className="bshow-mini-btn"
-                              onClick={() => {
-                                setDictationPhase("cancelled");
-                                setIsPlaying(false);
-                              }}
-                            >
-                              Cancel <kbd>Esc</kbd>
-                            </button>
+
+                          {/* Animated physical ↵ Enter keycap flash */}
+                          {step.id === "autosubmit" &&
+                            submitBeat === "entering" && (
+                              <span className="bshow-enter-keycap">
+                                <CornerDownLeft size={11} />
+                                <span>Enter</span>
+                              </span>
+                            )}
+
+                          {(step.id === "mcp" || step.id === "sent") && (
+                            <span className="bshow-sent-pill">
+                              {sentBySwitch && step.id === "sent"
+                                ? "↵ Switch"
+                                : "↵ Sent"}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Step 4: Agent pulling live screen & memory via Bugle MCP */}
+                    {step.id === "mcp" && (
+                      <div
+                        data-tour="mcp-call"
+                        className="bshow-mcp-box"
+                        data-ready={mcpStage >= 2}
+                      >
+                        <div className="bshow-mcp-head">
+                          <span className="bshow-mcp-badge">
+                            <Plug size={11} />
+                            <span>MCP · bugle</span>
+                          </span>
+                          <span className="bshow-mcp-meta">
+                            {mcpStage < 2
+                              ? "Pulling local screen & memory…"
+                              : "Context grounded locally"}
+                          </span>
+                        </div>
+
+                        <div className="bshow-mcp-calls">
+                          {MCP_TOOL_CALLS.map((call, idx) => {
+                            const resolved = mcpStage >= idx + 1;
+                            return (
+                              <div
+                                key={call.tool}
+                                className="bshow-mcp-row"
+                                data-resolved={resolved}
+                              >
+                                <div className="bshow-mcp-call">
+                                  {resolved ? (
+                                    <Check size={11} color="#34d399" />
+                                  ) : (
+                                    <Loader2
+                                      size={11}
+                                      color="#818cf8"
+                                      className="bshow-spin"
+                                    />
+                                  )}
+                                  <span className="bshow-mcp-fn">
+                                    {call.tool}
+                                    <span className="bshow-mcp-args">
+                                      ({call.args})
+                                    </span>
+                                  </span>
+                                </div>
+                                <div
+                                  className="bshow-mcp-res"
+                                  data-resolved={resolved}
+                                >
+                                  {resolved
+                                    ? `→ ${call.result}`
+                                    : "→ Reading from local Bugle…"}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {/* Pre-allocated result block (opacity-only reveal, zero height shift) */}
+                        <div
+                          className="bshow-mcp-done"
+                          data-ready={mcpStage >= 2}
+                        >
+                          <div className="bshow-line">
+                            Patched src/parser.ts — guard empty trim() before
+                            tokenization
+                          </div>
+                          <div className="bshow-line ok">
+                            ✓ 24/24 tests passing (0.31s)
                           </div>
                         </div>
                       </div>
                     )}
-                  </article>
-                </>
-              )}
 
-              {/* --- Scenario 2 Cards --- */}
-              {scenario === "attention" && (
-                <>
-                  {queueItems.length === 0 ? (
-                    <article className="bshow-card" data-tone="dictation">
-                      <div className="bshow-card-head">
-                        <div className="bshow-card-head-left">
-                          <CheckCircle2 size={13} color="#34d399" />
-                          <span className="bshow-card-title">
-                            Queue Cleared
-                          </span>
-                        </div>
-                      </div>
-                      <p className="bshow-card-text">
-                        All 3 agent threads triaged. Hit <strong>Replay</strong>{" "}
-                        above to run the Attention Queue again.
-                      </p>
-                    </article>
-                  ) : (
-                    <article className="bshow-card" data-tone="ai">
-                      <div className="bshow-card-head">
-                        <div className="bshow-card-head-left">
-                          <Sparkles size={13} color="#38bdf8" />
-                          <span className="bshow-card-title">
-                            Hands-Free Flow
-                          </span>
-                        </div>
-                        <span className="bshow-card-time">
-                          {queueItems.length} waiting
-                        </span>
-                      </div>
-                      <p className="bshow-card-text">
-                        Click <strong>Jump &amp; Talk</strong> above or approve
-                        the focused thread on the left to watch{" "}
-                        <strong>Auto-next</strong> hop straight to the next
-                        waiting agent.
-                      </p>
-                    </article>
-                  )}
-                </>
-              )}
-
-              {/* --- Scenario 3 Cards --- */}
-              {scenario === "explain" && (
-                <article className="bshow-card" data-tone="ai">
-                  <div className="bshow-card-head">
-                    <div className="bshow-card-head-left">
-                      <Sparkles size={13} color="#818cf8" />
-                      <span className="bshow-card-title">
-                        Anchor Pill · Local Qwen3.5
-                      </span>
-                    </div>
-                    <span className="bshow-card-time">0 cloud calls</span>
-                  </div>
-                  <p className="bshow-card-text">
-                    Highlighting code in any editor spawns the floating{" "}
-                    <strong>✨ Explain</strong> pill right beside your cursor.
-                    Answers are saved here too so you can reopen or ask
-                    follow-ups later.
-                  </p>
-                  {pillStage === "idle" && (
-                    <button
-                      type="button"
-                      className="bshow-mini-btn sky"
-                      style={{ marginTop: "0.45rem" }}
-                      onClick={() => setPillStage("pill")}
-                    >
-                      Reopen ✨ Explain Pill
-                    </button>
-                  )}
-                </article>
-              )}
-
-              {/* --- Scenario 4: Live Call Diarized Transcript Drawer --- */}
-              {scenario === "meeting" && (
-                <>
-                  <div className="bshow-transcript-list">
-                    {MEETING_TURNS.slice(0, visibleTurnCount).map((turn) => (
-                      <div key={turn.id} className="bshow-turn">
-                        <div className="bshow-turn-head">
-                          <span
-                            className="bshow-speaker"
-                            data-self={turn.role === "self"}
+                    {step.id === "sent" && (
+                      <div className="bshow-out">
+                        {AGENT_RUN_LINES.map((ln, idx) => (
+                          <div
+                            key={idx}
+                            className={`bshow-line ${
+                              ln.startsWith("✓")
+                                ? "ok"
+                                : ln.startsWith("$")
+                                  ? "muted"
+                                  : ""
+                            }`}
                           >
-                            {turn.speaker}
-                          </span>
-                          <span className="bshow-turn-time">{turn.time}</span>
-                        </div>
-                        <p className="bshow-turn-text">{turn.text}</p>
+                            {ln}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div className="bshow-line muted">
+                      ● Claude Code · {activeAttention.repo}
+                    </div>
+                    {activeAttention.terminalLines.map((ln, idx) => (
+                      <div key={idx} className={`bshow-line ${ln.kind}`}>
+                        {renderInline(ln.text)}
                       </div>
                     ))}
-                  </div>
-
-                  <div className="bshow-call-quick">
-                    <button
-                      type="button"
-                      className="bshow-mini-btn sky"
-                      data-active={meetingAiMode === "ask"}
-                      onClick={() => setMeetingAiMode("ask")}
-                    >
-                      <Sparkles size={10} /> What to Ask
-                    </button>
-                    <button
-                      type="button"
-                      className="bshow-mini-btn"
-                      data-active={meetingAiMode === "recap"}
-                      onClick={() => setMeetingAiMode("recap")}
-                    >
-                      Catch me up
-                    </button>
-                  </div>
-
-                  {meetingAiMode !== "none" && (
-                    <article className="bshow-card" data-tone="ai">
-                      <div className="bshow-card-head">
-                        <div className="bshow-card-head-left">
-                          <Sparkles size={13} color="#38bdf8" />
-                          <span className="bshow-card-title">
-                            {MEETING_AI_CARDS[meetingAiMode].title}
-                          </span>
-                        </div>
-                        <span className="bshow-card-time">Private</span>
+                    {attentionResolved && attentionIdx === 0 ? (
+                      <div className="bshow-line ok">
+                        {activeAttention.resolvedLine}
                       </div>
-                      <p className="bshow-card-text">
-                        {renderInlineMarkdown(
-                          MEETING_AI_CARDS[meetingAiMode].body
-                        )}
-                      </p>
-                    </article>
-                  )}
-                </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="bshow-term-btn"
+                        onClick={() => {
+                          setAttentionResolved(true);
+                          if (autoNext && attentionIdx === 0) {
+                            window.setTimeout(() => setAttentionIdx(1), 550);
+                          }
+                        }}
+                      >
+                        <Mic size={11} />
+                        <span>{activeAttention.actionLabel}</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* VS Code + Highlighted Selection → Floating ✨ Explain Pill (Step 7) & Expanded Popover (Step 8) */}
+          {inExplain && (
+            <div className="bshow-code-wrap">
+              {EXPLAIN_CODE_LINES.slice(0, 4).map((line, idx) => (
+                <div key={idx + 1} className="bshow-code-row">
+                  <span className="bshow-ln">{idx + 1}</span>
+                  <span className="bshow-src">{line}</span>
+                </div>
+              ))}
+
+              <div
+                data-tour="explain-pill"
+                className="bshow-code-hi-block"
+              >
+                {EXPLAIN_CODE_LINES.slice(4, 10).map((line, idx) => {
+                  const ln = idx + 5;
+                  return (
+                    <div
+                      key={ln}
+                      className="bshow-code-row"
+                      data-hi="true"
+                      onClick={() =>
+                        goToStepById(
+                          step.id === "explain-pill"
+                            ? "explain-popover"
+                            : "explain-pill"
+                        )
+                      }
+                    >
+                      <span className="bshow-ln">{ln}</span>
+                      <span className="bshow-src">{line}</span>
+                    </div>
+                  );
+                })}
+
+                {step.id === "explain-pill" && (
+                  <div className="bshow-anchor-pill">
+                    <button
+                      type="button"
+                      className="bshow-anchor-main"
+                      onClick={() => goToStepById("explain-popover")}
+                    >
+                      <Sparkles size={13} color="#818cf8" />
+                      <span>Explain</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="bshow-anchor-x"
+                      aria-label="Open explanation"
+                      onClick={() => goToStepById("explain-popover")}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {EXPLAIN_CODE_LINES.slice(10).map((line, idx) => (
+                <div key={idx + 11} className="bshow-code-row">
+                  <span className="bshow-ln">{idx + 11}</span>
+                  <span className="bshow-src">{line}</span>
+                </div>
+              ))}
+
+              {step.id === "explain-popover" && (
+                <div data-tour="explain-popover" className="bshow-popover">
+                  <div className="bshow-pop-head">
+                    <div className="bshow-pop-left">
+                      <GripVertical size={12} color="#64748b" />
+                      <Sparkles size={12} color="#818cf8" />
+                      <span>VS Code · auth.ts</span>
+                    </div>
+                    <div className="bshow-pop-right">
+                      <span className="bshow-pop-ms">180ms</span>
+                      <button
+                        type="button"
+                        className="bshow-xs-btn"
+                        aria-label="Collapse"
+                        onClick={() => goToStepById("explain-pill")}
+                      >
+                        <Minimize2 size={11} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="bshow-pop-body">
+                    <div className="bshow-pop-quote">
+                      fetch(&apos;/api/auth/refresh&apos;) → s.accessToken =
+                      token
+                    </div>
+                    <div className="bshow-pop-ans">
+                      {renderInline(
+                        followupIdx !== null
+                          ? EXPLAIN_FOLLOWUPS[followupIdx].a
+                          : EXPLAIN_ANSWER
+                      )}
+                    </div>
+                    <div className="bshow-pop-chips">
+                      {EXPLAIN_FOLLOWUPS.map((fu, i) => (
+                        <button
+                          key={i}
+                          type="button"
+                          className="bshow-pop-chip"
+                          data-active={followupIdx === i}
+                          onClick={() =>
+                            setFollowupIdx((cur) => (cur === i ? null : i))
+                          }
+                        >
+                          {fu.q}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
               )}
             </div>
+          )}
+
+          {/* Zoom Call (Step 7) */}
+          {step.id === "call" && (
+            <div className="bshow-call">
+              {[
+                { name: "Alice", initials: "AC", speaking: false },
+                { name: "Sam", initials: "ST", speaking: true },
+                { name: "You", initials: "YO", speaking: false },
+              ].map((p) => (
+                <div
+                  key={p.name}
+                  className="bshow-tile"
+                  data-speaking={p.speaking}
+                >
+                  <div className="bshow-ava">{p.initials}</div>
+                  <span className="bshow-tile-name">{p.name}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* RIGHT: Exact Floating Bugle HUD (Detached Left Rail + Dark Glass Card) */}
+        <div
+          className="bshow-hud-cluster"
+          data-tour={step.id === "call" ? "hud-call" : undefined}
+        >
+          {/* Exact Detached Left Vertical Tool Rail (DashcamToolRail) */}
+          {!compact && (
+            <div className="bshow-rail" aria-label="Bugle tool rail">
+              <button
+                type="button"
+                data-tour="rail-mic"
+                className="bshow-rail-mic"
+                data-state={listening ? "listening" : "armed"}
+                onClick={() => goToStepById("speaking")}
+                title="Voice Type"
+              >
+                {listening ? (
+                  <>
+                    <RailBars tone="rose" />
+                    <span className="bshow-rail-lbl">Listening</span>
+                    <span className="bshow-live-tag">Live</span>
+                    <span className="bshow-dot-abs rose" />
+                  </>
+                ) : (
+                  <>
+                    <Mic size={15} />
+                    <span className="bshow-rail-lbl">Mic On</span>
+                    <span className="bshow-dot-abs emerald" />
+                  </>
+                )}
+              </button>
+
+              <span className="bshow-rail-sep" aria-hidden="true" />
+
+              <button
+                type="button"
+                className="bshow-rail-util"
+                data-active={step.id === "call"}
+                data-tone="emerald"
+                onClick={() => goToStepById("call")}
+                title="Transcript"
+              >
+                {step.id === "call" ? (
+                  <RailBars tone="emerald" />
+                ) : (
+                  <Headphones size={13} />
+                )}
+                <span>Transcript</span>
+              </button>
+
+              <button
+                type="button"
+                data-tour="rail-queue"
+                className="bshow-rail-util"
+                data-active={step.id === "attention"}
+                data-pending={queueCount > 0}
+                data-tone="amber"
+                onClick={() => goToStepById("attention")}
+                title="Attention Queue"
+              >
+                <Inbox size={13} />
+                <span>Queue</span>
+                {queueCount > 0 && (
+                  <span className="bshow-rail-badge">{queueCount}</span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                className="bshow-rail-util"
+                title="Save Clip"
+              >
+                <Bookmark size={13} />
+                <span>Save</span>
+              </button>
+            </div>
+          )}
+
+          {/* Exact Main Floating HUD Window (#0c0f16, rounded-2xl) */}
+          <aside
+            className="bshow-hud"
+            data-border={hudBorder}
+            data-compact={compact}
+            aria-label="Bugle HUD"
+          >
+            {/* Slim Top Bar (DashcamHeader) */}
+            <div className="bshow-hud-head">
+              <GripVertical size={13} className="bshow-grip" />
+
+              <button
+                type="button"
+                className="bshow-head-btn"
+                data-paused={dashcamPaused}
+                onClick={() => setDashcamPaused((p) => !p)}
+                title={dashcamPaused ? "Resume Dashcam" : "Pause Dashcam"}
+              >
+                {dashcamPaused ? <Play size={11} /> : <Pause size={12} />}
+                {dashcamPaused && !compact && <span>Paused</span>}
+              </button>
+
+              <div className="bshow-head-spacer">
+                {compact && (
+                  <span className="bshow-compact-app">
+                    <span
+                      className="bshow-compact-dot"
+                      data-state={listening ? "listening" : "armed"}
+                    />
+                    <span>{focusMeta.app}</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="bshow-head-right">
+                <button
+                  type="button"
+                  className="bshow-head-btn"
+                  data-ghost={ghostOn}
+                  onClick={() => setGhostOverride(!ghostOn)}
+                  title="Ghost / Stealth mode"
+                >
+                  <Ghost size={12} />
+                  {ghostOn && !compact && <span>Ghost</span>}
+                </button>
+                {!compact && (
+                  <>
+                    <span className="bshow-head-icon" aria-hidden="true">
+                      <Monitor size={12} />
+                    </span>
+                    <span className="bshow-head-icon" aria-hidden="true">
+                      <Keyboard size={12} />
+                    </span>
+                    <span className="bshow-head-icon" aria-hidden="true">
+                      <Settings size={12} />
+                    </span>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="bshow-head-btn"
+                  onClick={() => setCompact((c) => !c)}
+                  title={compact ? "Expand HUD" : "Collapse to mini bar"}
+                >
+                  {compact ? (
+                    <ChevronDown size={13} />
+                  ) : (
+                    <ChevronUp size={13} />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {!compact && (
+              <>
+                {/* Focused App Band */}
+                <div
+                  className="bshow-focus-band"
+                  data-tone={
+                    step.id === "call"
+                      ? "meeting"
+                      : voiceMode === "type"
+                        ? "type"
+                        : "ask"
+                  }
+                >
+                  <button
+                    type="button"
+                    className="bshow-mode-chip"
+                    data-mode={voiceMode}
+                    onClick={() =>
+                      setVoiceMode((m) => (m === "type" ? "ask" : "type"))
+                    }
+                  >
+                    {voiceMode === "type" ? "⌨ Typing into" : "✦ Ask about"}
+                  </button>
+                  <span className="bshow-app">{focusMeta.app}</span>
+                  <span className="bshow-dot-sep">·</span>
+                  <span className="bshow-ctx">
+                    <span className="bshow-ctx-dot" />
+                    <span>{focusMeta.chip}</span>
+                  </span>
+                  {focusMeta.badge && (
+                    <span className="bshow-meet-badge">{focusMeta.badge}</span>
+                  )}
+                </div>
+
+                {/* Attention Queue Strip (Step 5) */}
+                {step.id === "attention" && (
+                  <div
+                    data-tour="attention-strip"
+                    className="bshow-att"
+                    data-tone={
+                      activeAttention.priority === "blocked"
+                        ? "amber"
+                        : "emerald"
+                    }
+                  >
+                    <div className="bshow-att-top">
+                      <div className="bshow-att-meta">
+                        <span
+                          className="bshow-prio"
+                          data-tone={
+                            activeAttention.priority === "blocked"
+                              ? "amber"
+                              : "emerald"
+                          }
+                        >
+                          {activeAttention.priority === "blocked" ? (
+                            <AlertTriangle size={10} />
+                          ) : (
+                            <CheckCircle2 size={10} />
+                          )}
+                          {activeAttention.priority === "blocked"
+                            ? "Blocked"
+                            : "Ready"}
+                        </span>
+                        <span className="bshow-src-chip">
+                          {activeAttention.source}
+                        </span>
+                        <span className="bshow-att-age">
+                          {activeAttention.age}
+                        </span>
+                      </div>
+                      <div className="bshow-pager">
+                        <button
+                          type="button"
+                          aria-label="Previous"
+                          onClick={() =>
+                            setAttentionIdx(
+                              (i) =>
+                                (i - 1 + ATTENTION_QUEUE.length) %
+                                ATTENTION_QUEUE.length
+                            )
+                          }
+                        >
+                          <ChevronLeft size={10} />
+                        </button>
+                        <span>
+                          {attentionIdx + 1}/{ATTENTION_QUEUE.length}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="Next"
+                          onClick={() =>
+                            setAttentionIdx(
+                              (i) => (i + 1) % ATTENTION_QUEUE.length
+                            )
+                          }
+                        >
+                          <ChevronRight size={10} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="bshow-att-title">
+                      {activeAttention.title}
+                    </div>
+
+                    <div className="bshow-att-btns">
+                      <button
+                        type="button"
+                        className="bshow-jump"
+                        onClick={() =>
+                          setAttentionIdx(
+                            (i) => (i + 1) % ATTENTION_QUEUE.length
+                          )
+                        }
+                      >
+                        <ArrowUpRight size={11} />
+                        <span>Jump &amp; Talk</span>
+                        <kbd>⌥]</kbd>
+                      </button>
+                      <button
+                        type="button"
+                        className="bshow-autonext"
+                        data-on={autoNext}
+                        onClick={() => setAutoNext((v) => !v)}
+                      >
+                        <FastForward size={10} />
+                        <span>Auto-next</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* HUD Stream Body */}
+                <div className="bshow-body">
+                  {/* Overview & Step 1: Real Empty Ready State */}
+                  {(step.id === "intro" || step.id === "armed") && (
+                    <div className="bshow-ready-empty">
+                      <p className="bshow-ready-title">
+                        Always-on dictation ready
+                      </p>
+                      <p className="bshow-ready-sub">
+                        Everything you say types straight into your focused app.
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Steps 2–4: Activity Log + Live Dictation / AutoSendRing / Sent */}
+                  {(step.id === "speaking" ||
+                    step.id === "autosubmit" ||
+                    step.id === "sent") && (
+                    <>
+                      <div className="bshow-log-bar">
+                        <span className="bshow-log-title">Activity Log</span>
+                        <span className="bshow-log-count">1</span>
+                      </div>
+                      <article
+                        data-tour="hud-card"
+                        className="bshow-card"
+                        data-accent={
+                          step.id === "sent" || autoSubmitFired
+                            ? "emerald"
+                            : "rose"
+                        }
+                      >
+                        <div className="bshow-card-top">
+                          <span className="bshow-card-lbl">
+                            {step.id === "sent" || autoSubmitFired ? (
+                              <Mic size={13} color="#34d399" />
+                            ) : (
+                              <Loader2
+                                size={13}
+                                color="#fb7185"
+                                className="bshow-spin"
+                              />
+                            )}
+                            <span>
+                              {step.id === "sent" || autoSubmitFired
+                                ? "Dictation"
+                                : "Live Dictation"}
+                            </span>
+                            {(step.id === "sent" || autoSubmitFired) && (
+                              <span className="bshow-ok-chip">
+                                <Check size={10} />
+                                {sentBySwitch
+                                  ? "Sent on switch"
+                                  : step.id === "autosubmit"
+                                    ? "Auto-submitted"
+                                    : "Sent"}
+                              </span>
+                            )}
+                          </span>
+                          <span className="bshow-card-ts">10:14</span>
+                        </div>
+
+                        <p className="bshow-card-p">
+                          {spokenText || "Listening…"}
+                        </p>
+
+                        {step.id === "autosubmit" &&
+                          submitBeat === "counting" && (
+                            <div className="bshow-ring-row">
+                              <div className="bshow-ring-left">
+                                <AutoSendRing
+                                  progress={1 - ringMs / 1600}
+                                  remainingSecs={ringMs / 1000}
+                                />
+                                <span className="bshow-ring-label">
+                                  Pressing ↵ Enter…
+                                </span>
+                              </div>
+                              <div className="bshow-ring-actions">
+                                <button
+                                  type="button"
+                                  className="bshow-sm-btn sky"
+                                  onClick={() => setSubmitBeat("entering")}
+                                >
+                                  <Send size={10} />
+                                  <span>Now</span>
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                      </article>
+                    </>
+                  )}
+
+                  {/* Step 4: MCP Context Served Card + Prior Dictation */}
+                  {step.id === "mcp" && (
+                    <>
+                      <div className="bshow-log-bar">
+                        <span className="bshow-log-title">Activity Log</span>
+                        <span className="bshow-log-count">2</span>
+                      </div>
+
+                      <article
+                        data-tour="hud-mcp"
+                        className="bshow-card"
+                        data-accent="indigo"
+                      >
+                        <div className="bshow-card-top">
+                          <span className="bshow-card-lbl">
+                            <Plug size={13} color="#818cf8" />
+                            <span>MCP · Context Served</span>
+                            <span
+                              className="bshow-mcp-status"
+                              data-ready={mcpStage >= 2}
+                            >
+                              {mcpStage < 2 ? "Serving…" : "Local"}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            className="bshow-xs-btn"
+                            title="Replay MCP call"
+                            onClick={() => setMcpRunKey((k) => k + 1)}
+                          >
+                            <RotateCcw size={10} />
+                          </button>
+                        </div>
+
+                        <p className="bshow-card-p">
+                          Shared live desktop context with{" "}
+                          <strong>Claude Code</strong> via local{" "}
+                          <code className="bshow-code">bugle-mcp</code>.
+                        </p>
+
+                        <div className="bshow-mcp-chips">
+                          {MCP_CONTEXT_PILLS.map((label) => (
+                            <span key={label} className="bshow-mcp-chip">
+                              <span className="bshow-mcp-chip-dot" />
+                              <span>{label}</span>
+                            </span>
+                          ))}
+                        </div>
+                      </article>
+
+                      <article className="bshow-card" data-accent="emerald">
+                        <div className="bshow-card-top">
+                          <span className="bshow-card-lbl">
+                            <Mic size={13} color="#34d399" />
+                            <span>Dictation</span>
+                            <span className="bshow-ok-chip">
+                              <Check size={10} />
+                              Sent
+                            </span>
+                          </span>
+                          <span className="bshow-card-ts">10:14</span>
+                        </div>
+                        <p className="bshow-card-p">
+                          {DICTATION_WORDS.join(" ")}
+                        </p>
+                      </article>
+                    </>
+                  )}
+
+                  {/* Step 6: Attention Activity */}
+                  {step.id === "attention" && (
+                    <>
+                      <div className="bshow-log-bar">
+                        <span className="bshow-log-title">Activity Log</span>
+                        <span className="bshow-log-count">1</span>
+                      </div>
+                      <article className="bshow-card" data-accent="emerald">
+                        <div className="bshow-card-top">
+                          <span className="bshow-card-lbl">
+                            <Mic size={13} color="#34d399" />
+                            <span>Dictation</span>
+                            <span className="bshow-ok-chip">
+                              <Check size={10} />
+                              Sent
+                            </span>
+                          </span>
+                          <span className="bshow-card-ts">10:14</span>
+                        </div>
+                        <p className="bshow-card-p">
+                          {DICTATION_WORDS.join(" ")}
+                        </p>
+                      </article>
+                    </>
+                  )}
+
+                  {/* Step 7: Explain Pill Ready State */}
+                  {step.id === "explain-pill" && (
+                    <div className="bshow-ready-empty">
+                      <p className="bshow-ready-title">Selection detected</p>
+                      <p className="bshow-ready-sub">
+                        Click the floating Explain pill beside your selection to
+                        inspect it locally.
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Step 8: Explain Logged Card */}
+                  {step.id === "explain-popover" && (
+                    <>
+                      <div className="bshow-log-bar">
+                        <span className="bshow-log-title">Feed</span>
+                        <span className="bshow-log-count">1</span>
+                      </div>
+                      <article className="bshow-card" data-accent="sky">
+                        <div className="bshow-card-top">
+                          <span className="bshow-card-lbl">
+                            <Sparkles size={13} color="#38bdf8" />
+                            <span>Explain · auth.ts</span>
+                          </span>
+                          <span className="bshow-card-ts">10:15</span>
+                        </div>
+                        <p className="bshow-card-p">
+                          {renderInline(
+                            followupIdx !== null
+                              ? EXPLAIN_FOLLOWUPS[followupIdx].a
+                              : EXPLAIN_ANSWER
+                          )}
+                        </p>
+                      </article>
+                    </>
+                  )}
+
+                  {/* Step 7: Live Call Conversation */}
+                  {step.id === "call" && (
+                    <>
+                      <div className="bshow-log-bar">
+                        <span className="bshow-log-title">Conversation</span>
+                        <span className="bshow-log-count">3</span>
+                      </div>
+                      <div className="bshow-turns">
+                        {CALL_TURNS.map((t) => (
+                          <div key={t.id} className="bshow-turn">
+                            <div className="bshow-turn-top">
+                              <span className="bshow-spk" data-self={t.self}>
+                                {t.speaker}
+                              </span>
+                              <span className="bshow-time">{t.time}</span>
+                            </div>
+                            <p className="bshow-turn-p">{t.text}</p>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="bshow-call-btns">
+                        <button
+                          type="button"
+                          className="bshow-sm-btn sky"
+                          data-active={callAi === "ask"}
+                          onClick={() => setCallAi("ask")}
+                        >
+                          <Sparkles size={10} />
+                          <span>What to Ask</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="bshow-sm-btn"
+                          data-active={callAi === "recap"}
+                          onClick={() => setCallAi("recap")}
+                        >
+                          <span>Summary</span>
+                        </button>
+                      </div>
+
+                      <article className="bshow-card" data-accent="sky">
+                        <div className="bshow-card-top">
+                          <span className="bshow-card-lbl">
+                            <Sparkles size={13} color="#38bdf8" />
+                            <span>{CALL_AI_CARDS[callAi].title}</span>
+                          </span>
+                        </div>
+                        <p className="bshow-card-p">
+                          {renderInline(CALL_AI_CARDS[callAi].body)}
+                        </p>
+                      </article>
+                    </>
+                  )}
+                </div>
+
+                {/* Quiet Bottom Ask Bar */}
+                <div className="bshow-input-bar" aria-hidden="true">
+                  <span>Ask about your screen…</span>
+                  <kbd>⌥ Space</kbd>
+                </div>
+              </>
+            )}
           </aside>
         </div>
+      </div>
+
+      {/* Animated Glowing Spotlight Cutout (hidden on undimmed Overview) */}
+      {!isIntro && spot && (
+        <div
+          className="bshow-spotlight"
+          data-accent={step.accent}
+          aria-hidden="true"
+          style={{
+            left: spot.left,
+            top: spot.top,
+            width: spot.width,
+            height: spot.height,
+          }}
+        />
+      )}
+
+      {/* Pixel-accurate HUD → App Beam Bridge for Step 3 (↵ Enter) & Step 4 (MCP) */}
+      {bridge &&
+        ((step.id === "autosubmit" && submitBeat === "entering") ||
+          (step.id === "mcp" && mcpStage < 2)) && (
+          <div
+            key={
+              step.id === "mcp" ? `mcp-${mcpRunKey}` : `enter-${submitBeat}`
+            }
+            className="bshow-bridge"
+            data-tone={step.id === "mcp" ? "indigo" : "sky"}
+            aria-hidden="true"
+            style={
+              {
+                left: bridge.toX,
+                top: bridge.y,
+                width: bridge.fromX - bridge.toX,
+                "--bridge-w": `${bridge.fromX - bridge.toX}px`,
+              } as React.CSSProperties
+            }
+          >
+            <span className="bshow-bridge-line" />
+            <span
+              className={`bshow-bridge-pill ${
+                step.id === "mcp" ? "indigo" : ""
+              }`}
+            >
+              {step.id === "mcp" ? (
+                <>
+                  <Plug size={11} />
+                  <span>MCP Context</span>
+                </>
+              ) : (
+                <>
+                  <CornerDownLeft size={11} />
+                  <span>↵ Enter</span>
+                </>
+              )}
+            </span>
+          </div>
+        )}
+
+      {/* Undimmed Full-View Intro Card (before diving into the spotlight tour) */}
+      {isIntro ? (
+        <div
+          className="bshow-intro"
+          role="region"
+          aria-label="Interactive walkthrough overview"
+        >
+          <div className="bshow-intro-text">
+            <div className="bshow-intro-head">
+              <span className="bshow-coach-badge" data-accent="sky">
+                Walkthrough · {tourStepsCount} steps
+              </span>
+              <span className="bshow-intro-title">{step.title}</span>
+            </div>
+            <p className="bshow-intro-body">{step.body}</p>
+          </div>
+          <button
+            type="button"
+            className="bshow-dive-btn"
+            onClick={handleNext}
+          >
+            <span>Dive in</span>
+            <ArrowRight size={14} />
+          </button>
+        </div>
+      ) : (
+        /* Moving Anchored Coachmark Callout Card */
+        <div
+          ref={calloutRef}
+          className="bshow-coach"
+          data-accent={step.accent}
+          data-side={callout?.side ?? step.side}
+          data-ready={Boolean(callout)}
+          role="region"
+          aria-label={`Step ${stepIdx} of ${tourStepsCount}`}
+          style={
+            callout
+              ? {
+                  transform: `translate3d(${callout.left}px, ${callout.top}px, 0)`,
+                }
+              : undefined
+          }
+        >
+          <div className="bshow-coach-head">
+            <span className="bshow-coach-badge" data-accent={step.accent}>
+              {stepIdx} / {tourStepsCount}
+            </span>
+            <span className="bshow-coach-title">{step.title}</span>
+          </div>
+          <p className="bshow-coach-body">{step.body}</p>
+          <div className="bshow-coach-foot">
+            <button
+              type="button"
+              className="bshow-coach-back"
+              disabled={stepIdx === 0}
+              onClick={handlePrev}
+              aria-label="Previous step"
+            >
+              <ArrowLeft size={13} />
+              <span>{stepIdx === 1 ? "Overview" : "Back"}</span>
+            </button>
+            <button
+              type="button"
+              className="bshow-coach-next"
+              data-accent={step.accent}
+              onClick={handleNext}
+            >
+              <span>{isLast ? "Restart" : "Next"}</span>
+              {isLast ? <RotateCcw size={12} /> : <ArrowRight size={13} />}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Whisper-quiet bottom step dots for quick jump */}
+      <div className="bshow-dots-nav" role="tablist" aria-label="Walkthrough steps">
+        {WALKTHROUGH_STEPS.map((s, idx) => (
+          <button
+            key={s.id}
+            type="button"
+            role="tab"
+            aria-selected={idx === stepIdx}
+            aria-label={
+              s.id === "intro" ? "Overview" : `Step ${idx}: ${s.title}`
+            }
+            className="bshow-nav-dot"
+            data-intro={s.id === "intro"}
+            data-active={idx === stepIdx}
+            data-past={idx < stepIdx}
+            onClick={() => goToStep(idx)}
+          />
+        ))}
       </div>
     </div>
   );

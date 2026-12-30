@@ -1,20 +1,9 @@
 ---
 title: Interactive UI Showcase
-description: Click through Bugle's floating desktop HUD, Smart Auto-Submit ring, Attention Queue, Highlight-to-Explain pill, and Live Call Copilot in a synthetic workspace.
+description: Step-by-step interactive walkthrough of Bugle's floating desktop HUD.
 tableOfContents: false
 ---
 
 import InteractiveAppShowcase from "../../../components/InteractiveAppShowcase";
 
-Explore Bugle's actual floating desktop UI right in your browser — no install or microphone required. Every workflow below uses a **100% synthetic workspace** (`acme-api`, fictional teammates) and mirrors the real HUD layout, badges, countdown ring, and interaction controls.
-
 <InteractiveAppShowcase client:load />
-
-## What You're Seeing
-
-- **Voice Type + Smart Auto-Submit:** Bugle's HUD border glows rose while listening, streams words directly into the focused app, and starts the **Smart Turn** countdown ring when you finish a thought. Try toggling **Slow ring + switch** vs **Switch / keyword only**, or hit **Simulate Switch Tab → Send** to see Switch-to-Submit in action.
-- **Attention Queue & Auto-Next:** Parallel coding-agent threads (`Blocked`, `Urgent`, `Ready`) surface at the top of the HUD. Click **Jump & Talk (`⌥]`)** or resolve the active thread to watch **Auto-next** hop hands-free to the next waiting agent.
-- **Highlight → ✨ Explain:** Highlighting code anywhere floats an indigo **✨ Explain** pill beside your selection. Clicking it expands the local **Qwen3.5** popover with zero cloud calls and clickable follow-up chips.
-- **Live Call Copilot (No Bot):** System audio and mic are diarized locally into the HUD transcript drawer with speaker labels, private **What to Ask** / **Catch me up** cards, and a **Stealth Mode** toggle that hides the HUD from screen shares.
-
-Ready to try it for real on your desktop? Head to the **[2-Min Quick Start](/bugle/guide/guides/quick-start/)** or dive into the **[Speaking → Action Pipeline Map](/bugle/guide/)**.
