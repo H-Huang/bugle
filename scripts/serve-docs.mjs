@@ -17,11 +17,29 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
 const DOCS_DIR = path.resolve(ROOT_DIR, "docs");
+const ASTRO_DIR = path.resolve(ROOT_DIR, "apps/docs");
+const ASTRO_SRC_DIR = path.resolve(ASTRO_DIR, "src");
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || 4173);
 const ASTRO_PORT = Number(process.env.ASTRO_PORT || 4321);
 const SITE_PREFIX = "/bugle";
 const GUIDE_PREFIX = `${SITE_PREFIX}/guide`;
+const PNPM_CMD = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
+
+const ASTRO_ROOT_RESTART_FILES = new Set([
+  "astro.config.mjs",
+  "astro.config.mts",
+  "astro.config.ts",
+  "astro.config.js",
+  "package.json",
+  "tsconfig.json",
+]);
+const ASTRO_SRC_RESTART_FILES = new Set([
+  "content.config.ts",
+  "content.config.mjs",
+  "content.config.js",
+]);
+const REPO_ROOT_RESTART_FILES = new Set(["brand.json"]);
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -48,49 +66,188 @@ const LIVE_RELOAD_SCRIPT = `
 
 /** @type {Set<http.ServerResponse>} */
 const clients = new Set();
+/** @type {fs.FSWatcher[]} */
+const watchers = [];
 let reloadTimer = null;
 
-fs.watch(DOCS_DIR, { recursive: true }, () => {
-  if (reloadTimer) clearTimeout(reloadTimer);
-  reloadTimer = setTimeout(() => {
-    for (const res of clients) {
-      try {
-        res.write("data: reload\n\n");
-      } catch {
-        clients.delete(res);
+watchers.push(
+  fs.watch(DOCS_DIR, { recursive: true }, () => {
+    if (reloadTimer) clearTimeout(reloadTimer);
+    reloadTimer = setTimeout(() => {
+      for (const res of clients) {
+        try {
+          res.write("data: reload\n\n");
+        } catch {
+          clients.delete(res);
+        }
       }
-    }
-  }, 60);
-});
-
-// Spawn Starlight Astro dev server alongside the static landing page.
-const astroChild = spawn(
-  "pnpm",
-  [
-    "--filter",
-    "@bugle/docs",
-    "exec",
-    "astro",
-    "dev",
-    "--host",
-    HOST,
-    "--port",
-    String(ASTRO_PORT),
-  ],
-  {
-    cwd: ROOT_DIR,
-    stdio: "inherit",
-    env: { ...process.env, ASTRO_TELEMETRY_DISABLED: "1" },
-  }
+    }, 60);
+  })
 );
 
-astroChild.on("exit", (code, signal) => {
-  if (!shuttingDown && code !== 0) {
-    console.error(
-      `[docs:dev] Starlight dev server exited unexpectedly (code=${code}, signal=${signal})`
-    );
+// Managed Starlight Astro dev server lifecycle:
+// - Cleanly respawns on config changes (`astro.config.*`, `brand.json`, `content.config.*`)
+//   because Astro's in-process config reload can leave Starlight with stale sidebar state.
+// - Automatically respawns with bounded backoff if `astro dev` exits unexpectedly.
+/** @type {import("node:child_process").ChildProcess | null} */
+let astroChild = null;
+let astroStartedAt = 0;
+let consecutiveCrashes = 0;
+let restartInFlight = false;
+let pendingRestartReason = null;
+let configRestartTimer = null;
+let crashRespawnTimer = null;
+let shuttingDown = false;
+const intentionalStops = new WeakSet();
+
+function killProcessTree(child, signal) {
+  if (!child || !child.pid) return;
+  try {
+    if (process.platform !== "win32") {
+      process.kill(-child.pid, signal);
+    } else {
+      child.kill(signal);
+    }
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      // Process already exited.
+    }
   }
-});
+}
+
+function stopAstroChild(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve();
+  }
+  intentionalStops.add(child);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
+      resolve();
+    };
+    child.once("exit", finish);
+    killProcessTree(child, "SIGTERM");
+    const killTimer = setTimeout(() => {
+      killProcessTree(child, "SIGKILL");
+      finish();
+    }, 2500);
+    killTimer.unref?.();
+  });
+}
+
+function spawnAstro() {
+  if (shuttingDown) return;
+  const child = spawn(
+    PNPM_CMD,
+    [
+      "--filter",
+      "@bugle/docs",
+      "exec",
+      "astro",
+      "dev",
+      "--host",
+      HOST,
+      "--port",
+      String(ASTRO_PORT),
+    ],
+    {
+      cwd: ROOT_DIR,
+      stdio: "inherit",
+      detached: process.platform !== "win32",
+      env: { ...process.env, ASTRO_TELEMETRY_DISABLED: "1" },
+    }
+  );
+  astroChild = child;
+  astroStartedAt = Date.now();
+
+  child.on("exit", (code, signal) => {
+    if (astroChild === child) {
+      astroChild = null;
+    }
+    if (shuttingDown || intentionalStops.has(child)) {
+      return;
+    }
+    const uptimeMs = Date.now() - astroStartedAt;
+    if (uptimeMs >= 15_000) {
+      consecutiveCrashes = 0;
+    }
+    consecutiveCrashes += 1;
+    const delayMs = Math.min(10_000, 1000 * 2 ** (consecutiveCrashes - 1));
+    console.error(
+      `[docs:dev] Starlight dev server exited unexpectedly (code=${code}, signal=${signal}). Restarting in ${delayMs}ms...`
+    );
+    if (crashRespawnTimer) clearTimeout(crashRespawnTimer);
+    crashRespawnTimer = setTimeout(() => {
+      crashRespawnTimer = null;
+      if (!shuttingDown && !restartInFlight && !astroChild) {
+        spawnAstro();
+      }
+    }, delayMs);
+  });
+}
+
+async function restartAstro(reason) {
+  if (shuttingDown) return;
+  if (restartInFlight) {
+    pendingRestartReason = reason;
+    return;
+  }
+  restartInFlight = true;
+  if (crashRespawnTimer) {
+    clearTimeout(crashRespawnTimer);
+    crashRespawnTimer = null;
+  }
+  try {
+    console.log(`[docs:dev] Restarting Starlight dev server (${reason})...`);
+    await stopAstroChild(astroChild);
+    consecutiveCrashes = 0;
+    if (!shuttingDown) {
+      spawnAstro();
+    }
+  } finally {
+    restartInFlight = false;
+    if (pendingRestartReason && !shuttingDown) {
+      const nextReason = pendingRestartReason;
+      pendingRestartReason = null;
+      void restartAstro(nextReason);
+    }
+  }
+}
+
+function scheduleConfigRestart(fileLabel) {
+  if (shuttingDown) return;
+  if (configRestartTimer) clearTimeout(configRestartTimer);
+  configRestartTimer = setTimeout(() => {
+    configRestartTimer = null;
+    void restartAstro(`${fileLabel} changed`);
+  }, 250);
+}
+
+function watchFilesInDir(dirPath, fileSet, prefixLabel) {
+  if (!fs.existsSync(dirPath)) return;
+  // Watch the parent directory (not individual files) so atomic rename-saves
+  // from editors or `git checkout` don't break the watcher on inode swap.
+  watchers.push(
+    fs.watch(dirPath, (_eventType, filename) => {
+      if (!filename) return;
+      const name = String(filename);
+      if (fileSet.has(name)) {
+        scheduleConfigRestart(`${prefixLabel}${name}`);
+      }
+    })
+  );
+}
+
+watchFilesInDir(ASTRO_DIR, ASTRO_ROOT_RESTART_FILES, "apps/docs/");
+watchFilesInDir(ASTRO_SRC_DIR, ASTRO_SRC_RESTART_FILES, "apps/docs/src/");
+watchFilesInDir(ROOT_DIR, REPO_ROOT_RESTART_FILES, "");
+
+spawnAstro();
 
 function isGuidePath(urlPath) {
   return (
@@ -223,10 +380,19 @@ server.on("upgrade", (req, socket, head) => {
   socket.on("error", () => upstream.destroy());
 });
 
-let shuttingDown = false;
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (reloadTimer) clearTimeout(reloadTimer);
+  if (configRestartTimer) clearTimeout(configRestartTimer);
+  if (crashRespawnTimer) clearTimeout(crashRespawnTimer);
+  for (const w of watchers) {
+    try {
+      w.close();
+    } catch {
+      // ignore
+    }
+  }
   for (const res of clients) {
     try {
       res.end();
@@ -235,8 +401,9 @@ function shutdown() {
     }
   }
   server.close();
-  if (!astroChild.killed) {
-    astroChild.kill("SIGTERM");
+  if (astroChild) {
+    intentionalStops.add(astroChild);
+    killProcessTree(astroChild, "SIGTERM");
   }
   process.exit(0);
 }
