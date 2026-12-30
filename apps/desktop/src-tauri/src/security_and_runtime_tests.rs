@@ -754,3 +754,197 @@ async fn tool_process_supervisor_spawns_reconciles_and_revokes_tokens_and_leases
 
     state.tool_supervisor.stop_all(&state);
 }
+
+#[tokio::test]
+async fn wake_word_hot_pivot_atomic_handoff_respects_voice_stopping_and_cleans_up_cards() {
+    let tmp = TempTestDir::new("hud-wake-pivot-atomic");
+    let state = make_isolated_test_app_state(tmp.path());
+    state.settings.write().stt.provider = shared_types::SttProviderKind::LocalWhisper;
+    let fake_win = shared_types::ActiveWindowInfo {
+        app_name: "Acme Editor".to_string(),
+        bundle_id: Some("com.acme.editor".to_string()),
+        window_title: "notes.md".to_string(),
+        pid: Some(4242),
+        context_key: Some("acme:notes.md".to_string()),
+        context_label: Some("notes.md".to_string()),
+        focused_element_editable: Some(true),
+        ..Default::default()
+    };
+
+    let make_live = |stop_flag: Arc<AtomicBool>, card_id: &str| LiveDictationSession {
+        auto_armed: false,
+        stop_flag,
+        split_episode_requested: Arc::new(AtomicBool::new(false)),
+        ask_mode_active: Arc::new(AtomicBool::new(false)),
+        send_ask_requested: Arc::new(AtomicBool::new(false)),
+        cancel_auto_send_requested: Arc::new(AtomicBool::new(false)),
+        active_timed_countdown: Arc::new(AtomicBool::new(false)),
+        target_pid: Arc::new(Mutex::new(Some(4242))),
+        target_app_name: Arc::new(Mutex::new("Acme Editor".to_string())),
+        target_context_key: Arc::new(Mutex::new(Some("acme:notes.md".to_string()))),
+        user_touched_after_inject: Arc::new(AtomicBool::new(false)),
+        card_id: Arc::new(Mutex::new(card_id.to_string())),
+        typed_text: Arc::new(Mutex::new(String::new())),
+        engine_snapshot: Arc::new(Mutex::new(dictation_core::LiveDictationEngine::new(false))),
+        trace_recorder: Arc::new(Mutex::new(
+            crate::dictation_trace::DictationTraceRecorder::new("sess-pivot", "Acme Editor", false),
+        )),
+        last_infer_ms: Arc::new(Mutex::new(None)),
+        last_model_id: Arc::new(Mutex::new(None)),
+        initial_prompt: Arc::new(Mutex::new(None)),
+        handle: tauri::async_runtime::spawn(async {}),
+    };
+
+    // 1. Concurrent `voice_stopping == true` BEFORE stopper locks `live_dictation`:
+    //    hot-pivot must refuse to steal `live_dictation`, preserve the slot even when
+    //    `DisarmAskSendHotkeyGuard` drops, and leave zero orphaned Ask HUD cards.
+    let live_card_1 = state.upsert_card(HudCard::new(
+        "Dictating",
+        None,
+        "",
+        "voice",
+        HudCardStatus::Streaming,
+    ));
+    let stop_1 = Arc::new(AtomicBool::new(false));
+    *state.live_dictation.lock() = Some(make_live(stop_1.clone(), &live_card_1.id));
+    state.voice_stopping.store(true, Ordering::SeqCst);
+    {
+        let mut guard = crate::dictation::DisarmAskSendHotkeyGuard::new(
+            state.clone(),
+            crate::dictation::VoiceSendSessionSlot::LiveDictation,
+            stop_1.clone(),
+        );
+        let pivoted = crate::dictation::hot_pivot_live_dictation_to_wake_word_ask(
+            &state,
+            &stop_1,
+            &live_card_1.id,
+            &mut guard,
+            Some(fake_win.clone()),
+            "Bugle".to_string(),
+            Some("summarize this".to_string()),
+            false,
+        );
+        assert!(
+            !pivoted,
+            "hot-pivot must abort when voice_stopping is already true"
+        );
+    }
+    // Guard dropped above; live_dictation must STILL be intact for the in-flight stopper.
+    assert!(
+        state
+            .live_dictation
+            .lock()
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, &stop_1)),
+        "live_dictation slot must stay intact for spawn_stop_voice_and_route"
+    );
+    assert!(state.ask_keyword_listener.lock().is_none());
+    assert!(
+        !state.cards.read().iter().any(|c| c.source == "ask-listening"),
+        "aborted hot-pivot must not leave an orphaned Ask HUD card"
+    );
+    assert!(
+        state.cards.read().iter().any(|c| c.id == live_card_1.id),
+        "live dictation card must remain owned by the in-flight stopper"
+    );
+    // Clean up case 1 state.
+    let _ = state.live_dictation.lock().take();
+    state.dismiss_card(&live_card_1.id);
+    state.voice_stopping.store(false, Ordering::SeqCst);
+
+    // 2. Normal atomic handoff (`voice_stopping == false`), followed immediately by
+    //    `spawn_stop_voice_and_route`: `live_dictation` becomes None, `ask_keyword_listener`
+    //    is installed with `wake_word_triggered == true`, old live card is dismissed, and
+    //    `spawn_stop_voice_and_route` synchronously claims `ask_keyword_listener` and dismisses
+    //    its Ask HUD card.
+    let live_card_2 = state.upsert_card(HudCard::new(
+        "Dictating",
+        None,
+        "",
+        "voice",
+        HudCardStatus::Streaming,
+    ));
+    let stop_2 = Arc::new(AtomicBool::new(false));
+    *state.live_dictation.lock() = Some(make_live(stop_2.clone(), &live_card_2.id));
+    {
+        let mut guard = crate::dictation::DisarmAskSendHotkeyGuard::new(
+            state.clone(),
+            crate::dictation::VoiceSendSessionSlot::LiveDictation,
+            stop_2.clone(),
+        );
+        let pivoted = crate::dictation::hot_pivot_live_dictation_to_wake_word_ask(
+            &state,
+            &stop_2,
+            &live_card_2.id,
+            &mut guard,
+            Some(fake_win),
+            "Bugle".to_string(),
+            Some("summarize this".to_string()),
+            false,
+        );
+        assert!(pivoted, "hot-pivot must succeed when idle on LocalWhisper");
+    }
+    assert!(state.live_dictation.lock().is_none());
+    let ask_card_id = {
+        let guard = state.ask_keyword_listener.lock();
+        let listener = guard
+            .as_ref()
+            .expect("ask_keyword_listener must be installed atomically");
+        assert!(listener.wake_word_triggered);
+        listener.card_id.clone()
+    };
+    assert!(
+        !state.cards.read().iter().any(|c| c.id == live_card_2.id),
+        "old live dictation card must be dismissed on successful pivot"
+    );
+    assert!(state.cards.read().iter().any(|c| c.id == ask_card_id));
+
+    crate::dictation::spawn_stop_voice_and_route(state.clone());
+    assert!(
+        state.ask_keyword_listener.lock().is_none(),
+        "spawn_stop_voice_and_route must synchronously take ask_keyword_listener"
+    );
+    // Allow spawned stop task (which sees `!audio.is_recording()`) to drop its DismissCardGuard.
+    for _ in 0..40 {
+        if !state.voice_stopping.load(Ordering::SeqCst)
+            && !state.cards.read().iter().any(|c| c.id == ask_card_id)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(
+        !state.cards.read().iter().any(|c| c.id == ask_card_id),
+        "Ask HUD card must be dismissed when stop runs right after hot-pivot"
+    );
+
+    // 3. Defense-in-depth: AskKeywordListener self-exit (without external stopper) cleans up
+    //    both its slot and its Streaming card via DisarmAskSendHotkeyGuard::drop.
+    let orphan_card = state.upsert_card(HudCard::new(
+        "Ask HUD",
+        None,
+        "",
+        "ask-listening",
+        HudCardStatus::Streaming,
+    ));
+    let orphan_stop = Arc::new(AtomicBool::new(false));
+    *state.ask_keyword_listener.lock() = Some(crate::AskKeywordListenerSession {
+        stop_flag: orphan_stop.clone(),
+        cancel_auto_send_requested: Arc::new(AtomicBool::new(false)),
+        card_id: orphan_card.id.clone(),
+        wake_word_triggered: true,
+        handle: tauri::async_runtime::spawn(async {}),
+    });
+    {
+        let _guard = crate::dictation::DisarmAskSendHotkeyGuard::new(
+            state.clone(),
+            crate::dictation::VoiceSendSessionSlot::AskKeywordListener,
+            orphan_stop,
+        );
+    }
+    assert!(state.ask_keyword_listener.lock().is_none());
+    assert!(
+        !state.cards.read().iter().any(|c| c.id == orphan_card.id),
+        "self-exiting AskKeywordListener guard must dismiss its Streaming card"
+    );
+}

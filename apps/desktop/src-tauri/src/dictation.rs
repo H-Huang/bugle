@@ -6185,12 +6185,19 @@ impl Drop for DisarmAskSendHotkeyGuard {
                     }
                 }
                 VoiceSendSessionSlot::AskKeywordListener => {
-                    let mut guard = self.state.ask_keyword_listener.lock();
-                    if guard
-                        .as_ref()
-                        .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, &self.stop_flag))
-                    {
-                        let _ = guard.take();
+                    let cleared = {
+                        let mut guard = self.state.ask_keyword_listener.lock();
+                        if guard
+                            .as_ref()
+                            .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, &self.stop_flag))
+                        {
+                            guard.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(prev) = cleared {
+                        self.state.dismiss_card(&prev.card_id);
                     }
                 }
             }
@@ -6286,13 +6293,20 @@ pub(crate) struct AskListenerOptions {
     /// True when `seeded_prompt` came from high-accuracy `large-v3-turbo` Pause-Polish so the
     /// initial streaming pass doesn't overwrite it with a lower-accuracy streaming model pass.
     pub seed_is_final_polish: bool,
+    /// When set, atomically transfers ownership out of `state.live_dictation` (matching this
+    /// `stop_flag`) into `state.ask_keyword_listener` under the canonical `(live_dictation,
+    /// ask_keyword_listener)` lock order so `spawn_stop_voice_and_route` can never observe a
+    /// zero-slot gap between the two.
+    pub handoff_from_live_stop_flag: Option<Arc<AtomicBool>>,
 }
 
 /// Atomically hands an active Live Dictation session off to a wake-word Ask HUD session.
-/// If the Ask listener cannot start (e.g. non-LocalWhisper STT), releases the already-taken
-/// session cleanly back to standby instead of leaking the open microphone stream.
+/// If the Ask listener cannot start (e.g. non-LocalWhisper STT), releases the session cleanly
+/// back to standby instead of leaking the open microphone stream. If `spawn_stop_voice_and_route`
+/// is already stopping or claimed `live_dictation`, aborts cleanly without stealing ownership or
+/// leaving an orphaned Ask HUD card.
 #[allow(clippy::too_many_arguments)]
-fn hot_pivot_live_dictation_to_wake_word_ask(
+pub(crate) fn hot_pivot_live_dictation_to_wake_word_ask(
     st: &AppState,
     stop_clone: &Arc<AtomicBool>,
     current_card_id: &str,
@@ -6302,26 +6316,20 @@ fn hot_pivot_live_dictation_to_wake_word_ask(
     seeded_prompt: Option<String>,
     seed_is_final_polish: bool,
 ) -> bool {
-    let took_session = {
-        let mut guard = st.live_dictation.lock();
-        if guard
+    let still_owner = !st.voice_stopping.load(Ordering::SeqCst)
+        && st
+            .live_dictation
+            .lock()
             .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, stop_clone))
-        {
-            guard.take().is_some()
-        } else {
-            false
-        }
-    };
-    if !took_session {
-        // Another stopper (`spawn_stop_voice_and_route`, which takes the slot synchronously) or a
-        // newer voice session already claimed `live_dictation` — do not steal audio or spawn a
-        // zombie Ask listener.
+            .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, stop_clone));
+    if !still_owner {
+        // Another stopper (`spawn_stop_voice_and_route`) is already stopping or claimed
+        // `live_dictation` — preserve the slot for it and exit without spawning a zombie Ask task.
+        disarm_ask_hotkey.preserve_slot_for_handoff();
         stop_clone.store(true, Ordering::Relaxed);
         return false;
     }
     let session_gen = st.voice_session_gen.load(Ordering::SeqCst);
-    st.dismiss_card(current_card_id);
     let pivoted = start_wake_word_ask_session_with_seed(
         st,
         session_gen,
@@ -6329,12 +6337,32 @@ fn hot_pivot_live_dictation_to_wake_word_ask(
         matched_phrase,
         seeded_prompt,
         seed_is_final_polish,
+        Some(stop_clone.clone()),
     );
     stop_clone.store(true, Ordering::Relaxed);
+    disarm_ask_hotkey.preserve_slot_for_handoff();
     if pivoted {
-        disarm_ask_hotkey.preserve_slot_for_handoff();
+        st.dismiss_card(current_card_id);
     } else {
-        crate::always_on_voice::spawn_release_taken_session_to_standby(st.clone(), session_gen);
+        // Only release to standby if no stop is in flight and we still own `live_dictation`
+        // (e.g. non-LocalWhisper STT prevented starting the Ask listener). If a concurrent
+        // `spawn_stop_voice_and_route` won the atomic lock pair, leave ownership with it.
+        let took_for_standby = {
+            let mut guard = st.live_dictation.lock();
+            if !st.voice_stopping.load(Ordering::SeqCst)
+                && guard
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, stop_clone))
+            {
+                guard.take().is_some()
+            } else {
+                false
+            }
+        };
+        if took_for_standby {
+            st.dismiss_card(current_card_id);
+            crate::always_on_voice::spawn_release_taken_session_to_standby(st.clone(), session_gen);
+        }
     }
     pivoted
 }
@@ -6366,7 +6394,15 @@ pub(crate) fn start_wake_word_ask_session(
     captured_win: Option<shared_types::ActiveWindowInfo>,
     matched_phrase: String,
 ) -> bool {
-    start_wake_word_ask_session_with_seed(state, session_gen, captured_win, matched_phrase, None, false)
+    start_wake_word_ask_session_with_seed(
+        state,
+        session_gen,
+        captured_win,
+        matched_phrase,
+        None,
+        false,
+        None,
+    )
 }
 
 pub(crate) fn start_wake_word_ask_session_with_seed(
@@ -6376,6 +6412,7 @@ pub(crate) fn start_wake_word_ask_session_with_seed(
     matched_phrase: String,
     seeded_prompt: Option<String>,
     seed_is_final_polish: bool,
+    handoff_from_live_stop_flag: Option<Arc<AtomicBool>>,
 ) -> bool {
     let started = maybe_start_ask_keyword_listener_with_options(
         state,
@@ -6387,19 +6424,24 @@ pub(crate) fn start_wake_word_ask_session_with_seed(
             wake_phrase_label: Some(matched_phrase.clone()),
             seeded_prompt,
             seed_is_final_polish,
+            handoff_from_live_stop_flag,
         },
     );
     if started {
         crate::work_context::dismiss_reentry_card(state);
-        let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
-            state: VoiceState::Listening,
-            level: 0.0,
-            message: Some(format!(
-                "Ask HUD · Listening (woke on “{}”)",
-                matched_phrase
-            )),
-        });
-        crate::always_on_voice::emit_always_on_voice_status(state);
+        if !state.voice_stopping.load(Ordering::SeqCst)
+            && state.ask_keyword_listener.lock().is_some()
+        {
+            let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
+                state: VoiceState::Listening,
+                level: 0.0,
+                message: Some(format!(
+                    "Ask HUD · Listening (woke on “{}”)",
+                    matched_phrase
+                )),
+            });
+            crate::always_on_voice::emit_always_on_voice_status(state);
+        }
     }
     started
 }
@@ -6444,7 +6486,9 @@ pub(crate) fn maybe_start_ask_keyword_listener_with_options(
     captured_win: Option<shared_types::ActiveWindowInfo>,
     options: AskListenerOptions,
 ) -> bool {
-    abort_ask_keyword_listener(state);
+    if options.handoff_from_live_stop_flag.is_none() {
+        abort_ask_keyword_listener(state);
+    }
 
     let (stt_cfg, hotkeys, primary_model_name, active_target) = {
         let s = state.settings.read();
@@ -6457,7 +6501,10 @@ pub(crate) fn maybe_start_ask_keyword_listener_with_options(
             target,
         )
     };
-    if stt_cfg.provider != SttProviderKind::LocalWhisper {
+    if stt_cfg.provider != SttProviderKind::LocalWhisper
+        || state.voice_stopping.load(Ordering::SeqCst)
+        || state.voice_session_gen.load(Ordering::SeqCst) != session_gen
+    {
         return false;
     }
     state.claim_dictation_priority_burst();
@@ -7187,14 +7234,81 @@ pub(crate) fn maybe_start_ask_keyword_listener_with_options(
         }
     });
 
-    *state.ask_keyword_listener.lock() = Some(AskKeywordListenerSession {
-        stop_flag,
-        cancel_auto_send_requested,
-        card_id,
-        wake_word_triggered: strip_wake_word,
-        handle,
-    });
-    set_ask_send_hotkey_armed(state, true);
+    // Atomically install `ask_keyword_listener` (and clear `live_dictation` when hot-pivoting)
+    // using the canonical lock order `(live_dictation, ask_keyword_listener)` shared with
+    // `spawn_stop_voice_and_route` so a concurrent stop can never observe a zero-slot gap.
+    let prev_ask_to_abort = if let Some(ref live_stop_flag) = options.handoff_from_live_stop_flag {
+        let swap_result = {
+            let mut live_guard = state.live_dictation.lock();
+            let mut ask_guard = state.ask_keyword_listener.lock();
+            if !state.voice_stopping.load(Ordering::SeqCst)
+                && state.voice_session_gen.load(Ordering::SeqCst) == session_gen
+                && live_guard
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, live_stop_flag))
+            {
+                let _ = live_guard.take();
+                Ok(ask_guard.replace(AskKeywordListenerSession {
+                    stop_flag: stop_flag.clone(),
+                    cancel_auto_send_requested,
+                    card_id: card_id.clone(),
+                    wake_word_triggered: strip_wake_word,
+                    handle,
+                }))
+            } else {
+                Err(handle)
+            }
+        };
+        match swap_result {
+            Ok(prev) => prev,
+            Err(aborted_handle) => {
+                stop_flag.store(true, Ordering::Relaxed);
+                aborted_handle.abort();
+                state.dismiss_card(&card_id);
+                return false;
+            }
+        }
+    } else {
+        let install_result = {
+            let mut ask_guard = state.ask_keyword_listener.lock();
+            if !state.voice_stopping.load(Ordering::SeqCst)
+                && state.voice_session_gen.load(Ordering::SeqCst) == session_gen
+            {
+                Ok(ask_guard.replace(AskKeywordListenerSession {
+                    stop_flag: stop_flag.clone(),
+                    cancel_auto_send_requested,
+                    card_id: card_id.clone(),
+                    wake_word_triggered: strip_wake_word,
+                    handle,
+                }))
+            } else {
+                Err(handle)
+            }
+        };
+        match install_result {
+            Ok(prev) => prev,
+            Err(aborted_handle) => {
+                stop_flag.store(true, Ordering::Relaxed);
+                aborted_handle.abort();
+                state.dismiss_card(&card_id);
+                return false;
+            }
+        }
+    };
+    if let Some(prev) = prev_ask_to_abort {
+        prev.stop_flag.store(true, Ordering::Relaxed);
+        prev.handle.abort();
+        state.dismiss_card(&prev.card_id);
+    }
+    if !state.voice_stopping.load(Ordering::SeqCst)
+        && state
+            .ask_keyword_listener
+            .lock()
+            .as_ref()
+            .is_some_and(|l| Arc::ptr_eq(&l.stop_flag, &stop_flag))
+    {
+        set_ask_send_hotkey_armed(state, true);
+    }
     true
 }
 
@@ -8051,7 +8165,14 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
     // Take active voice session slots and signal their abort flags synchronously *before* spawning
     // so concurrent self-handoffs (e.g. wake-word hot-pivot or `DisarmAskSendHotkeyGuard::drop`)
     // cannot race in the async scheduling window and steal or strand the active session.
-    let live_session = state.live_dictation.lock().take();
+    // Lock `live_dictation` before `ask_keyword_listener` (matching the atomic hot-pivot swap) so
+    // `spawn_stop_voice_and_route` always observes either the pre-pivot live session or the
+    // post-pivot wake-word Ask listener, never a zero-slot gap.
+    let (live_session, ask_listener) = {
+        let mut live_guard = state.live_dictation.lock();
+        let mut ask_guard = state.ask_keyword_listener.lock();
+        (live_guard.take(), ask_guard.take())
+    };
     let live_was_ask_mode = live_session
         .as_ref()
         .is_some_and(|s| s.ask_mode_active.load(Ordering::SeqCst));
@@ -8070,7 +8191,6 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
     if let Some(ref pb) = prompt_bar_session {
         pb.stop_flag.store(true, Ordering::Relaxed);
     }
-    let ask_listener = state.ask_keyword_listener.lock().take();
     let was_ask_listener = ask_listener.is_some();
     let was_wake_word_ask = ask_listener
         .as_ref()
