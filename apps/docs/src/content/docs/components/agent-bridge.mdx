@@ -1,6 +1,31 @@
 ---
 title: Agent Bridge
-description: High-level component guide for Bugle's local MCP server, Attention Queue, and extensible tools SDK.
+description: High-level guide to Bugle's local loopback MCP server, multi-agent Attention Queue, scoped authentication, and 3-tier extensibility SDK.
 ---
 
-*Placeholder — Agent Bridge component documentation will be built out here.*
+import { Aside } from "@astrojs/starlight/components";
+
+**TL;DR:** Agent Bridge turns Bugle into a private, local desktop sensory layer for your coding agents — exposing live screen capture, rolling memory, and call transcripts over loopback MCP while unifying multi-agent notifications in one floating Attention Queue.
+
+## Core Capabilities
+
+| Capability | What it provides | Why it matters |
+| --- | --- | --- |
+| **Local MCP Server** | One-click setup for Claude Code, Cursor, Antigravity, Codex, and Orca exposing live screen capture, active window context, Dashcam search, timelines, diarized transcripts, clip saving, and HUD cards. | Gives coding agents fresh desktop eyes and ears without uploading continuous screenshots to third-party services. |
+| **Attention Queue &amp; Auto-Next** | Aggregates approval prompts, failing builds, and finished background runs across parallel agent panes into a compact HUD strip with instant jump-to-pane triage. | Eliminates tab-hunting when running multiple agents simultaneously. |
+| **Scoped Loopback Auth** | Binds strictly to `127.0.0.1` with a dedicated rotatable MCP token isolated from privileged host-control APIs. | Prevents an untrusted agent prompt from tampering with app settings or invoking host-level controls. |
+| **3-Tier Extensibility SDK** | Extend Bugle with declarative JSON manifests (`tool.json` / `adapter.json`), an HTTP + WebSocket event SDK, or native in-process Rust traits. | Add custom transcript lenses, slash actions, or app-specific pane adapters without forking the app. |
+
+## Security &amp; Integrity Guardrails
+
+- **Token Separation:** External MCP clients authenticate with a scoped, owner-only token that is completely separate from internal desktop host-control endpoints and can be rotated live from Settings.
+- **Cryptographic Manifest Pinning:** External JSON tools and adapters that execute commands are pinned by cryptographic hash upon approval — if a file changes silently on disk, Bugle refuses to run it until you explicitly re-approve.
+
+<Aside type="tip">
+  See how Agent Bridge works end-to-end in the [Coding &amp; Development](/bugle/guide/use-cases/coding-and-development/) workflow or try it interactively in the [5-Minute Walkthrough](/bugle/guide/guides/interactive-demo/).
+</Aside>
+
+## Deep-Dive Technical Guides
+
+- [Coding Agent MCP &amp; Extensibility](/bugle/guide/surfaces/mcp-and-extensibility/) — Full MCP tool list, token security model, and JSON manifest reference.
+- [Settings &amp; Security Reference](/bugle/guide/architecture/end-of-turn-and-settings/) — Complete plain-English settings directory and privacy/permission guarantees.

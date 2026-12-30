@@ -1,6 +1,31 @@
 ---
 title: Local AI & HUD
-description: High-level component guide for Bugle's embedded or BYO language models, Ask HUD, and floating overlay surfaces.
+description: High-level guide to Bugle's floating zero-focus-steal HUD, Highlight-to-Explain Anchor Pill, Ask HUD wake word, and swappable local or BYO language models.
 ---
 
-*Placeholder — Local AI & HUD component documentation will be built out here.*
+import { Aside } from "@astrojs/starlight/components";
+
+**TL;DR:** Ask questions about anything on your screen or highlighted in any app without switching windows — powered by a bundled local language model out of the box (or your own provider) with strict secret redaction and prompt-injection isolation.
+
+## Surfaces &amp; Triggers
+
+| Surface | How it activates | Best for |
+| --- | --- | --- |
+| **Highlight-to-Explain Pill** | Select text in any app and click the floating **✨ Explain** pill (or speak into its inline mic). | Unpacking stack traces, unfamiliar code symbols, jargon, or dense docs right beside your cursor |
+| **Ask HUD Wake Word** | Say **`"Bugle"`** (customizable) from any app — even with your cursor inside an editor — to ask a question without typing a single character into your active box. | Hands-free Q&amp;A mid-workflow without touching a hotkey |
+| **Floating HUD &amp; Live Call Lenses** | Open the HUD chat bar or click **Explain / Critique / Reply** on any line in the live Transcript Drawer. | Screen-grounded follow-ups, meeting copilot replies, and conversational settings changes |
+
+## Key Design Principles
+
+- **Zero Focus Stealing:** Floating HUD cards, the Anchor Pill, and the Transcript Drawer run over local IPC so your underlying editor, terminal, or call stays active. Enable **Ghost Mode** to hide overlays during screen shares.
+- **Swappable Model Runtime:** Bugle ships with a verified bundled local model for zero-setup offline answers, and cleanly supports switching to newer local models or bringing your own local server / cloud API key (stored in your OS keychain / owner-only secrets).
+- **Prompt-Injection &amp; Secret Fencing:** Captured webpages, logs, and terminal buffers are untrusted data. Before any prompt reaches a local or cloud LLM, Bugle scrubs detected API keys/tokens and wraps screen text inside explicit untrusted-context fences so page content cannot hijack instructions.
+- **Conversational Settings Assistant:** Ask Bugle in plain English to adjust behavior (for example, turning off timers or adding a custom vocabulary word) with a live preview and one-click Undo.
+
+<Aside type="note">
+  Inside text inputs, a declarative grammar guard keeps normal sentences mentioning your wake word (*"Bugle settings look good"*) as regular dictation while routing direct questions (*"Bugle, why did this fail?"*) cleanly to Ask HUD.
+</Aside>
+
+## Deep-Dive Technical Guide
+
+- [Ask HUD &amp; Anchor Pill](/bugle/guide/surfaces/ask-hud-and-anchor-pill/) — Wake-word hot-pivot rules, Smart Auto-Send, model configuration, and prompt fencing.

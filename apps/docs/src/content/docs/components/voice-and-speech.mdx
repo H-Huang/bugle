@@ -1,6 +1,35 @@
 ---
 title: Voice & Speech
-description: High-level component guide for Bugle's local voice capture, wake gating, streaming speech, and end-of-turn submission.
+description: High-level guide to Bugle's local voice capture, wake gating, streaming speech recognition, text cleanup, and Smart Auto-Submit.
 ---
 
-*Placeholder — Voice & Speech component documentation will be built out here.*
+import { Aside } from "@astrojs/starlight/components";
+
+**TL;DR:** Bugle's Voice &amp; Speech component turns natural speech into clean, submitted text across any app — staying asleep until you speak into a valid input, keeping everything on-device, and letting underlying speech models evolve independently.
+
+## Pipeline Layers
+
+| Layer | Responsibility | Why it matters |
+| --- | --- | --- |
+| **1. Mic &amp; Audio Cleanup** | Captures built-in, Bluetooth, or USB/XLR microphones, hot-swaps devices automatically, filters room rumble, and auto-levels quiet mics. | Releases the OS mic completely when muted so Bluetooth headphones return to full stereo and system mic indicators turn off. |
+| **2. Wake Gates &amp; Voice Lock** | Checks editable cursor focus, pre-leveling near-field proximity, neural speech activity, optional **Owner Voice Lock**, and password/privacy rules before waking transcription. | Keeps idle overhead minimal and prevents coworkers, laptop speakers, or password fields from triggering dictation. |
+| **3. Streaming Speech &amp; Diff** | Runs swappable on-device speech engines with custom vocabulary biasing, prefix-locked live diffing, and deterministic filler/alias cleanup. | Locks confirmed earlier words in place so live typing never triggers jarring runaway backspaces across long prompts. |
+| **4. Turn Detection &amp; Auto-Submit** | Combines on-device **Smart Turn** prosody scoring, **Switch-to-Submit** background delivery, per-app safety tiers, and grammar-guarded spoken keywords. | Lets you speak naturally and walk away without cutting you off mid-thought or misfiring Enter in chat apps and code files. |
+
+## Core Capabilities
+
+- **Swappable Local Speech Engines:** The dictation engine sits behind a modular interface supporting fast English and multilingual on-device recognition, designed to upgrade cleanly as newer local speech models emerge.
+- **Personal Vocabulary &amp; Cleanup:** Deterministic cleanup strips standalone filler words (`um`, `uh`) and applies custom vocabulary / phonetic aliases instantly, reserving optional AI Smart Polish strictly for low-confidence rescues.
+- **Flexible Submission Modes:** Choose **Slow ring + switch** (`timed`) for a calm Smart Turn countdown, or **Switch / keyword only** (`switchOnly`) to eliminate timers completely while keeping **Switch-to-Submit** and spoken `"submit"`.
+
+<Aside type="note">
+  Want to test how Bugle handles quiet mics, nearby coworkers, or quoted `"submit"` phrases? Try the [Interactive Pipeline Simulator](/bugle/guide/architecture/voice-pipeline/).
+</Aside>
+
+## Deep-Dive Technical Guides
+
+- [Mic &amp; Audio Cleanup](/bugle/guide/architecture/capture-and-dsp/) — Device hot-swap, Bluetooth recovery, noise floor tracking, and leveling.
+- [Wake Gates &amp; Voice Lock](/bugle/guide/architecture/wake-gates-and-voice-lock/) — Multi-layer wake funnel, speaker verification, and privacy blocks.
+- [Speech, Diff &amp; Polish](/bugle/guide/architecture/streaming-stt-and-text/) — Streaming transcription, prefix-locked diffing, and cleanup rules.
+- [Turn Detection &amp; Auto-Submit](/bugle/guide/guides/auto-submit-and-keywords/) — Smart Turn, Switch-to-Submit, app safety tiers, and guarded keywords.
+- [Environments &amp; Mic Recipes](/bugle/guide/guides/environments-and-mics/) — Ready-to-use presets for quiet desks, open offices, earbuds, and USB/XLR mics.

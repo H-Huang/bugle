@@ -26,6 +26,7 @@ export default defineConfig({
       customCss: ["./src/styles/custom.css"],
       components: {
         SocialIcons: "./src/components/SocialIcons.astro",
+        ThemeSelect: "./src/components/ThemeSelect.astro",
       },
       social: [
         {
@@ -79,7 +80,17 @@ export default defineConfig({
         },
         {
           label: "Use Cases",
-          items: [{ label: "Overview", slug: "use-cases" }],
+          items: [
+            { label: "Overview", slug: "use-cases" },
+            {
+              label: "Coding & Development",
+              slug: "use-cases/coding-and-development",
+            },
+            {
+              label: "Meeting Transcriber",
+              slug: "use-cases/meeting-transcriber",
+            },
+          ],
         },
         {
           label: "Components",

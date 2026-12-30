@@ -1,0 +1,48 @@
+---
+title: Meeting Transcriber
+description: Bot-free local call recording and live transcription with automatic speaker labels, Live Call Copilot lenses, and private searchable history.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+**TL;DR:** Transcribe Zoom, Google Meet, Microsoft Teams, Slack huddles, or pairing calls completely on-device — with automatic **Me** vs. remote speaker labels, one-click copilot actions, and **no meeting bot** joining your call.
+
+## 1. Bot-Free Dual-Stream Recording
+
+Open the **Transcript Drawer** whenever a call starts (or trigger recording directly from the HUD):
+
+- **Separate Mic &amp; System Channels:** Bugle captures your microphone and your computer's call output independently, so your own voice is always cleanly labeled **Me** and never mixed up with remote participants.
+- **On-Device Speaker Labels:** Remote voices are clustered locally into distinct speaker labels (`Speaker 1`, `Speaker 2`, …) so you can follow multi-person discussions at a glance.
+- **Automatic Dictation Pause:** While call recording is active, Always-On Voice Type pauses automatically so normal meeting conversation never accidentally types into Slack, docs, or an IDE.
+
+## 2. Live Call Copilot (Click-to-Act Lenses)
+
+Because the transcript stays anchored in a non-focus-stealing floating drawer, you can act on what was just said without losing your place in the call:
+
+| Lens | What it does | When to use it |
+| --- | --- | --- |
+| **Explain** | Unpacks an unfamiliar acronym, architecture term, or codebase reference using the surrounding transcript | Someone references a system or metric mid-meeting |
+| **Critique** | Spots open risks, missing edge cases, or unstated assumptions in a proposal | Design reviews, sprint planning, or architecture discussions |
+| **Reply** | Drafts a concise, grounded response based on the last few minutes of discussion | Answering a direct question quickly while multitasking |
+
+<Aside type="tip">
+  **Sharing your screen on the call?** Enable **Ghost Mode** so Bugle's floating HUD and Transcript Drawer stay visible to you while hidden from screen-share and capture streams.
+</Aside>
+
+## 3. Search, Clips &amp; Follow-Up Handoffs
+
+- **Instant Local Search:** Every recorded call is indexed locally so you can search past decisions, dates, or action items across the week in milliseconds.
+- **Retroactive Clips:** Save a timestamped audio + screen clip around a key demo or bug walkthrough with one click.
+- **Feed Directly Into Your Coding Agent:** After a pairing session or design review, ask your coding agent over local MCP to pull the relevant transcript window and draft tickets, docs, or a PR checklist.
+
+## 4. Privacy &amp; Consent Guardrails
+
+- **No Cloud Bots or Third-Party Uploads:** Nothing joins your calendar or video call as an external participant, and passive/call recording is hard-blocked from cloud speech uploads even if you opt into a cloud provider for active dictation.
+- **Owner-Only Local Storage:** Transcripts, audio clips, and search indexes live strictly on your machine with bounded retention and one-click local wipe.
+- **Recording Consent:** Bugle surfaces clear local recording indicators and consent prompts so you stay in control of what is captured.
+
+## Components Used in This Workflow
+
+- [Context &amp; Memory](/bugle/guide/components/context-and-memory/) — Dual-stream audio capture, local speaker diarization, and bounded timeline search.
+- [Local AI &amp; HUD](/bugle/guide/components/local-ai-and-hud/) — Floating Transcript Drawer, Live Call Copilot lenses, and Ghost Mode.
+- [Agent Bridge](/bugle/guide/components/agent-bridge/) — Exposing transcript windows safely to coding agents over local MCP.

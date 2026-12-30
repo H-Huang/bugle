@@ -1,6 +1,32 @@
 ---
 title: Context & Memory
-description: High-level component guide for Bugle's tiered screen context, call transcription, and bounded local memory.
+description: High-level guide to Bugle's lazy tiered screen capture, app-aware target routing, dual-stream call transcription, and bounded local Dashcam memory.
 ---
 
-*Placeholder — Context & Memory component documentation will be built out here.*
+import { Aside } from "@astrojs/starlight/components";
+
+**TL;DR:** Bugle understands what you're looking at and keeps a strictly local, auto-pruned memory of your screens and calls — escalating lazily from cheap idle checks to OS UI trees and local OCR so battery and storage stay low.
+
+## Architecture Layers
+
+| Layer | Responsibility | Why it matters |
+| --- | --- | --- |
+| **Tiered Screen Capture (T0 → T2)** | Checks for window changes first (skips idle frames), reads native OS UI/accessibility text when available, and runs local OCR only for sparse surfaces like terminals or canvas apps. | Delivers rich desktop grounding without continuously burning CPU or taking redundant screenshots. |
+| **App Adapters &amp; Target Router** | Recognizes active apps, browser tabs, terminals, and coding-agent panes, routing speech across 5 modes (External Typing, HUD Chat, Anchor Pill, Ask HUD, Record) without stealing focus. | Keeps your cursor where it belongs and makes background **Switch-to-Submit** land in the exact previous pane. |
+| **Tiered Local Memory (Dashcam)** | Retains recent hot UI moments in RAM, short-lived visual snapshots on disk, and a bounded local full-text search index for multi-day recall + retroactive clips. | Instant local recall of past errors or meetings without letting image snapshots fill up your drive. |
+| **Dual-Stream Call Diarization** | Records your microphone (**Me**) and remote system call audio on separate local channels, clustering remote voices into labeled speakers with no meeting bot. | Guarantees your voice is never mislabeled and works across any call app privately on-device. |
+
+## Built-In Privacy Boundaries
+
+- **Capture-Layer Exclusion:** Password managers, secure login fields, Private/Incognito browser windows, and user-excluded apps are blocked at the OS capture boundary before frames ever reach RAM, OCR, or disk.
+- **Hard Local-Only Egress Lock:** Passive Dashcam and background call transcription are strictly blocked from cloud speech providers — even if you explicitly opt into a cloud provider for active dictation.
+- **Bounded &amp; Wipeable Storage:** Local databases and clips use owner-only permissions, prune automatically against your retention cap, and support one-click deletion.
+
+<Aside type="tip">
+  Pair **Context &amp; Memory** with [Agent Bridge](/bugle/guide/components/agent-bridge/) so coding agents can search recent screen errors and call transcripts locally without uploading screenshots.
+</Aside>
+
+## Deep-Dive Technical Guides
+
+- [Context &amp; Target Routing](/bugle/guide/guides/voice-typing/) — Capture tiers, App Adapters, and non-focus-stealing voice routing.
+- [Record, Diarization &amp; Dashcam](/bugle/guide/surfaces/record-and-dashcam/) — Dual-stream call recording, local speaker labeling, and Dashcam retention controls.

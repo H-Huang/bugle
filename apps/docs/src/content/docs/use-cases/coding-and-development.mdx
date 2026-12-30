@@ -1,0 +1,67 @@
+---
+title: Coding & Development
+description: Hands-free voice prompting for coding agents, background Switch-to-Submit, multi-agent Attention Queue triage, and local MCP desktop context.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+**TL;DR:** Talk directly to your coding agents, terminals, and IDEs without switching windows or pasting screenshots — while keeping every byte of audio, screen context, and code history on your own machine.
+
+## 1. Speak Into Any Agent &amp; Walk Away
+
+With **Focus-Armed Always-On Voice Type**, Bugle wakes only when your cursor is inside a real editable text field (never password boxes) and streams polished text directly into Orca, Claude Code, Cursor, Codex, or your terminal.
+
+When you finish a prompt, you can send it hands-free in three ways:
+
+| Trigger | How it works | Best for |
+| --- | --- | --- |
+| **Smart Auto-Submit** | Smart Turn detects end-of-thought prosody and runs a calm countdown ring before pressing Enter. Keep talking to pause it, or press `Esc` to cancel. | Rapid back-and-forth with an AI coding agent |
+| **Switch-to-Submit** | Finish speaking and immediately click another pane or browser tab — Bugle dispatches Enter to the **previous** pane in the background. | Multitasking across multiple workspaces ("Fire &amp; Walk Away") |
+| **Spoken Keyword** | End with **`"submit"`**, **`"send"`**, or **`"send it"`** — Bugle strips the trailing command and presses Enter while ignoring literal technical phrases like *"click to submit"*. | Explicit control in terminals or chat apps |
+
+### Built-In App Safety Tiers
+
+Bugle applies per-app safety policies so hands-free submission never misfires where it shouldn't:
+
+- **AI Agent Surfaces** *(Orca, Claude, Cursor, Codex, ChatGPT, etc.)* — Full Smart Auto-Submit ring, Switch-to-Submit, and spoken keywords.
+- **Chat &amp; Terminals** *(Slack, Discord, Messages, Terminal, GitHub)* — Spoken keywords or manual `⌥↩` only (never a passive timer).
+- **Code Editors &amp; Docs** — Manual Enter only.
+
+<Aside type="tip">
+  **Prefer zero countdown timers?** Set **Auto-Submit Mode** to **Switch / keyword only** (`switchOnly`) in **Settings → Voice**. Passive timers disappear while **Switch-to-Submit** and spoken `"submit"` keep working.
+</Aside>
+
+## 2. Triage Parallel Agents With Attention Queue
+
+Running two or three background coding agents at once usually means hunting through tabs to see which one needs a permission approval or hit a test failure.
+
+- **Unified Triage Strip:** Agents push approval requests, build errors, and completed runs into Bugle's floating **Attention Queue** without stealing focus from what you're currently doing.
+- **Auto-Next Jump:** Click an item (or hit **Auto-Next**) to jump directly to that waiting pane, reply by voice, and move straight to the next task.
+
+## 3. Give Agents Private Desktop Eyes &amp; Ears (Local MCP)
+
+Stop screenshotting browser errors or copying stack traces into chat. Bugle exposes a local **Model Context Protocol (MCP)** bridge bound strictly to `127.0.0.1` so coding agents can query your live workspace on demand:
+
+- **Live Screen &amp; Window Context:** Take a fresh, non-focus-stealing capture of the window you're inspecting right now.
+- **Dashcam Error Recall:** Ask *"Fix that 401 auth error I hit in Chrome ten minutes ago"* — the agent searches your local rolling memory index and pulls the exact error text.
+- **Meeting-to-PR Handoff:** Pull recent diarized call notes (*"Turn Alex's retention feedback from our call into a PR checklist"*) without leaving your editor.
+
+## 4. Instant Explanations Without Breaking Flow
+
+- **Highlight-to-Explain:** Select any unfamiliar compiler error, regex, flag, or doc paragraph in any app and click the floating **✨ Explain** pill for an instant grounded explanation right beside your cursor.
+- **Ask HUD Wake Word:** Say **`"Bugle, why is this test flaking?"`** from any app — even with your cursor inside an editor — and Bugle routes the question to a floating HUD card with zero characters typed into your code.
+
+## Useful Shortcuts While Coding
+
+| Shortcut | Action |
+| --- | --- |
+| `⌥Space` | Mute / unmute Always-On *(or Push-to-Talk if Always-On is off)* |
+| `⌥↩` | Submit the current dictated prompt immediately |
+| `Esc` | Cancel an active Smart Auto-Submit countdown |
+
+## Components Used in This Workflow
+
+- [Voice &amp; Speech](/bugle/guide/components/voice-and-speech/) — Audio cleanup, wake gating, streaming speech, and Smart Turn auto-submit.
+- [Agent Bridge](/bugle/guide/components/agent-bridge/) — Local MCP tools, Attention Queue, and custom app adapters.
+- [Context &amp; Memory](/bugle/guide/components/context-and-memory/) — Tiered screen capture, pane routing, and Dashcam recall.
+- [Local AI &amp; HUD](/bugle/guide/components/local-ai-and-hud/) — Floating Ask HUD and Highlight-to-Explain overlays.
