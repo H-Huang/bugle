@@ -933,7 +933,14 @@ pub fn build_deterministic_thread_card(
     reason: &str,
     now_ms: i64,
 ) -> ThreadCatchupCard {
-    let clean_observed = truncate_clean(observed_title, MAX_TITLE_CHARS);
+    let observed_title = shared_types::redact::redact_secrets_and_pii(observed_title);
+    let last_assistant_message =
+        shared_types::redact::redact_secrets_and_pii(last_assistant_message);
+    let reason = shared_types::redact::redact_secrets_and_pii(reason);
+    let context_key = context_key
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii);
+    let clean_observed = truncate_clean(&observed_title, MAX_TITLE_CHARS);
     let cleaned_lines: Vec<String> = last_assistant_message
         .lines()
         .map(|l| {
@@ -957,7 +964,7 @@ pub fn build_deterministic_thread_card(
         .cloned()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            let fallback = truncate_clean(last_assistant_message, MAX_LINE_CHARS);
+            let fallback = truncate_clean(&last_assistant_message, MAX_LINE_CHARS);
             if fallback.is_empty() {
                 format!("{display_source} finished its latest turn.")
             } else {
@@ -1089,6 +1096,19 @@ pub(crate) fn upsert_thread_catchup_card(
     conn: &Connection,
     mut card: ThreadCatchupCard,
 ) -> Result<ThreadCatchupCard> {
+    card.initial_title = shared_types::redact::redact_secrets_and_pii(&card.initial_title);
+    card.observed_title = shared_types::redact::redact_secrets_and_pii(&card.observed_title);
+    card.live_title = shared_types::redact::redact_secrets_and_pii(&card.live_title);
+    card.what_happened = shared_types::redact::redact_secrets_and_pii(&card.what_happened);
+    card.next_step = shared_types::redact::redact_secrets_and_pii(&card.next_step);
+    card.last_auto_renamed_title = card
+        .last_auto_renamed_title
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii);
+    card.previous_title_before_rename = card
+        .previous_title_before_rename
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii);
     if let Some(existing) = get_thread_catchup_card(conn, &card.thread_key)? {
         card.initial_title = existing.initial_title.clone();
         if card.last_auto_renamed_title.is_none() {
@@ -1580,5 +1600,37 @@ mod tests {
             !should_auto_rename_thread(&after_revert, t0 + 3 * AUTO_RENAME_COOLDOWN_MS),
             "reverted thread must remain locked forever"
         );
+    }
+
+    #[test]
+    fn thread_catchup_cards_redact_secrets_and_pii_before_persisting() {
+        let conn = test_conn();
+        let dummy_key = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+        let dummy_ssn = "123-45-6789";
+        let card = build_deterministic_thread_card(
+            "orca:term_99",
+            Some(format!("orca:wt|key={dummy_key}")),
+            "orca",
+            "Orca · demo",
+            &format!("Rotate {dummy_key}"),
+            &format!("Updated config for SSN {dummy_ssn} with {dummy_key}.\nShould I deploy {dummy_key}?"),
+            &format!("Waiting on {dummy_key}"),
+            1_770_000_000_000,
+        );
+        let saved = upsert_thread_catchup_card(&conn, card).unwrap();
+        let loaded = get_thread_catchup_card(&conn, "orca:term_99")
+            .unwrap()
+            .unwrap();
+        for field in [
+            loaded.observed_title.as_str(),
+            loaded.live_title.as_str(),
+            loaded.what_happened.as_str(),
+            loaded.next_step.as_str(),
+            loaded.context_key.as_deref().unwrap_or(""),
+            saved.what_happened.as_str(),
+        ] {
+            assert!(!field.contains(dummy_key), "secret leaked into: {field}");
+            assert!(!field.contains(dummy_ssn), "SSN leaked into: {field}");
+        }
     }
 }

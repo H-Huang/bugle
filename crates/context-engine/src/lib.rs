@@ -386,6 +386,16 @@ pub fn collect_context_snapshot_with_trigger(
     if let Some(url) = win_ctx.info.url.as_deref() {
         win_ctx.info.url = Some(shared_types::redact::redact_url(url));
     }
+    if let Some(label) = win_ctx.info.context_label.as_deref() {
+        win_ctx.info.context_label = Some(shared_types::redact::redact_secrets_and_pii(label));
+    }
+    if let Some(key) = win_ctx.info.context_key.as_deref() {
+        win_ctx.info.context_key = Some(shared_types::redact::redact_secrets_and_pii(key));
+    }
+    if let Some(focused) = win_ctx.info.focused_element_label.as_deref() {
+        win_ctx.info.focused_element_label =
+            Some(shared_types::redact::redact_secrets_and_pii(focused));
+    }
     if let Some(ax) = win_ctx.ax_text.as_deref() {
         win_ctx.ax_text = Some(shared_types::redact::redact_secrets_and_pii(ax));
     }

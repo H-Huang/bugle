@@ -463,9 +463,28 @@ fn seal_detail_in_db(
 /// - **Silence fallback**: >10m gap on unlabeled audio seals the old session and starts fresh.
 pub fn ingest_transcript_segment(
     conn: &Connection,
-    segment: TranscriptSegment,
+    mut segment: TranscriptSegment,
     ctx: &TranscriptSessionContext,
 ) -> rusqlite::Result<TranscriptSessionIngestOutcome> {
+    // Scrub secrets/PII from both transcript text and source metadata before persisting to
+    // SQLite or replacing the live in-memory transcript ring.
+    segment.text = shared_types::redact::redact_secrets_and_pii(&segment.text);
+    let scrubbed_ctx = TranscriptSessionContext {
+        source_key: ctx
+            .source_key
+            .as_deref()
+            .map(shared_types::redact::redact_secrets_and_pii),
+        source_label: ctx
+            .source_label
+            .as_deref()
+            .map(shared_types::redact::redact_secrets_and_pii),
+        source_url: ctx.source_url.as_deref().map(shared_types::redact::redact_url),
+        context_label: ctx
+            .context_label
+            .as_deref()
+            .map(shared_types::redact::redact_secrets_and_pii),
+    };
+    let ctx = &scrubbed_ctx;
     let now_ms = segment.timestamp.timestamp_millis();
     let incoming_key = ctx
         .source_key
@@ -757,14 +776,19 @@ pub fn list_sessions(
     let q = query.map(str::trim).filter(|s| !s.is_empty());
 
     if let Some(needle) = q {
-        let like = format!("%{}%", needle.to_ascii_lowercase());
+        let escaped = needle
+            .to_ascii_lowercase()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let like = format!("%{escaped}%");
         let sql = format!(
             "SELECT {SELECT_SUMMARY_COLS} FROM transcript_sessions
-             WHERE LOWER(title) LIKE ?1
-                OR LOWER(COALESCE(context_label, '')) LIKE ?1
-                OR LOWER(speakers_json) LIKE ?1
-                OR LOWER(preview_text) LIKE ?1
-                OR LOWER(segments_json) LIKE ?1
+             WHERE LOWER(title) LIKE ?1 ESCAPE '\\'
+                OR LOWER(COALESCE(context_label, '')) LIKE ?1 ESCAPE '\\'
+                OR LOWER(speakers_json) LIKE ?1 ESCAPE '\\'
+                OR LOWER(preview_text) LIKE ?1 ESCAPE '\\'
+                OR LOWER(segments_json) LIKE ?1 ESCAPE '\\'
              ORDER BY is_active DESC, ended_at_ms DESC
              LIMIT ?2"
         );
@@ -800,7 +824,8 @@ pub fn rename_session(
     session_id: &str,
     new_title: &str,
 ) -> Result<TranscriptSessionSummary, String> {
-    let clean = truncate_chars(new_title, 120);
+    let scrubbed = shared_types::redact::redact_secrets_and_pii(new_title);
+    let clean = truncate_chars(&scrubbed, 120);
     if clean.is_empty() {
         return Err("Session title cannot be empty".to_string());
     }
@@ -909,9 +934,22 @@ pub fn merge_sessions(
     }
     recompute_detail_stats(&mut a);
 
-    upsert_detail(conn, &a).map_err(|e| format!("Failed to save merged session: {e}"))?;
-    conn.execute("DELETE FROM transcript_sessions WHERE id = ?1", params![removed_id])
-        .map_err(|e| format!("Failed to remove merged session: {e}"))?;
+    conn.execute_batch("SAVEPOINT merge_transcript_sessions;")
+        .map_err(|e| format!("Failed to start merge transaction: {e}"))?;
+    let merge_res: Result<(), String> = (|| {
+        upsert_detail(conn, &a).map_err(|e| format!("Failed to save merged session: {e}"))?;
+        conn.execute("DELETE FROM transcript_sessions WHERE id = ?1", params![removed_id])
+            .map_err(|e| format!("Failed to remove merged session: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = merge_res {
+        let _ = conn.execute_batch(
+            "ROLLBACK TO SAVEPOINT merge_transcript_sessions; RELEASE SAVEPOINT merge_transcript_sessions;",
+        );
+        return Err(err);
+    }
+    conn.execute_batch("RELEASE SAVEPOINT merge_transcript_sessions;")
+        .map_err(|e| format!("Failed to commit merge transaction: {e}"))?;
 
     Ok((a, removed_md))
 }
@@ -939,13 +977,29 @@ pub fn sync_session_extras(
 ) -> Option<TranscriptSessionDetail> {
     let mut detail = get_session_detail(conn, session_id)?;
     if !flagged.is_empty() {
-        detail.flagged_excerpts = flagged;
+        detail.flagged_excerpts = flagged
+            .into_iter()
+            .map(|mut f| {
+                f.text = shared_types::redact::redact_secrets_and_pii(&f.text);
+                f.speaker_label = shared_types::redact::redact_secrets_and_pii(&f.speaker_label);
+                f
+            })
+            .collect();
     }
     if !page_contexts.is_empty() {
-        detail.page_contexts = page_contexts;
+        detail.page_contexts = page_contexts
+            .into_iter()
+            .map(|mut p| {
+                p.window_title = shared_types::redact::redact_secrets_and_pii(&p.window_title);
+                p.url = p.url.as_deref().map(shared_types::redact::redact_url);
+                p.text = shared_types::redact::redact_secrets_and_pii(&p.text);
+                p
+            })
+            .collect();
     }
     if let Some(title) = title_override.map(str::trim).filter(|s| !s.is_empty()) {
-        detail.summary.title = truncate_chars(title, 120);
+        let scrubbed = shared_types::redact::redact_secrets_and_pii(title);
+        detail.summary.title = truncate_chars(&scrubbed, 120);
     }
     recompute_detail_stats(&mut detail);
     let _ = upsert_detail(conn, &detail);
@@ -1443,5 +1497,95 @@ mod tests {
         let after_byte_cap = list_sessions(&conn, 10, None);
         assert_eq!(after_byte_cap.len(), 1);
         assert!(after_byte_cap[0].is_active);
+    }
+
+    #[test]
+    fn redacts_secrets_and_escapes_like_wildcards_in_transcript_sessions() {
+        let conn = test_db();
+        let t0 = 1_750_000_000_000_i64;
+        let dummy_key = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+        let ctx = TranscriptSessionContext {
+            source_key: Some("meeting:meet.example.com:room_1".into()),
+            source_label: Some(format!("Sync with user@example.com {dummy_key}")),
+            source_url: Some(format!(
+                "https://meet.example.com/room?token={dummy_key}&tab=notes"
+            )),
+            context_label: Some(format!("Chrome — {dummy_key}")),
+        };
+        let outcome = ingest_transcript_segment(
+            &conn,
+            seg_at(t0, &format!("Rotate {dummy_key} for 50% target_rate"), TranscriptSpeaker::User),
+            &ctx,
+        )
+        .unwrap();
+        let id = outcome.active_session.id.clone();
+
+        assert!(!outcome.active_session.title.contains(dummy_key));
+        assert!(!outcome.active_session.preview_text.contains(dummy_key));
+        assert!(
+            !outcome
+                .active_session
+                .source_url
+                .as_deref()
+                .unwrap_or("")
+                .contains(dummy_key)
+        );
+        assert!(
+            !outcome
+                .active_session
+                .context_label
+                .as_deref()
+                .unwrap_or("")
+                .contains(dummy_key)
+        );
+
+        let synced = sync_session_extras(
+            &conn,
+            &id,
+            vec![TranscriptSessionFlag {
+                is_phrase: false,
+                timestamp_ms: Some(t0),
+                speaker_label: "user@example.com".into(),
+                text: format!("Flagged {dummy_key}"),
+            }],
+            vec![TranscriptSessionPageContext {
+                captured_at: Some("2026-12-28T10:00:00Z".into()),
+                app_name: "Chrome".into(),
+                window_title: format!("Docs {dummy_key}"),
+                url: Some(format!("https://docs.example.com/page?api_key={dummy_key}")),
+                text: format!("Body {dummy_key}"),
+            }],
+            Some(&format!("Review {dummy_key}")),
+        )
+        .unwrap();
+        assert!(!synced.summary.title.contains(dummy_key));
+        assert!(!synced.flagged_excerpts[0].text.contains(dummy_key));
+        assert!(!synced.page_contexts[0].window_title.contains(dummy_key));
+        assert!(!synced.page_contexts[0].text.contains(dummy_key));
+        assert!(
+            !synced.page_contexts[0]
+                .url
+                .as_deref()
+                .unwrap_or("")
+                .contains(dummy_key)
+        );
+
+        let renamed = rename_session(&conn, &id, &format!("Notes {dummy_key}")).unwrap();
+        assert!(!renamed.title.contains(dummy_key));
+
+        // LIKE wildcard escaping: literal `%` and `_` must not match unrelated sessions.
+        ingest_transcript_segment(
+            &conn,
+            seg_at(t0 + 20 * 60 * 1000, "Plain status update without wildcards", TranscriptSpeaker::User),
+            &yt_ctx("plain1", "Plain Status"),
+        )
+        .unwrap();
+        let pct_hits = list_sessions(&conn, 10, Some("50%"));
+        assert_eq!(pct_hits.len(), 1);
+        assert_eq!(pct_hits[0].id, id);
+        let underscore_hits = list_sessions(&conn, 10, Some("target_rate"));
+        assert_eq!(underscore_hits.len(), 1);
+        assert_eq!(underscore_hits[0].id, id);
+        assert!(list_sessions(&conn, 10, Some("50_")).is_empty());
     }
 }

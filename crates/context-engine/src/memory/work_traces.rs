@@ -354,6 +354,25 @@ fn parse_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkEventRow> {
     })
 }
 
+fn redact_json_strings(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => {
+            *s = shared_types::redact::redact_secrets_and_pii(s);
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                redact_json_strings(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                redact_json_strings(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Appends a work event, automatically attaching it to the active `work_episode` or opening a
 /// new episode on idle gap (>5m) or workspace project switch. Returns the assigned `episode_id`.
 pub(crate) fn record_work_event(
@@ -371,13 +390,13 @@ pub(crate) fn record_work_event(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(shared_types::redact::redact_secrets_and_pii);
     let context_label = input
         .context_label
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(shared_types::redact::redact_secrets_and_pii);
     let trigger_action = input
         .trigger_action
         .as_deref()
@@ -386,8 +405,9 @@ pub(crate) fn record_work_event(
         .map(str::to_string);
     let url_domain = extract_url_domain(input.url.as_deref());
     let url_path = extract_scrubbed_url_path(input.url.as_deref());
-    let inferred_project = infer_workspace_project(input);
-    let summary = clip_summary(&input.summary);
+    let inferred_project = infer_workspace_project(input)
+        .map(|p| shared_types::redact::redact_secrets_and_pii(&p));
+    let summary = clip_summary(&shared_types::redact::redact_secrets_and_pii(&input.summary));
     let is_meta_attachment = matches!(input.kind.as_str(), "friction" | "flag");
 
     let latest_ep: Option<WorkEpisodeRow> = conn
@@ -564,8 +584,10 @@ pub(crate) fn record_work_event(
     };
 
     let event_id = format!("ev-{}", Uuid::new_v4().simple());
+    let mut scrubbed_metadata = input.metadata.clone();
+    redact_json_strings(&mut scrubbed_metadata);
     let metadata_json =
-        serde_json::to_string(&input.metadata).unwrap_or_else(|_| "{}".to_string());
+        serde_json::to_string(&scrubbed_metadata).unwrap_or_else(|_| "{}".to_string());
     conn.execute(
         "INSERT INTO work_events (
             id, episode_id, seq, ts_ms, kind, source, app_name, window_title,
@@ -807,7 +829,12 @@ pub(crate) fn record_attention_events(
             AttentionPriority::Ready => "ready",
             AttentionPriority::Info => "info",
         };
+        let title = shared_types::redact::redact_secrets_and_pii(&entry.title);
         let preview = clip_summary(&shared_types::redact::redact_secrets_and_pii(&entry.preview));
+        let detail = entry
+            .detail
+            .as_deref()
+            .map(shared_types::redact::redact_secrets_and_pii);
         stmt.execute(params![
             id,
             entry.ts.timestamp_millis(),
@@ -817,9 +844,9 @@ pub(crate) fn record_attention_events(
             entry.source_label,
             priority_str,
             entry.reason,
-            entry.title,
+            title,
             preview,
-            entry.detail,
+            detail,
         ])?;
         inserted += 1;
     }

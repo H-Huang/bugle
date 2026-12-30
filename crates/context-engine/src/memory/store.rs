@@ -342,6 +342,25 @@ impl ContextStore {
     }
 
     pub fn push_snapshot(&self, mut snapshot: ContextSnapshot) -> PathBuf {
+        // Defense-in-depth: scrub granular window metadata before persisting to SQLite/JSON/RAM.
+        if !snapshot.window.window_title.is_empty() {
+            snapshot.window.window_title =
+                shared_types::redact::redact_secrets_and_pii(&snapshot.window.window_title);
+        }
+        if let Some(url) = snapshot.window.url.as_deref() {
+            snapshot.window.url = Some(shared_types::redact::redact_url(url));
+        }
+        if let Some(label) = snapshot.window.context_label.as_deref() {
+            snapshot.window.context_label =
+                Some(shared_types::redact::redact_secrets_and_pii(label));
+        }
+        if let Some(key) = snapshot.window.context_key.as_deref() {
+            snapshot.window.context_key = Some(shared_types::redact::redact_secrets_and_pii(key));
+        }
+        if let Some(focused) = snapshot.window.focused_element_label.as_deref() {
+            snapshot.window.focused_element_label =
+                Some(shared_types::redact::redact_secrets_and_pii(focused));
+        }
         // Persist to SQLite WAL + FTS5 (excluding bulky base64 thumbnail & redacted content)
         // Temporarily detach `screenshot_thumb_base64` instead of cloning the full snapshot.
         let saved_thumb = snapshot.screenshot_thumb_base64.take();
@@ -4683,6 +4702,205 @@ mod tests {
         assert!(!orphan_path.exists());
         assert!(keep_path.exists());
         assert!(latest_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_tables_and_trace_export_redact_secrets_pii_and_url_domain_ips() {
+        use super::super::dev_telemetry::{DevFlagRow, DevFrictionSignalRow, DevUtteranceRow};
+        use super::super::trace_export::TraceExportOptions;
+        use super::super::work_traces::WorkEventInput;
+        use shared_types::{AttentionHistoryEntry, AttentionPriority};
+
+        let dir = std::env::temp_dir().join(format!("hud-redact-store-{}", Uuid::new_v4()));
+        let store = ContextStore::open_persistent(
+            dir.join("memory.db"),
+            dir.join("frames"),
+            dir.join("latest.json"),
+        )
+        .expect("open store");
+        let dummy_key = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+        let now_ms = Utc::now().timestamp_millis();
+
+        // 1. Snapshot metadata scrubbing (context_label, context_key, focused_element_label)
+        store.push_snapshot(ContextSnapshot {
+            id: Uuid::new_v4(),
+            timestamp: Utc::now(),
+            window: ActiveWindowInfo {
+                app_name: "Orca".into(),
+                window_title: format!("Terminal {dummy_key}"),
+                url: Some(format!("https://api.example.com/v1?token={dummy_key}")),
+                context_label: Some(format!("repo · {dummy_key}")),
+                context_key: Some(format!("key:{dummy_key}")),
+                focused_element_label: Some(format!("input user@example.com {dummy_key}")),
+                ..Default::default()
+            },
+            ax_text: None,
+            ocr_text: None,
+            combined_text: String::new(),
+            image_hash: None,
+            screenshot_path: None,
+            screenshot_thumb_base64: None,
+            screenshot_mime: None,
+            screenshot_width: None,
+            screenshot_height: None,
+            recent_transcripts: Vec::new(),
+            redacted: false,
+            redaction_reason: None,
+            watcher_summary: None,
+        });
+        let snap = store.latest_snapshot().unwrap();
+        assert!(!snap.window.window_title.contains(dummy_key));
+        assert!(!snap.window.url.as_deref().unwrap_or("").contains(dummy_key));
+        assert!(!snap.window.context_label.as_deref().unwrap_or("").contains(dummy_key));
+        assert!(!snap.window.context_key.as_deref().unwrap_or("").contains(dummy_key));
+        assert!(!snap.window.focused_element_label.as_deref().unwrap_or("").contains(dummy_key));
+
+        // 2. Work events, attention events & trace export (including IPv4 url_domain)
+        let ep_id = store
+            .record_work_event(&WorkEventInput {
+                ts_ms: now_ms,
+                kind: "dictation".into(),
+                source: "live_dictation".into(),
+                app_name: "Orca".into(),
+                window_title: Some(format!("Title {dummy_key}")),
+                context_label: Some(format!("Ctx {dummy_key}")),
+                url: Some("http://192.168.10.42:8080/admin".into()),
+                workspace_project: Some(format!("proj-{dummy_key}")),
+                trigger_action: None,
+                summary: format!("Export {dummy_key} for user@example.com"),
+                ref_table: None,
+                ref_id: None,
+                metadata: serde_json::json!({"nested": {"secret": dummy_key}}),
+            })
+            .expect("record work event");
+        let detail = store.get_work_episode_detail(&ep_id).unwrap().unwrap();
+        let ev = &detail.events[0];
+        assert!(!ev.summary.contains(dummy_key));
+        assert!(!ev.window_title.as_deref().unwrap_or("").contains(dummy_key));
+        assert!(!ev.context_label.as_deref().unwrap_or("").contains(dummy_key));
+        assert!(!ev.metadata.to_string().contains(dummy_key));
+
+        store
+            .update_work_episode_share_state(&ep_id, "approved", Some("usr_test"))
+            .unwrap();
+        let preview = store
+            .preview_approved_trace_export(
+                Some("usr_test"),
+                true,
+                &TraceExportOptions {
+                    include_dictation_text: true,
+                    scrub_pii_and_paths: true,
+                },
+            )
+            .unwrap();
+        let line = preview.sample_jsonl_line.unwrap();
+        assert!(!line.contains("192.168.10.42"), "IPv4 url_domain must be scrubbed: {line}");
+        assert!(!line.contains(dummy_key));
+
+        store
+            .record_attention_events(&[AttentionHistoryEntry {
+                ts: Utc::now(),
+                action: "created".into(),
+                item_id: "att-1".into(),
+                dedupe_key: "k-1".into(),
+                source_label: "Orca".into(),
+                priority: AttentionPriority::Ready,
+                reason: "done".into(),
+                title: format!("Attention {dummy_key}"),
+                preview: format!("Preview {dummy_key}"),
+                detail: Some(format!("Detail user@example.com {dummy_key}")),
+            }])
+            .unwrap();
+        let att = store.list_attention_events(5).unwrap();
+        assert!(!att[0].title.contains(dummy_key));
+        assert!(!att[0].preview.contains(dummy_key));
+        assert!(!att[0].detail.as_deref().unwrap_or("").contains(dummy_key));
+
+        // 3. Dev telemetry tables (utterances, friction signals, flags)
+        store
+            .record_dev_utterance_row(&DevUtteranceRow {
+                id: "utt-1".into(),
+                ts_ms: now_ms,
+                source: "live_dictation".into(),
+                app_name: "Orca".into(),
+                context_label: Some(format!("ctx {dummy_key}")),
+                model: "whisper".into(),
+                raw_transcript: format!("raw {dummy_key}"),
+                typed_text: Some(format!("typed {dummy_key}")),
+                final_text: format!("final {dummy_key}"),
+                vad_threshold: 0.01,
+                raw_rms: None,
+                processed_rms: None,
+                audio_secs: 2.0,
+                dropped_words: vec![dummy_key.into()],
+                anomalies: vec![],
+                clip_dir: None,
+                git_head: None,
+            })
+            .unwrap();
+        let utts = store.list_dev_utterances(None, 5).unwrap();
+        assert!(!utts[0].raw_transcript.contains(dummy_key));
+        assert!(!utts[0].typed_text.as_deref().unwrap_or("").contains(dummy_key));
+        assert!(!utts[0].final_text.contains(dummy_key));
+        assert!(!utts[0].dropped_words[0].contains(dummy_key));
+
+        store
+            .record_dev_friction_signal_row(&DevFrictionSignalRow {
+                id: "fric-1".into(),
+                ts_ms: now_ms,
+                trigger: "auto_heavy_backspace".into(),
+                utterance_id: Some("utt-1".into()),
+                app_name: "Orca".into(),
+                context_label: Some(format!("ctx {dummy_key}")),
+                source: Some("live_dictation".into()),
+                typed_text: format!("typed {dummy_key}"),
+                typed_chars: 40,
+                delay_ms: 500,
+                backspaces: 10,
+                word_deletes: 0,
+                undos: 0,
+                stt_model: "whisper".into(),
+                vad_threshold: 0.01,
+                raw_rms: None,
+                processed_rms: None,
+                audio_secs: 2.0,
+                signal_dir: None,
+                note: Some(format!("note {dummy_key}")),
+                git_head: None,
+                status: "open".into(),
+            })
+            .unwrap();
+        let frics = store.list_dev_friction_signals(None, None, 5).unwrap();
+        assert!(!frics[0].typed_text.contains(dummy_key));
+        assert!(!frics[0].note.as_deref().unwrap_or("").contains(dummy_key));
+
+        store
+            .record_dev_flag_row(&DevFlagRow {
+                id: "flag-1".into(),
+                ts_ms: now_ms,
+                trigger: "hotkey".into(),
+                app_name: Some("Orca".into()),
+                context_label: Some(format!("ctx {dummy_key}")),
+                card_id: None,
+                typed_text: Some(format!("typed {dummy_key}")),
+                corrected_text: Some(format!("fixed {dummy_key}")),
+                note: Some(format!("note {dummy_key}")),
+                stt_model: "whisper".into(),
+                vad_threshold: 0.01,
+                raw_rms: None,
+                processed_rms: None,
+                audio_secs: 2.0,
+                flag_dir: "/tmp/flag".into(),
+                git_head: None,
+                status: "open".into(),
+            })
+            .unwrap();
+        let flags = store.list_dev_flags(None, 5).unwrap();
+        assert!(!flags[0].typed_text.as_deref().unwrap_or("").contains(dummy_key));
+        assert!(!flags[0].corrected_text.as_deref().unwrap_or("").contains(dummy_key));
+        assert!(!flags[0].note.as_deref().unwrap_or("").contains(dummy_key));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

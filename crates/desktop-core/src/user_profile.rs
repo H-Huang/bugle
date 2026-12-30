@@ -679,15 +679,20 @@ fn read_tail_lines(path: &Path, max_bytes: u64) -> Vec<String> {
     if skip_first_partial {
         let _ = file.seek(SeekFrom::Start(len - max_bytes));
     }
-    let mut buf = String::new();
-    if file.read_to_string(&mut buf).is_err() {
+    let mut raw = Vec::new();
+    if file.read_to_end(&mut raw).is_err() {
         return Vec::new();
     }
-    let mut lines = buf.lines();
-    if skip_first_partial {
-        let _ = lines.next();
-    }
-    lines
+    let slice = if skip_first_partial {
+        match raw.iter().position(|&b| b == b'\n') {
+            Some(pos) => &raw[pos + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        &raw[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(ToString::to_string)
@@ -1618,6 +1623,33 @@ mod tests {
                 .unwrap()
                 .active
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tail_lines_survives_seek_landing_mid_multibyte_utf8_character() {
+        let dir = temp_data_dir();
+        let path = dir.join("activity-log.jsonl");
+        // Leading line contains multi-byte UTF-8 glyphs (`·` = 2 bytes, `●` = 3 bytes, `🚀` = 4 bytes)
+        // followed by valid ASCII/UTF-8 tail lines.
+        let line1 = "prefix ● 🚀 · multi-byte header line\n";
+        let line2 = "{\"app\":\"Orca\",\"title\":\"Second line\"}\n";
+        let line3 = "{\"app\":\"Chrome\",\"title\":\"Third line · OK\"}\n";
+        let content = format!("{line1}{line2}{line3}");
+        fs::write(&path, &content).unwrap();
+
+        // Seek to every single byte offset inside line1 (guaranteed to split multi-byte UTF-8 sequences).
+        let tail_len = (line2.len() + line3.len()) as u64;
+        for extra in 2..(line1.len() as u64) {
+            let max_bytes = tail_len + extra;
+            let lines = read_tail_lines(&path, max_bytes);
+            assert_eq!(
+                lines,
+                vec![line2.trim().to_string(), line3.trim().to_string()],
+                "failed for max_bytes={max_bytes}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

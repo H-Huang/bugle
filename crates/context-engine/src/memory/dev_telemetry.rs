@@ -366,8 +366,23 @@ pub(crate) fn insert_dev_utterance(
     conn: &Connection,
     row: &DevUtteranceRow,
 ) -> rusqlite::Result<()> {
+    let scrubbed_context = row
+        .context_label
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_raw = shared_types::redact::redact_secrets_and_pii(&row.raw_transcript);
+    let scrubbed_typed = row
+        .typed_text
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_final = shared_types::redact::redact_secrets_and_pii(&row.final_text);
+    let scrubbed_dropped: Vec<String> = row
+        .dropped_words
+        .iter()
+        .map(|w| shared_types::redact::redact_secrets_and_pii(w))
+        .collect();
     let dropped_json =
-        serde_json::to_string(&row.dropped_words).unwrap_or_else(|_| "[]".to_string());
+        serde_json::to_string(&scrubbed_dropped).unwrap_or_else(|_| "[]".to_string());
     let anomalies_json = serde_json::to_string(&row.anomalies).unwrap_or_else(|_| "[]".to_string());
     conn.execute(
         "INSERT OR REPLACE INTO dev_utterances (
@@ -381,11 +396,11 @@ pub(crate) fn insert_dev_utterance(
             row.ts_ms,
             row.source,
             row.app_name,
-            row.context_label,
+            scrubbed_context,
             row.model,
-            row.raw_transcript,
-            row.typed_text,
-            row.final_text,
+            scrubbed_raw,
+            scrubbed_typed,
+            scrubbed_final,
             f64::from(row.vad_threshold),
             row.raw_rms.map(f64::from),
             row.processed_rms.map(f64::from),
@@ -408,6 +423,15 @@ pub(crate) fn insert_dev_friction_signal(
     } else {
         row.status.as_str()
     };
+    let scrubbed_context = row
+        .context_label
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii);
+    let scrubbed_typed = shared_types::redact::redact_secrets_and_pii(&row.typed_text);
+    let scrubbed_note = row
+        .note
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii);
     conn.execute(
         "INSERT OR REPLACE INTO dev_friction_signals (
             id, ts_ms, trigger, utterance_id, app_name, context_label, source,
@@ -426,9 +450,9 @@ pub(crate) fn insert_dev_friction_signal(
             row.trigger,
             row.utterance_id,
             row.app_name,
-            row.context_label,
+            scrubbed_context,
             row.source,
-            row.typed_text,
+            scrubbed_typed,
             i64::from(row.typed_chars),
             row.delay_ms as i64,
             i64::from(row.backspaces),
@@ -440,7 +464,7 @@ pub(crate) fn insert_dev_friction_signal(
             row.processed_rms.map(f64::from),
             f64::from(row.audio_secs),
             row.signal_dir,
-            row.note,
+            scrubbed_note,
             row.git_head,
             status,
         ],
@@ -454,6 +478,10 @@ pub(crate) fn insert_dev_flag(conn: &Connection, row: &DevFlagRow) -> rusqlite::
     } else {
         row.status.as_str()
     };
+    let scrubbed_context = row
+        .context_label
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii);
     let scrubbed_typed = row
         .typed_text
         .as_deref()
@@ -481,7 +509,7 @@ pub(crate) fn insert_dev_flag(conn: &Connection, row: &DevFlagRow) -> rusqlite::
             row.ts_ms,
             row.trigger,
             row.app_name,
-            row.context_label,
+            scrubbed_context,
             row.card_id,
             scrubbed_typed,
             scrubbed_corrected,

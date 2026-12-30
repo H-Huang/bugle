@@ -320,6 +320,22 @@ fn build_scrubbed_records_from_details(
                         ev.context_label = Some(clean);
                     }
                 }
+                if let Some(ref url_domain) = ev.url_domain {
+                    let (clean, hits) = scrub_trace_text(url_domain);
+                    if hits > 0 {
+                        total_redactions += hits;
+                        if samples.len() < MAX_REDACTION_SAMPLES {
+                            samples.push(TraceRedactionSample {
+                                episode_id: detail.episode.id.clone(),
+                                event_seq: Some(ev.seq),
+                                field: "event.urlDomain".to_string(),
+                                before: clip_preview(url_domain),
+                                after: clip_preview(&clean),
+                            });
+                        }
+                        ev.url_domain = Some(clean);
+                    }
+                }
                 if let Some(ref url_path) = ev.url_path {
                     let (clean, hits) = scrub_trace_text(url_path);
                     if hits > 0 {
