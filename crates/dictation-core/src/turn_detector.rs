@@ -2068,6 +2068,163 @@ fn is_complete_adverbial_before(clause: &[String]) -> bool {
     true
 }
 
+fn is_valid_base_verb_predecessor(prev: &str, last: &str) -> bool {
+    if !is_dangling_func_word(prev) {
+        return true;
+    }
+    match last {
+        "have" | "do" => matches!(
+            prev,
+            "can"
+                | "could"
+                | "would"
+                | "should"
+                | "will"
+                | "may"
+                | "might"
+                | "must"
+                | "do"
+                | "does"
+                | "did"
+                | "to"
+                | "not"
+                | "just"
+        ),
+        "be" => matches!(
+            prev,
+            "can"
+                | "could"
+                | "would"
+                | "should"
+                | "will"
+                | "may"
+                | "might"
+                | "must"
+                | "to"
+                | "not"
+                | "just"
+        ),
+        "has" | "had" | "does" | "did" => prev == "just",
+        _ => false,
+    }
+}
+
+/// Checks that a nominal wh-clause ending in `[modal/aux/to/not] + [have|do|be]` has an explicit
+/// grammatical subject (or valid bare wh-infinitive `"what to do"` / `"what to have"`), so
+/// complete object/complement wh-clauses (`"what we can have"`, `"what are we going to do?"`,
+/// `"what the options will be"`, `"what are some different tierings that we can have?"`) submit
+/// cleanly while incomplete subject-wh clauses (`"what can have"`, `"which option can have"`,
+/// `"what would be"`, `"what is going to be"`, `"what might not be"`) continue to Hold.
+fn wh_clause_has_explicit_subject_before_aux(
+    final_sentence: &[String],
+    wh_pos: usize,
+    aux_pos: usize,
+    last: &str,
+) -> bool {
+    if aux_pos <= wh_pos || aux_pos >= final_sentence.len() {
+        return false;
+    }
+    let prev = final_sentence[aux_pos].as_str();
+    if !is_valid_base_verb_predecessor(prev, last) {
+        return false;
+    }
+    if !is_dangling_func_word(prev) {
+        return true;
+    }
+    let between = &final_sentence[(wh_pos + 1)..aux_pos];
+    if prev == "to" {
+        if between.is_empty() {
+            return matches!(last, "do" | "have");
+        }
+        if matches!(
+            between[0].as_str(),
+            "is" | "are" | "was" | "were" | "seems" | "appears"
+        ) && between.get(1).is_some_and(|w| {
+            matches!(
+                w.as_str(),
+                "going"
+                    | "supposed"
+                    | "about"
+                    | "likely"
+                    | "able"
+                    | "meant"
+                    | "expected"
+                    | "trying"
+                    | "bound"
+            )
+        }) {
+            return false;
+        }
+        return between
+            .iter()
+            .any(|w| is_relative_subject_starter(w.as_str()) || is_determiner(w.as_str()));
+    }
+    if between.is_empty() {
+        return false;
+    }
+    if prev == "not" && between.len() < 2 {
+        return false;
+    }
+    between
+        .iter()
+        .any(|w| is_relative_subject_starter(w.as_str()) || is_determiner(w.as_str()))
+}
+
+fn is_valid_relative_clause_opener(final_sentence: &[String], rel_pos: usize) -> bool {
+    if rel_pos == 0 || rel_pos >= final_sentence.len() {
+        return false;
+    }
+    if final_sentence[rel_pos] == "that" {
+        let ant_head = final_sentence[rel_pos - 1].as_str();
+        let nominalized_by_det = rel_pos >= 2
+            && is_determiner(final_sentence[rel_pos - 2].as_str())
+            && !matches!(ant_head, "so" | "now" | "such" | "except");
+        nominalized_by_det || !is_non_antecedent_word(ant_head)
+    } else {
+        true
+    }
+}
+
+fn is_active_object_relative_body(rel_body: &[String]) -> bool {
+    match rel_body.first().map(|s| s.as_str()) {
+        Some(f) => is_relative_subject_starter(f) || is_determiner(f),
+        None => false,
+    }
+}
+
+fn is_clause_initial_preposition_prefix(prefix: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < prefix.len() && i < 2 && DISCOURSE_PREFIXES.contains(&prefix[i].as_str()) {
+        i += 1;
+    }
+    let Some(first) = prefix.get(i).map(|s| s.as_str()) else {
+        return false;
+    };
+    matches!(
+        first,
+        "in" | "on"
+            | "at"
+            | "for"
+            | "with"
+            | "from"
+            | "to"
+            | "by"
+            | "of"
+            | "during"
+            | "after"
+            | "before"
+            | "under"
+            | "over"
+            | "into"
+            | "onto"
+            | "around"
+            | "about"
+            | "between"
+            | "through"
+            | "without"
+    )
+}
+
 /// Checks whether a trailing word from `AMBIGUOUS_TRAILING_WORDS` forms a genuinely complete
 /// English clause ending (embedded/direct wh-clause stranding, phrasal verb particle, preference
 /// predicate, or elliptical pro-form).
@@ -2186,7 +2343,17 @@ fn is_valid_ambiguous_ending(
                 let wh_aux_ok = is_nominal_wh
                     || (wh_word == "where" && is_copula)
                     || (is_copula && span <= 5);
-                if wh_aux_ok && !is_dangling_func_word(prev) {
+                if wh_aux_ok
+                    && (!is_dangling_func_word(prev)
+                        || (is_nominal_wh
+                            && matches!(last, "have" | "do" | "be")
+                            && wh_clause_has_explicit_subject_before_aux(
+                                final_sentence,
+                                wh_pos,
+                                n - 2,
+                                last,
+                            )))
+                {
                     return true;
                 }
             }
@@ -2218,17 +2385,7 @@ fn is_valid_ambiguous_ending(
         {
             let span = n - rel_pos;
             let rel_body = &final_sentence[(rel_pos + 1)..(n - 1)];
-            let valid_relativizer = if rel_pos == 0 {
-                false
-            } else if final_sentence[rel_pos] == "that" {
-                let ant_head = final_sentence[rel_pos - 1].as_str();
-                let nominalized_by_det = rel_pos >= 2
-                    && is_determiner(final_sentence[rel_pos - 2].as_str())
-                    && !matches!(ant_head, "so" | "now" | "such" | "except");
-                nominalized_by_det || !is_non_antecedent_word(ant_head)
-            } else {
-                true
-            };
+            let valid_relativizer = is_valid_relative_clause_opener(final_sentence, rel_pos);
             if (3..=10).contains(&span)
                 && valid_relativizer
                 && is_object_or_passive_relative_body(rel_body)
@@ -2251,6 +2408,58 @@ fn is_valid_ambiguous_ending(
                 if stranded_ok {
                     return true;
                 }
+            }
+        }
+    }
+
+    // 1b-ii. Explicit object-relative clause ("that"/"which"/"who") closing on transitive
+    //        `have`/`has`/`had` or `do`/`does`/`did`:
+    //        e.g. "...what are some different tierings that we can have?",
+    //        "Show me the options that we have", "List the tasks that we need to do".
+    //        Requires a valid NP antecedent (rejecting complementizers like "I think that we can
+    //        have") and an active subject body (rejecting subject-relatives like "a feature that
+    //        can have").
+    if matches!(last, "have" | "has" | "had" | "do" | "does" | "did") {
+        if let Some(rel_pos) = final_sentence
+            .iter()
+            .rposition(|w| matches!(w.as_str(), "that" | "which" | "who"))
+        {
+            let span = n - rel_pos;
+            let rel_body = &final_sentence[(rel_pos + 1)..(n - 1)];
+            if (3..=10).contains(&span)
+                && is_valid_relative_clause_opener(final_sentence, rel_pos)
+                && is_active_object_relative_body(rel_body)
+                && is_valid_base_verb_predecessor(prev, last)
+            {
+                return true;
+            }
+        }
+    }
+
+    // 1c-ii. Contact (zero-relative) object-relative clause closing on transitive
+    //        `have`/`has`/`had` or `do`/`does`/`did`:
+    //        e.g. "Show me the different tierings we can have", "List the tasks we need to do",
+    //        "Check the tools we have".
+    //        Excludes comma-separated or clause-initial fronted prepositional phrases
+    //        ("In this file we have", "In this file, we can do").
+    if n >= 5 && matches!(last, "have" | "has" | "had" | "do" | "does" | "did") {
+        let min_start = n.saturating_sub(8).max(2);
+        let max_start = n - 2;
+        for rel_start in min_start..=max_start {
+            let tok = final_sentence[rel_start].as_str();
+            if !is_relative_subject_starter(tok) {
+                continue;
+            }
+            if !final_comma_clause.is_empty() && final_comma_clause.len() <= n - rel_start {
+                continue;
+            }
+            if is_clause_initial_preposition_prefix(&final_sentence[..rel_start]) {
+                continue;
+            }
+            if has_contact_relative_antecedent(final_sentence, rel_start)
+                && is_valid_base_verb_predecessor(prev, last)
+            {
+                return true;
             }
         }
     }
@@ -5739,6 +5948,95 @@ mod tests {
                 eval.suppressed_reason,
                 Some("incomplete_clause"),
                 "expected incomplete_clause for `{incomplete}`, got {eval:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wh_and_object_relative_clauses_ending_in_modal_have_do_be_complete_while_incomplete_guards_hold() {
+        let signals = TurnContextSignals {
+            idle_keyboard_secs: 2.0,
+            speech_duration_secs: 8.0,
+            ..Default::default()
+        };
+
+        // 1. Complete nominal wh-clauses and explicit/contact object-relative clauses ending in
+        //    modal/infinitive/auxiliary + `have` / `do` / `be` must score syntactically complete
+        //    (both punctuated and unpunctuated) instead of dropping to 0.42/0.18 and deadlocking.
+        for complete in [
+            "So yeah, let's figure out what are some minimums and then what are some different tierings that we can have?",
+            "So yeah, let's figure out what are some minimums and then what are some different tierings that we can have",
+            "Tell me what we can do",
+            "Tell me what we should do?",
+            "What are we going to do?",
+            "Tell me what to do",
+            "I wonder what it would be",
+            "Tell me what the options will be.",
+            "What is it supposed to be?",
+            "What is the best thing to have?",
+            "What can we not do?",
+            "Show me the different tierings that we can have",
+            "Let's list the options that we have.",
+            "Check the tasks that we need to do",
+            "Show me the different tierings we can have",
+            "List the tasks we need to do",
+            "Check the tools we have",
+        ] {
+            let synth = syntactic_closure_score(complete);
+            assert!(
+                synth >= 0.60,
+                "expected complete syntactic score (>= 0.60) for `{complete}`, got {synth:.2}"
+            );
+            let eval = compute_adaptive_turn_score(Some(0.58), complete, &signals);
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "expected WaitMs for `{complete}` at moderate p_eou=0.58, got {eval:?}"
+            );
+            // Even under low acoustic p_eou, sustained unbroken silence must override cleanly.
+            let low_eou = compute_adaptive_turn_score(Some(0.10), complete, &signals);
+            let overridden = apply_sustained_silence_override(low_eou, 2_700);
+            assert!(
+                matches!(overridden.decision, TurnDecision::WaitMs(_)),
+                "expected sustained-silence WaitMs for `{complete}`, got {overridden:?}"
+            );
+        }
+
+        // 2. Negative guards: subject-wh incomplete clauses, complementizers, fronted PPs,
+        //    bare transitive predicates, and dangling infinitive `to` MUST still Hold.
+        for incomplete in [
+            "We can have",
+            "I should do",
+            "It will be",
+            "What can have",
+            "Which option can have",
+            "What model should have",
+            "What would be",
+            "What will be",
+            "What might not be",
+            "What is going to be",
+            "What if we can have",
+            "How can we have",
+            "Why would we do",
+            "I think that we can have",
+            "Let's make sure that we have",
+            "A feature that can have",
+            "A tiering that has",
+            "In this file we have",
+            "In this file, we can do",
+            "So for this project we should do",
+            "What are some options that we have to",
+            "Let's figure out what we have to",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "incomplete utterance `{incomplete}` must Hold, got {eval:?}"
+            );
+            assert_eq!(
+                apply_sustained_silence_override(eval, 3_500).decision,
+                TurnDecision::Hold,
+                "incomplete utterance `{incomplete}` must NOT be overridden by sustained silence"
             );
         }
     }

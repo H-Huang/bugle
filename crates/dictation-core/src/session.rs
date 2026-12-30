@@ -344,6 +344,38 @@ impl<Target, AmendMeta> AutoSubmitStateMachine<Target, AmendMeta> {
         self.external_countdown_speech_streak = 0;
     }
 
+    /// Updates external transcription watermarks after a streaming STT pass completes.
+    ///
+    /// Keeps `external_last_speech_samples` anchored to actual speech (`engine_last_speech_sample`)
+    /// rather than advancing it to a post-speech silent `sample_count`, so
+    /// [`crate::slice_smart_turn_audio_window`] retains its intended +400ms trailing-silence
+    /// alignment across hold-retries instead of pushing Smart Turn into dead silence.
+    pub fn on_external_transcription_pass(
+        &mut self,
+        sample_count: usize,
+        engine_last_speech_sample: usize,
+        window_start_sample: usize,
+        has_typed_text: bool,
+        now: Instant,
+    ) {
+        self.external_last_transcribed_samples = sample_count;
+        if has_typed_text {
+            if self.external_first_speech_samples.is_none() {
+                self.external_first_speech_samples = Some(window_start_sample);
+            }
+            if engine_last_speech_sample > 0 {
+                self.external_last_speech_samples = self
+                    .external_last_speech_samples
+                    .max(engine_last_speech_sample);
+            } else if self.external_last_speech_samples == 0 {
+                self.external_last_speech_samples = sample_count;
+            }
+            if self.external_last_speech_at.is_none() {
+                self.external_last_speech_at = Some(now);
+            }
+        }
+    }
+
     /// Records manual keyboard/mouse interaction during external dictation. Stashes any active
     /// countdown briefly so a click/Cmd+Tab that triggers a context switch within
     /// [`SWITCH_GESTURE_GRACE_MS`] still completes Switch-to-Submit ("Fire & Walk Away").
@@ -879,5 +911,57 @@ mod tests {
             fsm.poll_hud_focused_external_action(t0 + Duration::from_millis(100)),
             HudFocusedExternalAction::CanReleaseToStandby
         ));
+    }
+
+    #[test]
+    fn post_speech_silent_streaming_pass_does_not_corrupt_smart_turn_speech_end_watermark() {
+        let t0 = Instant::now();
+        let mut fsm: AutoSubmitStateMachine<u32, ()> = AutoSubmitStateMachine::new();
+
+        // Speech ends at sample 548_000 (34.25s).
+        fsm.on_external_speech(548_000, t0);
+        assert_eq!(fsm.external_last_speech_samples, 548_000);
+
+        // A trailing-silence streaming pass runs 850ms later at sample 561_600 while engine's
+        // Silero-verified last speech sample remains 548_000.
+        fsm.on_external_transcription_pass(
+            561_600,
+            548_000,
+            506_944,
+            true,
+            t0 + Duration::from_millis(850),
+        );
+        assert_eq!(fsm.external_last_transcribed_samples, 561_600);
+        assert_eq!(
+            fsm.external_last_speech_samples, 548_000,
+            "silent streaming pass must not advance external_last_speech_samples into dead silence"
+        );
+
+        // Verify Smart Turn audio window remains pinned at speech_end + 400ms across hold-retries
+        // even as silence grows past 2.5 seconds.
+        let base_sample = 506_944usize;
+        let pcm_at_1500ms = vec![0.1f32; 580_000 - base_sample];
+        let pcm_at_3500ms = vec![0.1f32; 612_000 - base_sample];
+        let win_1 = crate::slice_smart_turn_audio_window(
+            &pcm_at_1500ms,
+            base_sample,
+            fsm.external_last_speech_samples,
+        );
+        let win_2 = crate::slice_smart_turn_audio_window(
+            &pcm_at_3500ms,
+            base_sample,
+            fsm.external_last_speech_samples,
+        );
+        let expected_len = (548_000 - base_sample) + crate::SMART_TURN_TRAILING_SILENCE_SAMPLES;
+        assert_eq!(win_1.len(), expected_len);
+        assert_eq!(win_2.len(), expected_len);
+
+        // Cold-start fallback: if speech arrived purely via a seeded pass before any speech tick
+        // and engine_last_speech_sample is still 0, fall back to sample_count once so Smart Turn
+        // can still evaluate.
+        let mut cold_fsm: AutoSubmitStateMachine<u32, ()> = AutoSubmitStateMachine::new();
+        cold_fsm.on_external_transcription_pass(16_000, 0, 0, true, t0);
+        assert_eq!(cold_fsm.external_last_speech_samples, 16_000);
+        assert_eq!(cold_fsm.external_first_speech_samples, Some(0));
     }
 }

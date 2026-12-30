@@ -4980,20 +4980,13 @@ pub(crate) fn maybe_start_live_dictation(
                     if !current_dictates_to_app {
                         auto_fsm.ask_last_transcribed_samples = sample_count;
                     } else {
-                        auto_fsm.external_last_transcribed_samples = sample_count;
-                        if !engine.typed_text.trim().is_empty() {
-                            if auto_fsm.external_first_speech_samples.is_none() {
-                                auto_fsm.external_first_speech_samples =
-                                    Some(engine.window_start_sample);
-                            }
-                            auto_fsm.external_last_speech_samples = auto_fsm
-                                .external_last_speech_samples
-                                .max(engine.last_speech_sample)
-                                .max(sample_count);
-                            if auto_fsm.external_last_speech_at.is_none() {
-                                auto_fsm.external_last_speech_at = Some(std::time::Instant::now());
-                            }
-                        }
+                        auto_fsm.on_external_transcription_pass(
+                            sample_count,
+                            engine.last_speech_sample,
+                            engine.window_start_sample,
+                            !engine.typed_text.trim().is_empty(),
+                            std::time::Instant::now(),
+                        );
                     }
                     post_pass_hud_preview = Some(hud_preview);
                 } else {
