@@ -81,7 +81,6 @@ export default defineConfig({
         {
           label: "Use Cases",
           items: [
-            { label: "Overview", slug: "use-cases" },
             {
               label: "Coding & Development",
               slug: "use-cases/coding-and-development",
