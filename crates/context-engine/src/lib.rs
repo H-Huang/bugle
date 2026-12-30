@@ -255,9 +255,9 @@ pub fn collect_context_snapshot_with_trigger(
 ) -> Result<CollectionResult> {
     let tick_start = std::time::Instant::now();
     let need_url_for_privacy = !privacy.blocked_url_patterns.is_empty() || privacy.pause_on_incognito;
-    if perception::is_secure_event_input_enabled() {
+    if inspector.is_secure_event_input_enabled() {
         let inspect_start = std::time::Instant::now();
-        let info = perception::inspect_focused_window_basic();
+        let info = inspector.inspect_focused_window_basic();
         let inspect_ms = inspect_start.elapsed().as_secs_f64() * 1000.0;
         let app_name = info.app_name.clone();
         let mut snap = ContextSnapshot::redacted(
@@ -776,6 +776,52 @@ mod tests {
         assert!(
             !inspector.ax_dumped.load(Ordering::SeqCst),
             "AX tree dump must be skipped when PrivacyGuard blocks the app"
+        );
+    }
+
+    #[test]
+    fn secure_event_input_redacts_without_ax_dump_or_capture() {
+        struct SecureInputInspector;
+        impl WindowInspector for SecureInputInspector {
+            fn is_secure_event_input_enabled(&self) -> bool {
+                true
+            }
+
+            fn inspect_focused_window_basic(&self) -> ActiveWindowInfo {
+                ActiveWindowInfo {
+                    app_name: "Terminal".to_string(),
+                    window_title: "sudo".to_string(),
+                    ..Default::default()
+                }
+            }
+
+            fn inspect_active_window(&self) -> Result<WindowContext> {
+                panic!("AX inspection must not run while Secure Event Input is active");
+            }
+        }
+
+        let privacy = PrivacyConfig::default();
+        let store = ContextStore::default();
+        let detector = ChangeDetector::default();
+
+        let res = collect_context_snapshot(
+            &SecureInputInspector,
+            &PanicCapturer,
+            &NoopOcr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            true,
+        )
+        .expect("collect secure-input redacted snapshot");
+
+        assert!(res.snapshot.redacted);
+        assert!(res.frame.is_none());
+        assert_eq!(res.perf_tick.outcome, "redacted");
+        assert_eq!(
+            res.snapshot.redaction_reason.as_deref(),
+            Some("Secure Event Input active (password or protected input)")
         );
     }
 

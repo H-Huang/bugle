@@ -12,6 +12,19 @@ pub struct WindowContext {
 pub trait WindowInspector: Send + Sync {
     fn inspect_active_window(&self) -> Result<WindowContext>;
 
+    /// Returns true when the OS reports Secure Event Input (password field, sudo prompt,
+    /// lock screen). Production inspectors query the OS; test mocks default to `false` so
+    /// unit tests remain hermetic when run on a locked workstation.
+    fn is_secure_event_input_enabled(&self) -> bool {
+        false
+    }
+
+    /// Lightweight metadata lookup used when Secure Event Input is active so we can record
+    /// a redacted snapshot without touching the Accessibility tree.
+    fn inspect_focused_window_basic(&self) -> ActiveWindowInfo {
+        ActiveWindowInfo::default()
+    }
+
     /// Inspects the active window while evaluating `is_blocked(&info)` BEFORE expensive
     /// Accessibility tree traversal so private/blocked apps (1Password, Keychain, Incognito)
     /// never have their UI text dumped.
@@ -1213,6 +1226,14 @@ fn enrich_window_with_ax_and_url(
 }
 
 impl WindowInspector for DefaultWindowInspector {
+    fn is_secure_event_input_enabled(&self) -> bool {
+        crate::is_secure_event_input_enabled()
+    }
+
+    fn inspect_focused_window_basic(&self) -> ActiveWindowInfo {
+        inspect_focused_window_basic()
+    }
+
     fn inspect_active_window(&self) -> Result<WindowContext> {
         let (info, window_id) = inspect_focused_window_basic_with_id();
         Ok(enrich_window_with_ax_and_url(info, window_id))
