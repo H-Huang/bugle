@@ -183,6 +183,12 @@ pub(crate) fn shutdown_cleanup(state: &AppState) {
     }
     let _ = state.audio.configure_vad(false, 0.025);
     let _ = state.audio.configure_dev_ring(false);
+    if let Some(sess) = hud_devtools::crash_recorder::current_crash_session() {
+        let _ = state
+            .store
+            .mark_dev_session_clean_exit(&sess.session_id, chrono::Utc::now().timestamp_millis());
+    }
+    hud_devtools::crash_recorder::end_crash_recorder_session();
     {
         let mut rt = state.anchor_pill.lock();
         if let Some(h) = rt.dwell_task.take() {

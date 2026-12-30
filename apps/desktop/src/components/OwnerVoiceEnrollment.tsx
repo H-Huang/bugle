@@ -414,7 +414,8 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
       >
         <span className="font-medium text-slate-200">Local Biometric Notice:</span>{" "}
         Creates a 192-D speaker voiceprint stored strictly on your device (
-        <code className="text-slate-300">voiceprints.json</code>) and never uploaded.
+        <code className="text-slate-300">voiceprints.json</code>) and never synced or uploaded —
+        even if you enable optional cloud features.
         Delete anytime here or in <strong className="text-slate-300">Settings → My Data</strong>.
         {showPromptBox && (
           <label className="mt-1 flex cursor-pointer items-center gap-1.5 text-slate-300">

@@ -3877,6 +3877,78 @@ pub(crate) async fn revert_thread_auto_rename(
     crate::work_context::revert_thread_auto_rename(state.inner(), &thread_key).await
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FrontendCrashReportResult {
+    pub id: String,
+    pub signature: String,
+    pub bundle_dir: String,
+    pub issue_markdown: String,
+}
+
+#[tauri::command]
+pub(crate) async fn report_frontend_crash(
+    state: State<'_, AppState>,
+    kind: String,
+    message: String,
+    stack: Option<String>,
+    component_stack: Option<String>,
+    location: Option<String>,
+) -> Result<FrontendCrashReportResult, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || -> Result<FrontendCrashReportResult, String> {
+        let manifest = hud_devtools::crash_recorder::record_frontend_crash_bundle(
+            hud_devtools::crash_recorder::FrontendCrashInput {
+                kind,
+                message,
+                stack,
+                component_stack,
+                location,
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+            },
+        )
+        .map_err(|e| format!("failed to write frontend crash bundle: {e}"))?;
+
+        let _ = store.insert_dev_crash(&context_engine::DevCrashRow {
+            id: manifest.id.clone(),
+            ts_ms: manifest.ts_ms,
+            kind: manifest.kind.clone(),
+            signature: manifest.signature.clone(),
+            message: manifest.message.clone(),
+            location: manifest.location.clone(),
+            thread: manifest.thread.clone(),
+            app_version: manifest.app_version.clone(),
+            git_head: manifest.git_head.clone(),
+            os: manifest.os.clone(),
+            session_id: manifest.session_id.clone(),
+            bundle_dir: manifest.bundle_dir.clone(),
+            os_crash_path: manifest.os_crash_path.clone(),
+            status: "open".to_string(),
+        });
+
+        let issue_markdown = std::fs::read_to_string(
+            std::path::Path::new(&manifest.bundle_dir).join("github-issue.md"),
+        )
+        .unwrap_or_default();
+
+        tracing::error!(
+            crash_id = %manifest.id,
+            signature = %manifest.signature,
+            bundle_dir = %manifest.bundle_dir,
+            "captured frontend crash in local Crash Flight Recorder"
+        );
+
+        Ok(FrontendCrashReportResult {
+            id: manifest.id,
+            signature: manifest.signature,
+            bundle_dir: manifest.bundle_dir,
+            issue_markdown,
+        })
+    })
+    .await
+    .map_err(|e| format!("frontend crash worker error: {e}"))?
+}
+
 #[cfg(test)]
 mod resource_usage_tests {
     use super::*;

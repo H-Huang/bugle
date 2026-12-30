@@ -34,13 +34,14 @@ pub use antigravity::{
 pub use builtin_manifests::builtin_adapter_manifests;
 pub use enricher::AdapterRegistryEnricher;
 pub use orca::{
-    activate_orca_worktree, build_orca_rename_args, classify_orca_terminal_tail,
-    classify_orca_terminal_tail as classify_agent_output, current_cached_orca_pane_target,
-    list_orca_agents, list_orca_terminals, parse_orca_agent_list, read_orca_terminal_tail,
-    rename_orca_agent_thread, resolve_active_orca_terminal_info, resolve_orca_terminal_info,
-    send_enter_to_orca_pane, switch_to_orca_terminal, text_asks_blocking_question,
-    wait_for_orca_terminal_idle, OrcaAgentSession, OrcaContextEnricher, OrcaTerminalAdapter,
-    OrcaTerminalInfo, OrcaWaitOutcome,
+    activate_orca_worktree, build_orca_bot_chat_focus_args, build_orca_rename_args,
+    classify_orca_terminal_tail, classify_orca_terminal_tail as classify_agent_output,
+    current_cached_orca_pane_target, focus_orca_bot_chat, list_orca_agents, list_orca_bot_names,
+    list_orca_terminals, match_orca_bot_name, parse_orca_agent_list, parse_orca_bot_list,
+    read_orca_terminal_tail, rename_orca_agent_thread, resolve_active_orca_terminal_info,
+    resolve_orca_terminal_info, send_enter_to_orca_pane, switch_to_orca_terminal,
+    text_asks_blocking_question, wait_for_orca_terminal_idle, OrcaAgentSession,
+    OrcaContextEnricher, OrcaTerminalAdapter, OrcaTerminalInfo, OrcaWaitOutcome,
 };
 pub use process_hook::{
     run_process_hook_async, run_process_hook_blocking, ProcessExecConfig, ProcessHookRequest,

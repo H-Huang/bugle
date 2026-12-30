@@ -1783,6 +1783,276 @@ pub async fn activate_orca_worktree(worktree_id: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Parses `orca bot list --json` output into trimmed bot display names.
+pub fn parse_orca_bot_list(raw: &str) -> Result<Vec<String>> {
+    let val: serde_json::Value = serde_json::from_str(raw)?;
+    let arr = val
+        .get("result")
+        .and_then(|r| r.get("bots"))
+        .and_then(|b| b.as_array())
+        .ok_or_else(|| anyhow!("orca bot list missing result.bots"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(name) = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(name))
+            {
+                out.push(name.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Returns the matching Orca bot display name for a session (checking `workspace`, then `title`).
+pub fn match_orca_bot_name<'a>(
+    session: &OrcaAgentSession,
+    bot_names: &'a [String],
+) -> Option<&'a str> {
+    let candidates = [session.workspace.as_deref(), session.title.as_deref()];
+    for candidate in candidates.into_iter().flatten() {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(found) = bot_names.iter().find(|b| b.eq_ignore_ascii_case(trimmed)) {
+            return Some(found.as_str());
+        }
+    }
+    None
+}
+
+/// Cached lookup of configured Orca bot display names (`orca bot list --json`, 60s TTL).
+pub async fn list_orca_bot_names() -> Vec<String> {
+    const BOT_LIST_TTL: Duration = Duration::from_secs(60);
+    static BOT_CACHE: OnceLock<parking_lot::Mutex<(Option<Instant>, Vec<String>)>> =
+        OnceLock::new();
+    let mutex = BOT_CACHE.get_or_init(|| parking_lot::Mutex::new((None, Vec::new())));
+
+    {
+        let guard = mutex.lock();
+        if let Some(last) = guard.0 {
+            if last.elapsed() < BOT_LIST_TTL {
+                return guard.1.clone();
+            }
+        }
+    }
+
+    let Some(bin) = find_orca_bin() else {
+        return Vec::new();
+    };
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["bot", "list", "--json"]);
+    let fetched = match run_cmd_with_timeout(cmd, Duration::from_secs(5), "`orca bot list`").await {
+        Ok(output) if output.status.success() => {
+            let raw = String::from_utf8_lossy(&output.stdout);
+            parse_orca_bot_list(&raw).ok()
+        }
+        _ => None,
+    };
+
+    let mut guard = mutex.lock();
+    if let Some(names) = fetched {
+        guard.0 = Some(Instant::now());
+        guard.1 = names.clone();
+        names
+    } else {
+        // Avoid hot-looping if `orca bot list` fails on an older Orca CLI; keep prior list.
+        guard.0 = Some(Instant::now());
+        guard.1.clone()
+    }
+}
+
+/// Builds the CLI arguments for focusing an Orca bot chat (`orca bot chats open ... --focus --json`).
+pub fn build_orca_bot_chat_focus_args(orca_session_id: &str, bot_name: &str) -> Option<Vec<String>> {
+    let sid = orca_session_id.trim();
+    let bot = bot_name.trim();
+    if sid.is_empty() || bot.is_empty() {
+        return None;
+    }
+    let chat_arg = if sid.starts_with("chat:") {
+        sid.to_string()
+    } else {
+        format!("chat:{sid}")
+    };
+    Some(vec![
+        "bot".to_string(),
+        "chats".to_string(),
+        "open".to_string(),
+        chat_arg,
+        "--bot".to_string(),
+        bot.to_string(),
+        "--focus".to_string(),
+        "--json".to_string(),
+    ])
+}
+
+/// Parses `orca bot chats --bot <name> --json` and returns the bot's best workspace entry chat ID
+/// (preferring an open `home: true` chat, then any open chat).
+pub fn parse_orca_bot_home_chat_id(raw: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let chats = val.pointer("/result/chats")?.as_array()?;
+    let extract_id = |item: &serde_json::Value| {
+        item.get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let is_closed = |item: &serde_json::Value| {
+        item.get("closed").and_then(|v| v.as_bool()) == Some(true)
+    };
+    let is_home = |item: &serde_json::Value| {
+        item.get("home").and_then(|v| v.as_bool()) == Some(true)
+    };
+
+    chats
+        .iter()
+        .find(|c| is_home(c) && !is_closed(c))
+        .and_then(extract_id)
+        .or_else(|| chats.iter().find(|c| !is_closed(c)).and_then(extract_id))
+        .or_else(|| chats.iter().find(|c| is_home(c)).and_then(extract_id))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrcaBotFocusOutcome {
+    /// Target chat tab was opened and focused in Orca.
+    Focused,
+    /// Bot exists, but this session ID is an ad-hoc chat tab not registered under `orca bot chats`
+    /// (caller can fall back to opening the bot's home chat to focus the workspace).
+    ChatNotManagedByBot,
+    /// Target is not a known Orca bot or Orca declined navigation.
+    NotABotOrUnnavigable,
+}
+
+/// Parses `orca bot chats open --focus --json` stdout/stderr into a structured outcome.
+pub fn parse_orca_bot_chat_focus_outcome(
+    stdout: &str,
+    stderr: &str,
+    exit_ok: bool,
+) -> Result<OrcaBotFocusOutcome> {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout) {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            if val
+                .pointer("/result/focus/navigated")
+                .and_then(|v| v.as_bool())
+                == Some(false)
+            {
+                return Ok(OrcaBotFocusOutcome::NotABotOrUnnavigable);
+            }
+            return Ok(OrcaBotFocusOutcome::Focused);
+        }
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            let code = val
+                .pointer("/error/code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let message = val
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown Orca error");
+            let msg_lower = message.to_ascii_lowercase();
+            if msg_lower.contains("has no chat") {
+                return Ok(OrcaBotFocusOutcome::ChatNotManagedByBot);
+            }
+            if code.eq_ignore_ascii_case("invalid_argument")
+                || code.eq_ignore_ascii_case("not_found")
+                || msg_lower.contains("no bot named")
+                || msg_lower.contains("not found")
+            {
+                return Ok(OrcaBotFocusOutcome::NotABotOrUnnavigable);
+            }
+            return Err(anyhow!("orca bot chats open failed: {message}"));
+        }
+    }
+    if !exit_ok {
+        let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+        if combined.contains("has no chat") {
+            return Ok(OrcaBotFocusOutcome::ChatNotManagedByBot);
+        }
+        if combined.contains("no bot named") || combined.contains("not found") {
+            return Ok(OrcaBotFocusOutcome::NotABotOrUnnavigable);
+        }
+        let detail = stderr.trim();
+        return Err(anyhow!(
+            "orca bot chats open failed: {}",
+            if detail.is_empty() {
+                stdout.trim()
+            } else {
+                detail
+            }
+        ));
+    }
+    Ok(OrcaBotFocusOutcome::Focused)
+}
+
+async fn run_orca_bot_chat_open(
+    bin: &Path,
+    orca_session_id: &str,
+    bot_name: &str,
+) -> Result<OrcaBotFocusOutcome> {
+    let Some(args) = build_orca_bot_chat_focus_args(orca_session_id, bot_name) else {
+        return Ok(OrcaBotFocusOutcome::NotABotOrUnnavigable);
+    };
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(&args);
+    let output =
+        run_cmd_with_timeout(cmd, Duration::from_secs(6), "`orca bot chats open`").await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    parse_orca_bot_chat_focus_outcome(&stdout, &stderr, output.status.success())
+}
+
+async fn lookup_orca_bot_home_chat_id(bin: &Path, bot_name: &str) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["bot", "chats", "--bot", bot_name.trim(), "--json"]);
+    let output = run_cmd_with_timeout(cmd, Duration::from_secs(5), "`orca bot chats`")
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    parse_orca_bot_home_chat_id(&raw)
+}
+
+/// Opens and focuses a specific Orca bot chat tab in the Orca window.
+/// If `orca_session_id` is an ad-hoc chat tab inside the bot's folder workspace (not listed in
+/// `orca bot chats`), falls back to focusing the bot's home chat so Orca switches into that
+/// bot's workspace cleanly instead of failing.
+pub async fn focus_orca_bot_chat(orca_session_id: &str, bot_name: &str) -> Result<bool> {
+    if build_orca_bot_chat_focus_args(orca_session_id, bot_name).is_none() {
+        return Ok(false);
+    }
+    let bin = find_orca_bin().ok_or_else(|| anyhow!("orca CLI binary not found"))?;
+    match run_orca_bot_chat_open(&bin, orca_session_id, bot_name).await? {
+        OrcaBotFocusOutcome::Focused => Ok(true),
+        OrcaBotFocusOutcome::NotABotOrUnnavigable => Ok(false),
+        OrcaBotFocusOutcome::ChatNotManagedByBot => {
+            let Some(home_id) = lookup_orca_bot_home_chat_id(&bin, bot_name).await else {
+                return Ok(false);
+            };
+            let requested = orca_session_id
+                .trim()
+                .strip_prefix("chat:")
+                .unwrap_or(orca_session_id.trim());
+            if home_id.eq_ignore_ascii_case(requested) {
+                return Ok(false);
+            }
+            Ok(matches!(
+                run_orca_bot_chat_open(&bin, &home_id, bot_name).await?,
+                OrcaBotFocusOutcome::Focused
+            ))
+        }
+    }
+}
+
 fn merge_orca_cache_update(
     prev: Option<&OrcaActiveWorktree>,
     mut fetched: OrcaActiveWorktree,
@@ -3792,5 +4062,118 @@ mod tests {
             vec!["chat", "rename", "--session", "chat_1", "--name", "PR Review Summary", "--json"]
         );
         assert!(build_orca_rename_args(&sessions[0], "   ").is_none());
+    }
+
+    #[test]
+    fn parses_orca_bot_list_and_builds_bot_chat_focus_args() {
+        let raw = serde_json::json!({
+            "ok": true,
+            "result": {
+                "bots": [
+                    { "id": "b1", "name": "PR Reviewer" },
+                    { "id": "b2", "name": "  QA Helper  " },
+                    { "id": "b3", "name": "pr reviewer" },
+                    { "id": "b4", "name": "" }
+                ]
+            }
+        })
+        .to_string();
+
+        let bots = parse_orca_bot_list(&raw).unwrap();
+        assert_eq!(bots, vec!["PR Reviewer", "QA Helper"]);
+
+        let session = OrcaAgentSession {
+            orca_session_id: "sess-42".to_string(),
+            kind: "chat".to_string(),
+            agent: "claude".to_string(),
+            state: "done".to_string(),
+            worktree_id: "folder:test-bot-1".to_string(),
+            workspace: Some("pr reviewer".to_string()),
+            repo: None,
+            pane_key: Some("structured-agent-session-sess-42:leaf-1".to_string()),
+            terminal_handle: None,
+            title: Some("Custom title".to_string()),
+            last_assistant_message: None,
+            updated_at: None,
+        };
+        assert_eq!(match_orca_bot_name(&session, &bots), Some("PR Reviewer"));
+
+        let mut non_bot = session.clone();
+        non_bot.workspace = Some("Scratchpad".to_string());
+        non_bot.title = Some("Scratchpad".to_string());
+        assert_eq!(match_orca_bot_name(&non_bot, &bots), None);
+
+        let args = build_orca_bot_chat_focus_args("sess-42", "PR Reviewer").unwrap();
+        assert_eq!(
+            args,
+            vec!["bot", "chats", "open", "chat:sess-42", "--bot", "PR Reviewer", "--focus", "--json"]
+        );
+        let already_prefixed =
+            build_orca_bot_chat_focus_args("chat:sess-42", "PR Reviewer").unwrap();
+        assert_eq!(already_prefixed[3], "chat:sess-42");
+        assert!(build_orca_bot_chat_focus_args("", "PR Reviewer").is_none());
+        assert!(build_orca_bot_chat_focus_args("sess-42", "  ").is_none());
+
+        // Response parsing: ok, navigated=false, ad-hoc chat in bot workspace, non-bot, real error
+        assert_eq!(
+            parse_orca_bot_chat_focus_outcome(
+                r#"{"ok":true,"result":{"focus":{"navigated":true}}}"#,
+                "",
+                true
+            )
+            .unwrap(),
+            OrcaBotFocusOutcome::Focused
+        );
+        assert_eq!(
+            parse_orca_bot_chat_focus_outcome(
+                r#"{"ok":true,"result":{"focus":{"navigated":false}}}"#,
+                "",
+                true
+            )
+            .unwrap(),
+            OrcaBotFocusOutcome::NotABotOrUnnavigable
+        );
+        assert_eq!(
+            parse_orca_bot_chat_focus_outcome(
+                r#"{"ok":false,"error":{"code":"invalid_argument","message":"PR Reviewer has no chat sess-adhoc. `orca bot chats` lists them."}}"#,
+                "",
+                false
+            )
+            .unwrap(),
+            OrcaBotFocusOutcome::ChatNotManagedByBot
+        );
+        assert_eq!(
+            parse_orca_bot_chat_focus_outcome(
+                r#"{"ok":false,"error":{"code":"invalid_argument","message":"No bot named Scratchpad"}}"#,
+                "",
+                false
+            )
+            .unwrap(),
+            OrcaBotFocusOutcome::NotABotOrUnnavigable
+        );
+        assert!(parse_orca_bot_chat_focus_outcome(
+            r#"{"ok":false,"error":{"code":"internal","message":"daemon disconnected"}}"#,
+            "",
+            false
+        )
+        .is_err());
+
+        // Home chat fallback lookup prefers open home chat over closed/secondary chats
+        let chats_json = serde_json::json!({
+            "ok": true,
+            "result": {
+                "bot": "PR Reviewer",
+                "chats": [
+                    { "id": "chat-closed", "home": false, "closed": true },
+                    { "id": "chat-home", "home": true, "closed": false },
+                    { "id": "chat-other", "home": false, "closed": false }
+                ]
+            }
+        })
+        .to_string();
+        assert_eq!(
+            parse_orca_bot_home_chat_id(&chats_json).as_deref(),
+            Some("chat-home")
+        );
     }
 }

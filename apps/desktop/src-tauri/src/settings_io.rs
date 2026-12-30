@@ -668,7 +668,11 @@ pub(crate) fn load_settings_from_path(path: &std::path::Path, has_openai_key: bo
     } else {
         (AppSettings::default(), false)
     };
-    let dirty = migrate_settings_in_place(&mut settings, has_openai_key);
+    let mut dirty = migrate_settings_in_place(&mut settings, has_openai_key);
+    let has_account = settings.connected_user_id().is_some();
+    if settings.trace_sharing.normalize_for_account(has_account) {
+        dirty = true;
+    }
     (settings, parsed_ok && dirty)
 }
 
@@ -693,9 +697,8 @@ pub(crate) fn save_settings_unlocked(settings: &AppSettings) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("settings path has no parent directory"))?;
     std::fs::create_dir_all(parent)?;
     let mut normalized = settings.clone();
-    if normalized.trace_sharing.opt_in_enabled && normalized.connected_user_id().is_none() {
-        normalized.trace_sharing.opt_in_enabled = false;
-    }
+    let has_account = normalized.connected_user_id().is_some();
+    normalized.trace_sharing.normalize_for_account(has_account);
     let json = serde_json::to_string_pretty(&normalized)?;
     let tmp_path = parent.join(format!(".settings-{}.json.tmp", uuid::Uuid::new_v4()));
     let write_res = (|| -> Result<()> {

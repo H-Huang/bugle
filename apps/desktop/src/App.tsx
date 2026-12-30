@@ -5815,9 +5815,6 @@ export default function App() {
                   onFocusItem={async (id) => {
                     await api.focusAttentionItem(id);
                   }}
-                  onSnoozeItem={async (id) => {
-                    await api.snoozeAttentionItem(id, 15 * 60);
-                  }}
                   onDismissItem={async (id) => {
                     await api.dismissAttentionItem(id);
                   }}

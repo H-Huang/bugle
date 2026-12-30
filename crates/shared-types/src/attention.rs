@@ -387,11 +387,72 @@ pub struct AttentionQueueState {
     items: Vec<AttentionItem>,
     history: std::collections::VecDeque<AttentionHistoryEntry>,
     pending_persist: Vec<AttentionHistoryEntry>,
+    /// Monotonic counter incremented on every mutation to `items`.
+    revision: u64,
+    /// Last `revision` handed off to durable SQLite persistence.
+    persisted_revision: u64,
 }
 
 impl AttentionQueueState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn mark_items_dirty(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Returns `(revision, items)` when the active/snoozed item list has changed since the last
+    /// persistence handoff, advancing `persisted_revision` so unchanged snapshots are skipped.
+    pub fn take_dirty_items(&mut self) -> Option<(u64, Vec<AttentionItem>)> {
+        if self.revision == self.persisted_revision {
+            return None;
+        }
+        self.persisted_revision = self.revision;
+        Some((self.revision, self.items.clone()))
+    }
+
+    /// Seeds the queue from previously persisted items on startup without emitting synthetic
+    /// transition history or marking the queue dirty.
+    ///
+    /// Expired items are dropped, duplicates by `dedupe_key` keep the newest `updated_at`, and
+    /// stale OS process IDs inside `FocusWindow` targets are cleared so jumping re-resolves live
+    /// windows after a restart or reboot.
+    pub fn restore_items(&mut self, items: Vec<AttentionItem>, now: DateTime<Utc>) -> usize {
+        let mut by_key: std::collections::HashMap<String, AttentionItem> =
+            std::collections::HashMap::new();
+        for mut item in items {
+            if item.id.trim().is_empty() || item.dedupe_key.trim().is_empty() {
+                continue;
+            }
+            if item.expires_at.is_some_and(|exp| exp <= now) {
+                continue;
+            }
+            if let AttentionFocusTarget::FocusWindow { ref mut pid, .. } = item.focus_target {
+                *pid = None;
+            }
+            match by_key.get(&item.dedupe_key) {
+                Some(existing) if existing.updated_at >= item.updated_at => {}
+                _ => {
+                    by_key.insert(item.dedupe_key.clone(), item);
+                }
+            }
+        }
+        self.items = by_key.into_values().collect();
+        self.sort();
+        if self.items.len() > MAX_ATTENTION_ITEMS {
+            self.items.truncate(MAX_ATTENTION_ITEMS);
+        }
+        self.items.len()
+    }
+
+    /// Seeds the in-memory transition history ring buffer from newest-first persisted entries
+    /// without re-queuing them in `pending_persist`.
+    pub fn restore_history(&mut self, entries: Vec<AttentionHistoryEntry>) {
+        self.history.clear();
+        for entry in entries.into_iter().take(MAX_ATTENTION_HISTORY).rev() {
+            self.history.push_back(entry);
+        }
     }
 
     fn push_history(
@@ -450,6 +511,9 @@ impl AttentionQueueState {
         for item in &expired {
             self.push_history(now, "expired", item, None);
         }
+        if !expired.is_empty() {
+            self.mark_items_dirty();
+        }
         !expired.is_empty()
     }
 
@@ -486,6 +550,7 @@ impl AttentionQueueState {
         if self.items.len() > MAX_ATTENTION_ITEMS {
             self.items.truncate(MAX_ATTENTION_ITEMS);
         }
+        self.mark_items_dirty();
         item
     }
 
@@ -518,6 +583,9 @@ impl AttentionQueueState {
         for item in &removed {
             self.push_history(now, action, item, detail.clone());
         }
+        if !removed.is_empty() {
+            self.mark_items_dirty();
+        }
         !removed.is_empty()
     }
 
@@ -543,6 +611,9 @@ impl AttentionQueueState {
         for item in &removed {
             self.push_history(now, action, item, detail.clone());
         }
+        if !removed.is_empty() {
+            self.mark_items_dirty();
+        }
         removed.len()
     }
 
@@ -556,6 +627,7 @@ impl AttentionQueueState {
         };
         if let Some(item) = snoozed {
             self.push_history(now, "snoozed", &item, Some(format!("{secs}s")));
+            self.mark_items_dirty();
             return true;
         }
         false
@@ -583,6 +655,9 @@ impl AttentionQueueState {
         if !clean_preview.is_empty() && item.preview != clean_preview {
             item.preview = clean_preview;
             changed = true;
+        }
+        if changed {
+            self.mark_items_dirty();
         }
         changed
     }
@@ -612,6 +687,9 @@ impl AttentionQueueState {
             .or_else(|| (!win.app_name.trim().is_empty()).then(|| win.app_name.clone()));
         for item in &removed {
             self.push_history(now, "auto_resolved", item, detail.clone());
+        }
+        if !removed.is_empty() {
+            self.mark_items_dirty();
         }
         removed.len()
     }
@@ -809,5 +887,87 @@ mod tests {
             q.upsert(req, t0 + Duration::seconds(i as i64 + 10));
         }
         assert_eq!(q.recent_history(100).len(), MAX_ATTENTION_HISTORY);
+    }
+
+    #[test]
+    fn attention_queue_dirty_tracking_and_restore_filter_expired_and_clear_stale_pids() {
+        let mut q = AttentionQueueState::new();
+        let t0 = Utc::now();
+        assert!(q.take_dirty_items().is_none());
+
+        let mut active = sanitize_attention_request(
+            PushAttentionItemRequest {
+                dedupe_key: Some("orca:live".to_string()),
+                source_id: Some("orca".to_string()),
+                source_label: Some("Orca".to_string()),
+                title: "Live item".to_string(),
+                subtitle: None,
+                reason: Some("Finished turn".to_string()),
+                preview: "Ready".to_string(),
+                priority: AttentionPriority::Ready,
+                focus_target: AttentionFocusTarget::FocusWindow {
+                    app_name: "Terminal".to_string(),
+                    pid: Some(42424),
+                    window_title_contains: Some("acme".to_string()),
+                },
+                auto_resolve: None,
+                ttl_secs: Some(3600),
+            },
+            t0,
+        )
+        .unwrap();
+        let mut expired = active.clone();
+        expired.id = "expired-id".to_string();
+        expired.dedupe_key = "orca:expired".to_string();
+        expired.expires_at = Some(t0 - Duration::seconds(5));
+
+        let mut older_dup = active.clone();
+        older_dup.id = "old-dup-id".to_string();
+        older_dup.title = "Stale title".to_string();
+        older_dup.updated_at = t0 - Duration::seconds(30);
+        active.updated_at = t0;
+
+        let restored = q.restore_items(vec![older_dup, expired, active], t0);
+        assert_eq!(restored, 1);
+        assert!(
+            q.take_dirty_items().is_none(),
+            "restore should not mark queue dirty"
+        );
+        assert!(
+            q.drain_pending_history().is_empty(),
+            "restore should not synthesize history events"
+        );
+
+        let snap = q.snapshot(t0, 0);
+        assert_eq!(snap.items.len(), 1);
+        assert_eq!(snap.items[0].title, "Live item");
+        assert!(
+            matches!(
+                snap.items[0].focus_target,
+                AttentionFocusTarget::FocusWindow { pid: None, .. }
+            ),
+            "restored FocusWindow items must clear stale OS PIDs"
+        );
+
+        // Mutating the restored queue marks it dirty once until drained.
+        assert!(q.snooze(&snap.items[0].id, 120, t0 + Duration::seconds(1)));
+        let (rev1, dirty_items) = q.take_dirty_items().expect("snooze should mark dirty");
+        assert_eq!(rev1, 1);
+        assert_eq!(dirty_items.len(), 1);
+        assert!(dirty_items[0].snoozed_until.is_some());
+        assert!(q.take_dirty_items().is_none());
+
+        assert!(q.resolve(&snap.items[0].id));
+        let (rev2, empty_items) = q.take_dirty_items().expect("resolve should mark dirty");
+        assert_eq!(rev2, 2);
+        assert!(empty_items.is_empty());
+
+        // Restore history newest-first -> recent_history preserves newest-first without pending_persist.
+        let persisted_hist = q.recent_history(10);
+        let mut q2 = AttentionQueueState::new();
+        q2.restore_history(persisted_hist.clone());
+        assert!(q2.drain_pending_history().is_empty());
+        assert_eq!(q2.recent_history(10).len(), persisted_hist.len());
+        assert_eq!(q2.recent_history(10)[0].action, persisted_hist[0].action);
     }
 }

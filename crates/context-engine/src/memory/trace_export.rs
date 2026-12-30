@@ -12,18 +12,30 @@ use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use shared_types::redact::redact_secrets_and_pii;
-use shared_types::sha256_hex;
+use shared_types::{
+    is_local_only_biometric_artifact, sha256_hex, ConsentStamp, LOCAL_ONLY_BIOMETRIC_FILENAMES,
+};
 
 use super::work_traces::{WorkEpisodeDetail, WorkEpisodeRow, WorkEventRow};
 
 const MAX_REDACTION_SAMPLES: usize = 6;
 const MAX_SAMPLE_CHARS: usize = 160;
+pub const TRACE_EXPORT_SCHEMA_VERSION: u32 = 2;
+
+/// Returns `true` if `path` is eligible for future cloud sync or trace export.
+/// Strictly rejects local-only biometric stores (such as `voiceprints.json`) regardless of
+/// which cloud consent purpose flags are enabled.
+pub fn is_cloud_sync_eligible_path(path: &Path) -> bool {
+    !is_local_only_biometric_artifact(&path.to_string_lossy())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraceExportOptions {
     pub include_dictation_text: bool,
     pub scrub_pii_and_paths: bool,
+    #[serde(default)]
+    pub consent: ConsentStamp,
 }
 
 impl Default for TraceExportOptions {
@@ -31,6 +43,7 @@ impl Default for TraceExportOptions {
         Self {
             include_dictation_text: true,
             scrub_pii_and_paths: true,
+            consent: ConsentStamp::default(),
         }
     }
 }
@@ -50,6 +63,7 @@ pub struct TraceRedactionSample {
 pub struct WorkEpisodeExportRecord {
     pub schema_version: u32,
     pub user_id: String,
+    pub consent: ConsentStamp,
     pub episode: WorkEpisodeRow,
     pub events: Vec<WorkEventRow>,
 }
@@ -59,6 +73,7 @@ pub struct WorkEpisodeExportRecord {
 pub struct TraceExportPreview {
     pub user_id: Option<String>,
     pub opt_in_enabled: bool,
+    pub consent: ConsentStamp,
     pub approved_episode_count: usize,
     pub total_event_count: usize,
     pub redaction_count: usize,
@@ -73,6 +88,11 @@ pub struct TraceExportManifest {
     pub exported_at_ms: i64,
     pub user_id: String,
     pub auth_provider: String,
+    pub consent: ConsentStamp,
+    /// Always `true` — biometric voiceprints (`voiceprints.json`) remain strictly on-device
+    /// even when cloud sync or trace export is enabled.
+    pub biometric_voiceprints_excluded: bool,
+    pub excluded_local_only_files: Vec<String>,
     pub episode_count: usize,
     pub event_count: usize,
     pub redaction_count: usize,
@@ -198,6 +218,38 @@ pub fn scrub_trace_text(input: &str) -> (String, usize) {
     }
 
     (text.into_owned(), hits)
+}
+
+/// Unconditionally removes any biometric voiceprint / speaker-embedding keys or `voiceprints.json`
+/// references from JSON metadata before export or cloud sync — even when `scrub_pii_and_paths` is off.
+fn strip_biometric_json_fields(val: &mut serde_json::Value) -> usize {
+    match val {
+        serde_json::Value::String(s) => {
+            if is_local_only_biometric_artifact(s) {
+                *s = "[EXCLUDED_LOCAL_ONLY_BIOMETRIC]".to_string();
+                1
+            } else {
+                0
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().map(strip_biometric_json_fields).sum(),
+        serde_json::Value::Object(map) => {
+            let mut removed = 0usize;
+            map.retain(|k, _| {
+                if is_local_only_biometric_artifact(k) {
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            for v in map.values_mut() {
+                removed += strip_biometric_json_fields(v);
+            }
+            removed
+        }
+        _ => 0,
+    }
 }
 
 fn scrub_json_value(val: &mut serde_json::Value) -> usize {
@@ -354,11 +406,15 @@ fn build_scrubbed_records_from_details(
                 }
                 total_redactions += scrub_json_value(&mut ev.metadata);
             }
+            // Biometric voiceprint embeddings / `voiceprints.json` references are ALWAYS excluded,
+            // regardless of PII scrubbing toggle or cloud consent purposes.
+            total_redactions += strip_biometric_json_fields(&mut ev.metadata);
         }
 
         records.push(WorkEpisodeExportRecord {
-            schema_version: 1,
+            schema_version: TRACE_EXPORT_SCHEMA_VERSION,
             user_id: user_id.to_string(),
+            consent: options.consent.clone(),
             episode: detail.episode,
             events: detail.events,
         });
@@ -368,7 +424,8 @@ fn build_scrubbed_records_from_details(
 }
 
 /// Builds a read-only preview of what an opt-in export of `'approved'` episodes would contain,
-/// including exact redaction counts and before/after samples (runs without holding `self.db`).
+/// including exact redaction counts, versioned consent stamp, and before/after samples
+/// (runs without holding `self.db`).
 pub(crate) fn preview_approved_trace_export_from_details(
     details: Vec<WorkEpisodeDetail>,
     user_id: Option<&str>,
@@ -377,8 +434,24 @@ pub(crate) fn preview_approved_trace_export_from_details(
 ) -> anyhow::Result<TraceExportPreview> {
     let clean_uid = user_id.map(str::trim).filter(|s| !s.is_empty());
     let preview_uid = clean_uid.unwrap_or("usr_preview_unlinked");
+    let effective_opt_in =
+        opt_in_enabled && clean_uid.is_some() && !options.consent.consented_purposes.is_empty();
+    let effective_consent = if effective_opt_in {
+        options.consent.clone()
+    } else {
+        ConsentStamp {
+            policy_version: options.consent.policy_version.clone(),
+            consented_purposes: Vec::new(),
+            consented_at: None,
+        }
+    };
+    let preview_opts = TraceExportOptions {
+        include_dictation_text: options.include_dictation_text,
+        scrub_pii_and_paths: options.scrub_pii_and_paths,
+        consent: effective_consent.clone(),
+    };
     let (records, redaction_count, redaction_samples) =
-        build_scrubbed_records_from_details(details, preview_uid, options);
+        build_scrubbed_records_from_details(details, preview_uid, &preview_opts);
 
     let approved_episode_count = records.len();
     let total_event_count: usize = records.iter().map(|r| r.events.len()).sum();
@@ -388,7 +461,8 @@ pub(crate) fn preview_approved_trace_export_from_details(
 
     Ok(TraceExportPreview {
         user_id: clean_uid.map(str::to_string),
-        opt_in_enabled: opt_in_enabled && clean_uid.is_some(),
+        opt_in_enabled: effective_opt_in,
+        consent: effective_consent,
         approved_episode_count,
         total_event_count,
         redaction_count,
@@ -431,6 +505,11 @@ pub(crate) fn export_approved_work_traces_from_details(
     if clean_uid.is_empty() {
         anyhow::bail!("A connected account userId is required before exporting opt-in work traces.");
     }
+    if !options.consent.is_valid_for_export() {
+        anyhow::bail!(
+            "A versioned consent stamp (policyVersion, at least one consentedPurpose, and consentedAt) is required before exporting work traces."
+        );
+    }
 
     let (records, redaction_count, _samples) =
         build_scrubbed_records_from_details(details, clean_uid, options);
@@ -462,10 +541,16 @@ pub(crate) fn export_approved_work_traces_from_details(
     write_private_bytes(&jsonl_path, jsonl_buf.as_bytes())?;
 
     let manifest = TraceExportManifest {
-        schema_version: 1,
+        schema_version: TRACE_EXPORT_SCHEMA_VERSION,
         exported_at_ms,
         user_id: clean_uid.to_string(),
         auth_provider: auth_provider.trim().to_string(),
+        consent: options.consent.clone(),
+        biometric_voiceprints_excluded: true,
+        excluded_local_only_files: LOCAL_ONLY_BIOMETRIC_FILENAMES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
         episode_count: records.len(),
         event_count,
         redaction_count,
@@ -513,4 +598,103 @@ fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared_types::{CloudConsentPurpose, CLOUD_CONSENT_POLICY_VERSION};
+
+    #[test]
+    fn biometric_voiceprints_are_excluded_from_cloud_sync_and_trace_exports_even_with_all_purposes()
+    {
+        // Cloud sync path filter always rejects voiceprints.json and accepts non-biometric files.
+        assert!(!is_cloud_sync_eligible_path(Path::new(
+            "/Users/dev/Library/Application Support/bugle/voiceprints.json"
+        )));
+        assert!(!is_cloud_sync_eligible_path(Path::new("voiceprints.json")));
+        assert!(is_cloud_sync_eligible_path(Path::new(
+            "/Users/dev/Library/Application Support/bugle/settings.json"
+        )));
+        assert!(is_cloud_sync_eligible_path(Path::new("episodes.jsonl")));
+
+        let detail = WorkEpisodeDetail {
+            schema_version: TRACE_EXPORT_SCHEMA_VERSION,
+            episode: WorkEpisodeRow {
+                id: "ep-bio".to_string(),
+                user_id: None,
+                title: "Voice Lock check".to_string(),
+                workspace_project: Some("bugle".to_string()),
+                primary_app: "Cursor".to_string(),
+                started_at_ms: 1_767_117_900_000,
+                ended_at_ms: 1_767_117_960_000,
+                event_count: 1,
+                dictation_count: 1,
+                ask_count: 0,
+                friction_count: 0,
+                flag_count: 0,
+                share_state: "approved".to_string(),
+                apps: vec!["Cursor".to_string()],
+            },
+            events: vec![WorkEventRow {
+                id: "ev-1".to_string(),
+                episode_id: "ep-bio".to_string(),
+                seq: 1,
+                ts_ms: 1_767_117_905_000,
+                kind: "dictation".to_string(),
+                source: "live-dictation".to_string(),
+                app_name: "Cursor".to_string(),
+                window_title: Some("editor.rs".to_string()),
+                context_label: None,
+                url_domain: None,
+                url_path: None,
+                trigger_action: None,
+                summary: "Run unit tests".to_string(),
+                ref_table: None,
+                ref_id: None,
+                metadata: serde_json::json!({
+                    "owner_voiceprint": [0.11, -0.22, 0.33],
+                    "speaker_embedding": [0.44, 0.55],
+                    "store_file": "/Users/dev/Library/Application Support/bugle/voiceprints.json",
+                    "safe_key": "keep_me"
+                }),
+            }],
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "bugle-biometric-guard-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let all_purposes_consent = ConsentStamp {
+            policy_version: CLOUD_CONSENT_POLICY_VERSION.to_string(),
+            consented_purposes: CloudConsentPurpose::ALL.to_vec(),
+            consented_at: Some("2026-12-30T18:10:00Z".to_string()),
+        };
+
+        // Even with ALL 3 cloud purposes enabled AND scrub_pii_and_paths=false,
+        // biometric fields/paths MUST still be stripped unconditionally.
+        let result = export_approved_work_traces_from_details(
+            vec![detail],
+            &dir,
+            "usr_a1b2c3d4e5f60718",
+            "google",
+            &TraceExportOptions {
+                include_dictation_text: true,
+                scrub_pii_and_paths: false,
+                consent: all_purposes_consent.clone(),
+            },
+        )
+        .expect("export with all purposes");
+
+        assert!(result.manifest.biometric_voiceprints_excluded);
+        assert_eq!(result.manifest.consent, all_purposes_consent);
+        let jsonl = std::fs::read_to_string(&result.jsonl_path).expect("read jsonl");
+        assert!(!jsonl.contains("owner_voiceprint"));
+        assert!(!jsonl.contains("speaker_embedding"));
+        assert!(!jsonl.contains("voiceprints.json"));
+        assert!(jsonl.contains("[EXCLUDED_LOCAL_ONLY_BIOMETRIC]"));
+        assert!(jsonl.contains("\"safe_key\":\"keep_me\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

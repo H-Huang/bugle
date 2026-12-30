@@ -296,6 +296,8 @@ export const mockApi = {
   recordShortcutUsage: vi.fn(),
   queryMyDataDbTable: vi.fn(),
   setFrictionSignalStatus: vi.fn(),
+  setCrashStatus: vi.fn(),
+  reportFrontendCrash: vi.fn(),
   listMyDataWorkEpisodes: vi.fn(),
   getMyDataWorkEpisode: vi.fn(),
   setWorkEpisodeShareState: vi.fn(),
@@ -805,6 +807,8 @@ export function resetHudAppMocks() {
   mockApi.recordShortcutUsage.mockResolvedValue(undefined);
   mockApi.queryMyDataDbTable.mockResolvedValue(null);
   mockApi.setFrictionSignalStatus.mockResolvedValue(undefined);
+  mockApi.setCrashStatus.mockResolvedValue(true);
+  mockApi.reportFrontendCrash.mockResolvedValue(null);
   mockApi.listMyDataWorkEpisodes.mockResolvedValue([]);
   mockApi.getMyDataWorkEpisode.mockResolvedValue(null);
   mockApi.setWorkEpisodeShareState.mockResolvedValue(null);

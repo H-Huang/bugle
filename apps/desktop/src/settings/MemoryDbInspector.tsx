@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -45,6 +47,7 @@ const TABLE_TABS: Array<{
   },
   { id: "dev_utterances", label: "Utterances", countKey: "devUtterances" },
   { id: "dev_flags", label: "Flags", countKey: "devFlags" },
+  { id: "dev_crashes", label: "Crashes", countKey: "devCrashes" },
   {
     id: "shortcut_usage_events",
     label: "Shortcut Usage",
@@ -64,6 +67,13 @@ const SIGNAL_STATUS_FILTERS = [
   { id: "all", label: "All" },
   { id: "open", label: "Open" },
   { id: "promoted", label: "Promoted" },
+  { id: "ignored", label: "Ignored" },
+] as const;
+
+const CRASH_STATUS_FILTERS = [
+  { id: "all", label: "All" },
+  { id: "open", label: "Open" },
+  { id: "resolved", label: "Resolved" },
   { id: "ignored", label: "Ignored" },
 ] as const;
 
@@ -93,7 +103,12 @@ function badgeClass(badge: string): string {
     case "auto_missed_submit":
       return "border-amber-400/35 bg-amber-500/15 text-amber-200";
     case "auto_heavy_backspace":
+    case "rust_panic":
+    case "frontend_error":
       return "border-rose-400/35 bg-rose-500/15 text-rose-200";
+    case "unclean_exit":
+    case "frontend_rejection":
+      return "border-amber-400/35 bg-amber-500/15 text-amber-200";
     case "hotkey":
     case "voice_flag":
     case "card_flag":
@@ -117,6 +132,7 @@ function statusClass(status: string): string {
   switch (status) {
     case "promoted":
     case "approved":
+    case "resolved":
       return "border-emerald-400/35 bg-emerald-500/15 text-emerald-200";
     case "ignored":
     case "excluded":
@@ -213,7 +229,8 @@ export function MemoryDbInspector({
           table,
           query: query || null,
           status:
-            table === "dev_friction_signals" && status !== "all"
+            (table === "dev_friction_signals" || table === "dev_crashes") &&
+            status !== "all"
               ? status
               : null,
           limit: 60,
@@ -262,6 +279,28 @@ export function MemoryDbInspector({
     [activeTable, debouncedSearch, loadTable, statusFilter]
   );
 
+  const handleSetCrashStatus = useCallback(
+    async (row: MyDataTableRow, nextStatus: "open" | "resolved" | "ignored") => {
+      if (typeof api.setCrashStatus !== "function") return;
+      setUpdatingSignalId(row.id);
+      setInspectorError(null);
+      try {
+        await api.setCrashStatus(row.id, nextStatus);
+        await Promise.all([
+          loadTable(activeTable, debouncedSearch, statusFilter),
+          loadAnalytics(sinceDays),
+        ]);
+      } catch (err) {
+        setInspectorError(
+          err instanceof Error ? err.message : String(err ?? "Failed to update crash status")
+        );
+      } finally {
+        setUpdatingSignalId(null);
+      }
+    },
+    [activeTable, debouncedSearch, loadAnalytics, loadTable, sinceDays, statusFilter]
+  );
+
   const handleCopyJson = useCallback(async (row: MyDataTableRow) => {
     try {
       await api.copyToClipboard(
@@ -290,6 +329,7 @@ export function MemoryDbInspector({
   const counts = telemetry?.tableCounts;
   const analytics = telemetry?.analytics;
   const shortcutUsage = telemetry?.shortcutUsage;
+  const crashAnalytics = telemetry?.crashAnalytics;
   const cohorts =
     cohortMode === "app" ? analytics?.byApp ?? [] : analytics?.byCommit ?? [];
 
@@ -536,6 +576,83 @@ export function MemoryDbInspector({
                   </div>
                 )}
               </div>
+              {/* Local Crash Flight Recorder Health */}
+              <div
+                data-testid="crash-flight-recorder-analytics"
+                className="rounded-lg border border-white/[0.06] bg-slate-950/45 p-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[10px] font-medium text-slate-300">
+                    <AlertTriangle
+                      className={`h-3 w-3 ${
+                        (crashAnalytics?.openCrashes ?? 0) > 0
+                          ? "text-rose-300"
+                          : "text-emerald-300"
+                      }`}
+                    />
+                    Crash Flight Recorder (last {crashAnalytics?.sinceDays ?? sinceDays}d)
+                  </span>
+                  <div className="flex items-center gap-2 font-mono text-[9.5px] text-slate-400">
+                    <span data-testid="crash-free-rate" className="text-emerald-200">
+                      {crashAnalytics && crashAnalytics.totalSessions > 0
+                        ? `${formatRate(crashAnalytics.crashFreeSessionRate)} crash-free`
+                        : "100.0% crash-free"}
+                    </span>
+                    <span className="text-slate-600">·</span>
+                    <span data-testid="crash-total-count">
+                      {(crashAnalytics?.totalCrashes ?? 0).toLocaleString()} crashes
+                      {(crashAnalytics?.openCrashes ?? 0) > 0 && (
+                        <span className="ml-1 text-rose-300">
+                          ({crashAnalytics?.openCrashes} open)
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                </div>
+
+                {!crashAnalytics || crashAnalytics.bySignature.length === 0 ? (
+                  <p className="mt-1.5 text-[10px] text-slate-500">
+                    No crashes recorded in the last {crashAnalytics?.sinceDays ?? sinceDays}d.
+                    Rust panics, frontend exceptions, and unclean exits are saved locally under{" "}
+                    <span className="font-mono text-slate-400">dev-recorder/crashes/</span> with
+                    redacted <span className="font-mono text-slate-400">github-issue.md</span>{" "}
+                    templates.
+                  </p>
+                ) : (
+                  <div className="mt-2 space-y-1">
+                    {crashAnalytics.bySignature.slice(0, 5).map((sig) => (
+                      <button
+                        key={sig.signature}
+                        type="button"
+                        onClick={() => {
+                          setActiveTable("dev_crashes");
+                          setStatusFilter("all");
+                          setSearchText(sig.signature);
+                          setExpandedRowId(null);
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded border border-white/[0.06] bg-white/[0.02] px-2 py-1 text-left transition hover:border-rose-400/35 hover:bg-rose-500/10"
+                        title="Click to filter Crashes table by this signature"
+                      >
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className={`shrink-0 rounded-full border px-1.5 py-[1px] font-mono text-[8.5px] ${badgeClass(
+                              sig.kind
+                            )}`}
+                          >
+                            {sig.kind}
+                          </span>
+                          <span className="truncate font-mono text-[9.5px] text-slate-200">
+                            {sig.signature}
+                          </span>
+                        </div>
+                        <span className="shrink-0 font-mono text-[9px] text-slate-400">
+                          {sig.count}× · {formatRowTime(sig.lastSeenMs)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
             </>
           )}
         </div>
@@ -560,6 +677,7 @@ export function MemoryDbInspector({
                   data-testid={`db-tab-${tab.id}`}
                   onClick={() => {
                     setActiveTable(tab.id);
+                    setStatusFilter("all");
                     setExpandedRowId(null);
                   }}
                   className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10px] transition ${
@@ -569,7 +687,7 @@ export function MemoryDbInspector({
                   }`}
                 >
                   <span>{tab.label}</span>
-                  {rowCount !== null && (
+                  {rowCount !== null && rowCount !== undefined && (
                     <span className="rounded bg-black/25 px-1 font-mono text-[9px] text-slate-300">
                       {rowCount}
                     </span>
@@ -603,9 +721,13 @@ export function MemoryDbInspector({
               )}
             </div>
 
-            {activeTable === "dev_friction_signals" && (
+            {(activeTable === "dev_friction_signals" ||
+              activeTable === "dev_crashes") && (
               <div className="flex items-center gap-1">
-                {SIGNAL_STATUS_FILTERS.map((sf) => (
+                {(activeTable === "dev_crashes"
+                  ? CRASH_STATUS_FILTERS
+                  : SIGNAL_STATUS_FILTERS
+                ).map((sf) => (
                   <button
                     key={sf.id}
                     type="button"
@@ -749,6 +871,45 @@ export function MemoryDbInspector({
                                     disabled={isUpdating}
                                     onClick={() =>
                                       void handleSetSignalStatus(row, "open")
+                                    }
+                                    className="inline-flex items-center gap-1 rounded border border-sky-400/30 bg-sky-500/10 px-2 py-0.5 text-[9.5px] text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
+                                  >
+                                    <RotateCcw className="h-2.5 w-2.5" />
+                                    Reopen
+                                  </button>
+                                )}
+                              </>
+                            )}
+                            {activeTable === "dev_crashes" && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isUpdating || row.status === "resolved"}
+                                  onClick={() =>
+                                    void handleSetCrashStatus(row, "resolved")
+                                  }
+                                  className="inline-flex items-center gap-1 rounded border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[9.5px] text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-40"
+                                >
+                                  <CheckCircle2 className="h-2.5 w-2.5" />
+                                  Resolve
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isUpdating || row.status === "ignored"}
+                                  onClick={() =>
+                                    void handleSetCrashStatus(row, "ignored")
+                                  }
+                                  className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/[0.05] px-2 py-0.5 text-[9.5px] text-slate-300 transition hover:bg-white/10 disabled:opacity-40"
+                                >
+                                  <EyeOff className="h-2.5 w-2.5" />
+                                  Ignore
+                                </button>
+                                {row.status !== "open" && (
+                                  <button
+                                    type="button"
+                                    disabled={isUpdating}
+                                    onClick={() =>
+                                      void handleSetCrashStatus(row, "open")
                                     }
                                     className="inline-flex items-center gap-1 rounded border border-sky-400/30 bg-sky-500/10 px-2 py-0.5 text-[9.5px] text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-40"
                                   >

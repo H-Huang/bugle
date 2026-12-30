@@ -50,6 +50,7 @@ import type {
   DiscoveredSession,
   EmbeddedLlmModelInfo,
   FastPreviewFrame,
+  FrontendCrashReportResult,
   HudEvent,
   HudWindowSizePreset,
   InstalledAdapter,
@@ -471,6 +472,22 @@ export const api = {
     id: string,
     status: "open" | "ignored" | "promoted"
   ) => invoke<boolean>("set_friction_signal_status", { id, status }),
+  setCrashStatus: (id: string, status: "open" | "resolved" | "ignored") =>
+    invoke<boolean>("set_crash_status", { id, status }),
+  reportFrontendCrash: (args: {
+    kind: "frontend_error" | "frontend_rejection";
+    message: string;
+    stack?: string | null;
+    componentStack?: string | null;
+    location?: string | null;
+  }) =>
+    invoke<FrontendCrashReportResult>("report_frontend_crash", {
+      kind: args.kind,
+      message: args.message,
+      stack: args.stack ?? null,
+      componentStack: args.componentStack ?? null,
+      location: args.location ?? null,
+    }),
   listMyDataWorkEpisodes: (args?: {
     shareState?: string | null;
     query?: string | null;

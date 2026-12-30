@@ -69,6 +69,7 @@ pub struct ThreadWatchManager {
     poller_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     external_poller_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     last_programmatic_focus: Mutex<Option<ProgrammaticFocusMark>>,
+    last_persisted_items_rev: Mutex<u64>,
 }
 
 impl Default for ThreadWatchManager {
@@ -93,7 +94,23 @@ impl ThreadWatchManager {
             poller_task: Mutex::new(None),
             external_poller_task: Mutex::new(None),
             last_programmatic_focus: Mutex::new(None),
+            last_persisted_items_rev: Mutex::new(0),
         }
+    }
+
+    pub(crate) fn persist_items_if_newer(
+        &self,
+        store: &context_engine::ContextStore,
+        rev: u64,
+        items: &[shared_types::AttentionItem],
+    ) -> anyhow::Result<bool> {
+        let mut last_rev = self.last_persisted_items_rev.lock();
+        if rev <= *last_rev {
+            return Ok(false);
+        }
+        store.replace_attention_queue_items(items)?;
+        *last_rev = rev;
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -468,6 +485,33 @@ fn resolve_active_auto_next_scope(
         .or_else(|| fallback_items.first().and_then(auto_next_scope_for_item))
 }
 
+/// Loads unexpired Attention Queue items and recent transition history from `memory.db`
+/// so unread items survive restarts and `pnpm dev` reloads.
+pub(crate) fn restore_attention_queue_from_store(
+    store: &context_engine::ContextStore,
+) -> shared_types::AttentionQueueState {
+    let mut queue = shared_types::AttentionQueueState::new();
+    let now = Utc::now();
+    match store.load_attention_queue_items(now) {
+        Ok(items) => {
+            let restored = queue.restore_items(items, now);
+            if restored > 0 {
+                tracing::info!(restored, "Restored persisted Attention Queue item(s) from memory.db");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%err, "failed to load persisted attention_queue_items; starting empty");
+        }
+    }
+    match store.list_attention_events(shared_types::MAX_ATTENTION_HISTORY) {
+        Ok(history) => queue.restore_history(history),
+        Err(err) => {
+            tracing::debug!(%err, "failed to seed attention history from memory.db");
+        }
+    }
+    queue
+}
+
 fn persist_attention_history_async(
     store: Arc<context_engine::ContextStore>,
     entries: Vec<shared_types::AttentionHistoryEntry>,
@@ -485,9 +529,33 @@ fn persist_attention_history_async(
     });
 }
 
-fn flush_pending_attention_history(state: &AppState) {
-    let entries = state.attention_queue.write().drain_pending_history();
+fn persist_attention_items_async(
+    store: Arc<context_engine::ContextStore>,
+    thread_watches: Arc<ThreadWatchManager>,
+    rev: u64,
+    items: Vec<shared_types::AttentionItem>,
+) {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(err) = thread_watches.persist_items_if_newer(&store, rev, &items) {
+            tracing::debug!(%err, rev, count = items.len(), "failed to persist attention_queue_items");
+        }
+    });
+}
+
+pub(crate) fn flush_pending_attention_persistence(state: &AppState) {
+    let (entries, dirty_items) = {
+        let mut guard = state.attention_queue.write();
+        (guard.drain_pending_history(), guard.take_dirty_items())
+    };
     persist_attention_history_async(state.store.clone(), entries);
+    if let Some((rev, items)) = dirty_items {
+        persist_attention_items_async(
+            state.store.clone(),
+            state.thread_watches.clone(),
+            rev,
+            items,
+        );
+    }
 }
 
 fn enrich_snapshot(
@@ -497,7 +565,7 @@ fn enrich_snapshot(
     last_auto_advance_was_automatic: bool,
     last_flow_toggle_notice: Option<String>,
 ) -> AttentionQueueSnapshot {
-    flush_pending_attention_history(state);
+    flush_pending_attention_persistence(state);
     let (disabled_apps, auto_next_mode) = {
         let s = state.settings.read();
         (
@@ -810,13 +878,37 @@ fn build_orca_attention_request(
     }
 }
 
+/// Returns the observable `ActiveWindowInfo.context_key` prefix for auto-resolving an Orca agent.
+///
+/// Orca's `visualLayouts` only exposes terminal panes (`tab-...:leaf-...`), never structured chat
+/// panes (`structured-agent-session-...`). Using the worktree-level prefix (`orca:<worktree_id>`)
+/// for chat sessions ensures switching to that workspace in Orca reliably auto-resolves the item
+/// and suppresses notifications when already focused, while terminal sessions keep pane-level
+/// precision so sibling terminal panes stay isolated.
+fn orca_agent_auto_resolve_prefix(session: &adapters::OrcaAgentSession) -> String {
+    let is_structured_chat = session.kind.eq_ignore_ascii_case("chat")
+        || session
+            .pane_key
+            .as_deref()
+            .is_some_and(|pk| pk.trim().starts_with("structured-agent-session-"));
+    if is_structured_chat && !session.worktree_id.trim().is_empty() {
+        format!("orca:{}", session.worktree_id.trim())
+    } else {
+        session.context_key()
+    }
+}
+
 fn build_orca_agent_attention_request(
     session: &adapters::OrcaAgentSession,
     priority: AttentionPriority,
     reason: &str,
     preview: String,
+    bot_name: Option<&str>,
 ) -> PushAttentionItemRequest {
     let context_key = session.context_key();
+    let auto_resolve_prefix = orca_agent_auto_resolve_prefix(session);
+    let normalized_bot_name = bot_name.map(str::trim).filter(|s| !s.is_empty());
+    let can_cli_focus = session.can_cli_focus() || normalized_bot_name.is_some();
     let dedupe_key = match session
         .terminal_handle
         .as_deref()
@@ -831,9 +923,11 @@ fn build_orca_agent_attention_request(
         "orcaSessionId": session.orca_session_id,
         "handle": session.terminal_handle,
         "worktreeId": session.worktree_id,
+        "workspace": session.workspace,
+        "botName": normalized_bot_name,
         "paneKey": session.pane_key,
         "contextKey": context_key,
-        "canCliFocus": session.can_cli_focus(),
+        "canCliFocus": can_cli_focus,
     });
 
     PushAttentionItemRequest {
@@ -850,7 +944,7 @@ fn build_orca_agent_attention_request(
             payload,
         },
         auto_resolve: Some(AttentionAutoResolve {
-            context_key_prefix: Some(context_key),
+            context_key_prefix: Some(auto_resolve_prefix),
             url_prefix: None,
             app_name: None,
             window_title_contains: None,
@@ -1187,7 +1281,8 @@ pub(crate) fn spawn_orca_agent_poller(state: AppState) {
                                     )),
                                 );
 
-                            if is_currently_focused_on_context_key(&poller_state, &ctx_key) {
+                            let resolve_prefix = orca_agent_auto_resolve_prefix(agent);
+                            if is_currently_focused_on_context_key(&poller_state, &resolve_prefix) {
                                 tracing::debug!(
                                     session_id = %agent.orca_session_id,
                                     "Orca agent finished while already focused; updated catch-up card, skipping notification"
@@ -1195,11 +1290,22 @@ pub(crate) fn spawn_orca_agent_poller(state: AppState) {
                                 continue;
                             }
 
+                            let bot_name = if !agent.can_cli_focus()
+                                && agent.kind.eq_ignore_ascii_case("chat")
+                            {
+                                let bot_names = adapters::list_orca_bot_names().await;
+                                adapters::match_orca_bot_name(agent, &bot_names)
+                                    .map(str::to_string)
+                            } else {
+                                None
+                            };
+
                             let mut req = build_orca_agent_attention_request(
                                 agent,
                                 priority,
                                 reason,
                                 enriched_preview,
+                                bot_name.as_deref(),
                             );
                             if !live_title.trim().is_empty() {
                                 req.title = live_title;
@@ -1982,16 +2088,7 @@ fn select_next_same_app_flow_item<'a>(
                     if !submitted_is_orca {
                         return false;
                     }
-                    let can_focus = payload
-                        .get("canCliFocus")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or_else(|| {
-                            payload
-                                .get("handle")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|s| !s.trim().is_empty())
-                        });
-                    if !can_focus {
+                    if !is_orca_payload_cli_focusable(payload) {
                         return false;
                     }
                 } else if !apps_match(&submitted_win.app_name, adapter_id) {
@@ -2065,6 +2162,32 @@ fn select_next_same_app_flow_item<'a>(
     })
 }
 
+fn is_orca_payload_cli_focusable(payload: &serde_json::Value) -> bool {
+    if let Some(explicit) = payload.get("canCliFocus").and_then(|v| v.as_bool()) {
+        return explicit;
+    }
+    let has_handle = payload
+        .get("handle")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_bot_chat = payload
+        .get("botName")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        && payload
+            .get("orcaSessionId")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+    let has_git_worktree = payload
+        .get("worktreeId")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| {
+            let t = s.trim();
+            !t.is_empty() && !t.to_ascii_lowercase().starts_with("folder:")
+        });
+    has_handle || has_bot_chat || has_git_worktree
+}
+
 /// Selects the highest-priority focusable queue item (any source: Orca, Slack/URL, app window)
 /// for manual "Next in Queue" (`⌥N`), skipping unfocusable Orca folder chats and preferring
 /// items outside the currently focused context.
@@ -2077,22 +2200,9 @@ fn select_next_focusable_attention_item<'a>(
             AttentionFocusTarget::AdapterTarget {
                 adapter_id,
                 payload,
-            } if adapter_id.eq_ignore_ascii_case("orca") => payload
-                .get("canCliFocus")
-                .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| {
-                    payload
-                        .get("handle")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.trim().is_empty())
-                        || payload
-                            .get("worktreeId")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| {
-                                let t = s.trim();
-                                !t.is_empty() && !t.to_ascii_lowercase().starts_with("folder:")
-                            })
-                }),
+            } if adapter_id.eq_ignore_ascii_case("orca") => {
+                is_orca_payload_cli_focusable(payload)
+            }
             _ => true,
         }
     };
@@ -2667,22 +2777,78 @@ async fn focus_attention_item_with_trigger(
                 payload,
             } => {
                 if adapter_id.eq_ignore_ascii_case("orca") {
-                    let switched = match resolve_orca_focus_plan(&payload)? {
-                        OrcaFocusPlan::SwitchTerminal(handle) => {
+                    let plan = resolve_orca_focus_plan(&payload)?;
+                    let (switched, unfocusable_hint) = match plan {
+                        OrcaFocusPlan::SwitchTerminal(handle) => (
                             adapters::switch_to_orca_terminal(&handle)
                                 .await
-                                .map_err(|e| format!("Orca switch failed: {e}"))?
+                                .map_err(|e| format!("Orca switch failed: {e}"))?,
+                            None,
+                        ),
+                        OrcaFocusPlan::FocusBotChat {
+                            session_id,
+                            bot_name,
+                        } => {
+                            let ok = adapters::focus_orca_bot_chat(&session_id, &bot_name)
+                                .await
+                                .map_err(|e| format!("Orca bot chat focus failed: {e}"))?;
+                            (
+                                ok,
+                                (!ok).then(|| {
+                                    format!(
+                                        "Brought Orca forward — couldn't open bot chat '{}' directly; select it in Orca's sidebar.",
+                                        item.title
+                                    )
+                                }),
+                            )
                         }
-                        OrcaFocusPlan::ActivateWorktree(wt_id) => {
+                        OrcaFocusPlan::ActivateWorktree(wt_id) => (
                             adapters::activate_orca_worktree(&wt_id)
                                 .await
-                                .map_err(|e| format!("Orca worktree activate failed: {e}"))?
-                        }
+                                .map_err(|e| format!("Orca worktree activate failed: {e}"))?,
+                            None,
+                        ),
                         OrcaFocusPlan::BringOrcaForwardOnly => {
-                            // Orca CLI does not yet support activating `folder:` workspaces;
-                            // bring Orca forward cleanly below and return `false` so the queue
-                            // item stays visible until selected in Orca's sidebar or replied inline.
-                            false
+                            // Best-effort fallback for already-queued or unindexed Orca bot chats:
+                            // try `orca bot chats open` with `workspace` or item title first.
+                            let is_chat = payload
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|k| k.eq_ignore_ascii_case("chat"));
+                            let session_id = payload
+                                .get("orcaSessionId")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let candidate_bot = payload
+                                .get("workspace")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    let t = item.title.trim();
+                                    (!t.is_empty()).then_some(t)
+                                });
+                            let focused_bot = if is_chat {
+                                if let (Some(sid), Some(bot)) = (session_id, candidate_bot) {
+                                    adapters::focus_orca_bot_chat(sid, bot)
+                                        .await
+                                        .unwrap_or(false)
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            (
+                                focused_bot,
+                                (!focused_bot).then(|| {
+                                    format!(
+                                        "Brought Orca forward — select '{}' in Orca's sidebar (Orca CLI can't focus non-bot folder chats directly).",
+                                        item.title
+                                    )
+                                }),
+                            )
                         }
                     };
                     if let Some(orca_pid) = find_matching_window_pid(state, "Orca", None) {
@@ -2690,6 +2856,11 @@ async fn focus_attention_item_with_trigger(
                             activate_app_by_pid(Some(orca_pid))
                         })
                         .await;
+                    }
+                    if !switched && trigger != "auto_next" {
+                        if let Some(hint) = unfocusable_hint {
+                            return Err(hint);
+                        }
                     }
                     Ok(switched)
                 } else {
@@ -2728,6 +2899,10 @@ async fn focus_attention_item_with_trigger(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OrcaFocusPlan {
     SwitchTerminal(String),
+    FocusBotChat {
+        session_id: String,
+        bot_name: String,
+    },
     ActivateWorktree(String),
     BringOrcaForwardOnly,
 }
@@ -2740,6 +2915,23 @@ fn resolve_orca_focus_plan(payload: &serde_json::Value) -> Result<OrcaFocusPlan,
         .filter(|s| !s.is_empty())
     {
         return Ok(OrcaFocusPlan::SwitchTerminal(handle.to_string()));
+    }
+    if let (Some(bot_name), Some(session_id)) = (
+        payload
+            .get("botName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        payload
+            .get("orcaSessionId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        return Ok(OrcaFocusPlan::FocusBotChat {
+            session_id: session_id.to_string(),
+            bot_name: bot_name.to_string(),
+        });
     }
     if let Some(wt_id) = payload
         .get("worktreeId")
@@ -2802,7 +2994,8 @@ mod tests {
     fn select_next_flow_orca_item_skips_submitted_and_folder_chats() {
         let now = Utc::now();
         let make_item = |session: adapters::OrcaAgentSession, priority: AttentionPriority| {
-            let req = build_orca_agent_attention_request(&session, priority, "Done", "ok".into());
+            let req =
+                build_orca_agent_attention_request(&session, priority, "Done", "ok".into(), None);
             sanitize_attention_request(req, now).unwrap()
         };
 
@@ -3191,7 +3384,25 @@ mod tests {
     }
 
     #[test]
-    fn resolve_orca_focus_plan_brings_orca_forward_for_folder_workspaces_instead_of_failing() {
+    fn resolve_orca_focus_plan_handles_bot_chats_worktrees_terminals_and_folder_fallback() {
+        let bot_chat = serde_json::json!({
+            "kind": "chat",
+            "handle": null,
+            "orcaSessionId": "sess-bot-1",
+            "worktreeId": "folder:test-bot-workspace",
+            "workspace": "PR Reviewer",
+            "botName": "PR Reviewer",
+            "canCliFocus": true,
+        });
+        assert_eq!(
+            resolve_orca_focus_plan(&bot_chat),
+            Ok(OrcaFocusPlan::FocusBotChat {
+                session_id: "sess-bot-1".to_string(),
+                bot_name: "PR Reviewer".to_string(),
+            })
+        );
+        assert!(is_orca_payload_cli_focusable(&bot_chat));
+
         let folder_chat = serde_json::json!({
             "kind": "chat",
             "handle": null,
@@ -3202,6 +3413,7 @@ mod tests {
             resolve_orca_focus_plan(&folder_chat),
             Ok(OrcaFocusPlan::BringOrcaForwardOnly)
         );
+        assert!(!is_orca_payload_cli_focusable(&folder_chat));
 
         let git_chat = serde_json::json!({
             "kind": "chat",
@@ -3229,6 +3441,88 @@ mod tests {
 
         let empty = serde_json::json!({ "kind": "chat" });
         assert!(resolve_orca_focus_plan(&empty).is_err());
+    }
+
+    #[test]
+    fn orca_structured_chat_auto_resolves_on_worktree_focus_while_terminals_stay_pane_scoped() {
+        let bot_chat_session = adapters::OrcaAgentSession {
+            orca_session_id: "sess-chat-42".into(),
+            kind: "chat".into(),
+            agent: "claude".into(),
+            state: "done".into(),
+            worktree_id: "folder:test-bot-workspace".into(),
+            workspace: Some("PR Reviewer".into()),
+            repo: None,
+            pane_key: Some("structured-agent-session-sess-chat-42:leaf-9".into()),
+            terminal_handle: None,
+            title: Some("PR Reviewer".into()),
+            last_assistant_message: Some("Review complete.".into()),
+            updated_at: None,
+        };
+        let req = build_orca_agent_attention_request(
+            &bot_chat_session,
+            AttentionPriority::Ready,
+            "Finished turn",
+            "Review complete.".into(),
+            Some("PR Reviewer"),
+        );
+        // Observable worktree-level prefix matches `OrcaContextEnricher` output (`orca:folder:...`).
+        assert_eq!(
+            req.auto_resolve
+                .as_ref()
+                .and_then(|r| r.context_key_prefix.as_deref()),
+            Some("orca:folder:test-bot-workspace")
+        );
+        let now = Utc::now();
+        let saved = sanitize_attention_request(req, now).unwrap();
+        let mut queue = shared_types::AttentionQueueState::new();
+        queue.upsert(saved, now);
+
+        // Visiting a different workspace does NOT auto-resolve.
+        let other_win = ActiveWindowInfo {
+            app_name: "Orca".into(),
+            context_key: Some("orca:folder:other-workspace".into()),
+            ..Default::default()
+        };
+        assert_eq!(queue.auto_resolve_for_window(&other_win, now), 0);
+
+        // Visiting the bot chat's workspace (no `pane:structured-agent-session-...`) DOES auto-resolve.
+        let chat_win = ActiveWindowInfo {
+            app_name: "Orca".into(),
+            context_key: Some("orca:folder:test-bot-workspace".into()),
+            ..Default::default()
+        };
+        assert_eq!(queue.auto_resolve_for_window(&chat_win, now), 1);
+
+        // Negative guard: terminal sessions keep exact pane-level prefix so sibling panes stay isolated.
+        let term_session = adapters::OrcaAgentSession {
+            orca_session_id: "sess-term-1".into(),
+            kind: "terminal".into(),
+            agent: "codex".into(),
+            state: "done".into(),
+            worktree_id: "repo::/tmp/acme".into(),
+            workspace: Some("main".into()),
+            repo: Some("acme".into()),
+            pane_key: Some("tab-1:leaf-a".into()),
+            terminal_handle: Some("term_a".into()),
+            title: Some("Terminal A".into()),
+            last_assistant_message: None,
+            updated_at: None,
+        };
+        let term_req = build_orca_agent_attention_request(
+            &term_session,
+            AttentionPriority::Ready,
+            "Finished turn",
+            "Done".into(),
+            None,
+        );
+        assert_eq!(
+            term_req
+                .auto_resolve
+                .as_ref()
+                .and_then(|r| r.context_key_prefix.as_deref()),
+            Some("orca:repo::/tmp/acme|pane:tab-1:leaf-a")
+        );
     }
 
     #[test]
@@ -3331,18 +3625,21 @@ mod tests {
                 AttentionPriority::Ready,
                 "Finished turn",
                 "Done".into(),
+                None,
             ),
             build_orca_agent_attention_request(
                 &idle_sibling_pane,
                 AttentionPriority::Ready,
                 "Finished turn",
                 "Ready".into(),
+                None,
             ),
             build_orca_agent_attention_request(
                 &resumed_chat_agent,
                 AttentionPriority::Ready,
                 "Finished turn",
                 "Done".into(),
+                None,
             ),
             PushAttentionItemRequest {
                 dedupe_key: Some("slack:eng".into()),
@@ -3890,9 +4187,21 @@ mod tests {
         assert!(queue.snooze(&saved.id, 15 * 60, now));
         let entries = queue.drain_pending_history();
         assert!(!entries.is_empty());
+        let (rev, items) = queue.take_dirty_items().expect("queue should be dirty");
+        let watches = Arc::new(ThreadWatchManager::new());
 
         // Previously panicked with `TryCurrentError` -> SIGABRT via `tokio::task::spawn_blocking`.
-        persist_attention_history_async(store, entries);
+        persist_attention_history_async(store.clone(), entries);
+        persist_attention_items_async(store.clone(), watches.clone(), rev, items.clone());
+
+        // Revision guard: an older revision must never overwrite a newer persisted state.
+        let newer_rev = rev + 1;
+        assert!(watches.persist_items_if_newer(&store, newer_rev, &[]).unwrap());
+        assert!(
+            !watches.persist_items_if_newer(&store, rev, &items).unwrap(),
+            "stale revision must be skipped"
+        );
+        assert!(store.load_attention_queue_items(now).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

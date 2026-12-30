@@ -899,8 +899,29 @@ export interface AccountProfile {
   connectedAtMs: number;
 }
 
+export type CloudConsentPurpose =
+  | "cloudSync"
+  | "productAnalytics"
+  | "modelTraining";
+
+export interface ConsentStamp {
+  policyVersion: string;
+  consentedPurposes: CloudConsentPurpose[];
+  consentedAt?: string | null;
+}
+
 export interface TraceSharingConfig {
+  /** Derived summary (`cloudSync || productAnalytics || modelTraining`). */
   optInEnabled: boolean;
+  /** Separate default-off opt-in for non-biometric cloud sync (never grants training). */
+  cloudSync: boolean;
+  /** Separate default-off opt-in for scrubbed aggregate product/friction analytics. */
+  productAnalytics: boolean;
+  /** Separate default-off opt-in for model training on scrubbed approved traces. */
+  modelTraining: boolean;
+  policyVersion?: string | null;
+  consentedAt?: string | null;
+  consentedAtMs?: number | null;
   includeDictationText: boolean;
   scrubPiiAndPaths: boolean;
   lastExportedAtMs?: number | null;
@@ -1750,6 +1771,7 @@ export interface MemoryDbTableCounts {
   devUtterances: number;
   devFrictionSignals: number;
   devFlags: number;
+  devCrashes?: number;
   shortcutUsageEvents?: number;
   mcpToolEvents?: number;
   workEpisodes: number;
@@ -1818,17 +1840,71 @@ export interface DevFrictionAnalyticsSummary {
   recentSignals: DevFrictionSignalRow[];
 }
 
+export interface DevCrashRow {
+  id: string;
+  tsMs: number;
+  kind: string;
+  signature: string;
+  message: string;
+  location?: string | null;
+  thread?: string | null;
+  appVersion: string;
+  gitHead?: string | null;
+  os: string;
+  sessionId?: string | null;
+  bundleDir: string;
+  osCrashPath?: string | null;
+  status: string;
+}
+
+export interface DevCrashSignatureBucket {
+  signature: string;
+  kind: string;
+  count: number;
+  lastSeenMs: number;
+  sampleMessage: string;
+  sampleLocation?: string | null;
+}
+
+export interface DevCrashCommitBucket {
+  gitHead: string;
+  sessions: number;
+  crashes: number;
+  crashFreeRate: number;
+}
+
+export interface DevCrashAnalyticsSummary {
+  sinceDays: number;
+  totalSessions: number;
+  crashedSessions: number;
+  crashFreeSessionRate: number;
+  totalCrashes: number;
+  openCrashes: number;
+  bySignature: DevCrashSignatureBucket[];
+  byCommit: DevCrashCommitBucket[];
+  recentCrashes: DevCrashRow[];
+}
+
+export interface FrontendCrashReportResult {
+  id: string;
+  signature: string;
+  bundleDir: string;
+  issueMarkdown: string;
+}
+
 export interface MyDataTelemetryAnalytics {
   dbPath: string;
   tableCounts: MemoryDbTableCounts;
   analytics: DevFrictionAnalyticsSummary;
   shortcutUsage?: ShortcutUsageAnalyticsSummary;
+  crashAnalytics?: DevCrashAnalyticsSummary;
 }
 
 export type MyDataDbTableName =
   | "dev_friction_signals"
   | "dev_utterances"
   | "dev_flags"
+  | "dev_crashes"
   | "shortcut_usage_events"
   | "work_episodes"
   | "work_events"
@@ -1909,6 +1985,7 @@ export interface TraceRedactionSample {
 export interface TraceExportPreview {
   userId?: string | null;
   optInEnabled: boolean;
+  consent: ConsentStamp;
   approvedEpisodeCount: number;
   totalEventCount: number;
   redactionCount: number;
@@ -1921,6 +1998,9 @@ export interface TraceExportManifest {
   exportedAtMs: number;
   userId: string;
   authProvider: string;
+  consent: ConsentStamp;
+  biometricVoiceprintsExcluded: boolean;
+  excludedLocalOnlyFiles: string[];
   episodeCount: number;
   eventCount: number;
   redactionCount: number;

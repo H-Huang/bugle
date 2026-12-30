@@ -49,13 +49,18 @@ User content only leaves your machine when **you** explicitly configure and enab
 - **Trigger Rule Webhooks:** Only fires to URLs you explicitly configure.
 - **Local MCP Server (`127.0.0.1:38421`):** Binds strictly to loopback with a per-install `0600` token. However, if you connect third-party coding agents (e.g., Claude Code, Cursor, Codex, Antigravity), those agents can read local screen/transcript context via MCP and transmit it to their own cloud AI providers under their terms.
 
-## 6. Biometric Data Notice
+## 6. Biometric Data Notice (Strictly Local-Only — Even in Any Cloud Tier)
 
-When you opt into **Owner Voice Lock**, Bugle computes a local numerical voiceprint embedding on your device so it can ignore background voices. Bugle's maintainers never receive, collect, store, sell, or have access to your voiceprint or audio clips. You may delete your voiceprint at any time in **Settings → Voice** or **Settings → My Data**.
+When you opt into **Owner Voice Lock**, Bugle computes a local 192-D numerical speaker voiceprint embedding (`voiceprints.json`) on your device so it can ignore background voices. **Biometric voiceprints are permanently excluded from trace exports and any optional cloud sync/upload tier** — Bugle's maintainers never receive, collect, store, sync, sell, or have access to your voiceprint or raw enrollment audio clips, even if you opt into Cloud Sync. Remote call speaker embeddings remain RAM-only and are never written to disk. You may delete your local voiceprint at any time in **Settings → Voice** or **Settings → My Data**.
 
-## 7. Future Opt-In Cloud Features
+## 7. Granular, Versioned Consent & Future Opt-In Cloud Features
 
-If Bugle introduces optional cloud sync, crash reporting, or data-sharing features in the future, they will remain **strictly opt-in** (disabled by default for existing and new users), require explicit granular consent, and be accompanied by an updated Privacy Policy before any data leaves your device.
+Any trace export or future hosted cloud feature is **strictly opt-in**, gated behind a connected account `userId`, and split into **three separate, default-off purpose toggles** in **Settings → My Data**:
+- **Cloud Sync (`cloudSync`):** Sync non-biometric data (settings, notes, approved records) across your devices. Sync-only data is **never** eligible for model training, and `voiceprints.json` is strictly excluded.
+- **Product Analytics (`productAnalytics`):** Share scrubbed usage, workflow, and product performance analytics (such as feature usage, app/workflow time patterns, and reliability insights) to understand how people work and improve Bugle.
+- **Model Training (`modelTraining`):** Contribute scrubbed, explicitly approved work traces to improve speech and workflow models.
+
+Every exported or uploaded record and manifest is stamped with `{ policyVersion, consentedPurposes, consentedAt }` so downstream pipelines can enforce exact purpose boundaries (for example, never training on sync-only records) and honor revocation or deletion cleanly. Enabling or revoking any purpose takes effect immediately; disconnecting your account automatically revokes all purposes.
 
 ## 8. Contact & Security Reports
 

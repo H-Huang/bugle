@@ -2249,6 +2249,27 @@ impl ContextStore {
         Ok(super::work_traces::list_attention_events(&conn, limit)?)
     }
 
+    pub fn replace_attention_queue_items(
+        &self,
+        items: &[shared_types::AttentionItem],
+    ) -> anyhow::Result<usize> {
+        let conn = self.db.lock();
+        let mut written = 0usize;
+        with_immediate_tx(&conn, |tx| {
+            written = super::work_traces::replace_attention_queue_items(tx, items)?;
+            Ok(())
+        })?;
+        Ok(written)
+    }
+
+    pub fn load_attention_queue_items(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<shared_types::AttentionItem>> {
+        let conn = self.db.lock();
+        Ok(super::work_traces::load_attention_queue_items(&conn, now)?)
+    }
+
     pub fn build_work_brief_data(
         &self,
         aliases: &[shared_types::ProjectAlias],
@@ -2421,6 +2442,11 @@ impl ContextStore {
                 "A connected account userId is required before exporting opt-in work traces."
             );
         }
+        if !options.consent.is_valid_for_export() {
+            anyhow::bail!(
+                "A versioned consent stamp (policyVersion, at least one consentedPurpose, and consentedAt) is required before exporting work traces."
+            );
+        }
         // Release the SQLite mutex before CPU-heavy regex scrubbing, SHA-256 hashing, and disk I/O.
         let details = {
             let conn = self.db.lock();
@@ -2486,6 +2512,70 @@ impl ContextStore {
     ) -> anyhow::Result<Vec<super::dev_telemetry::DevFlagRow>> {
         let conn = self.db.lock();
         Ok(super::dev_telemetry::list_dev_flags(&conn, query, limit)?)
+    }
+
+    pub fn insert_dev_session(
+        &self,
+        row: &super::dev_telemetry::DevSessionRow,
+    ) -> anyhow::Result<()> {
+        let conn = self.db.lock();
+        super::dev_telemetry::insert_dev_session(&conn, row)?;
+        Ok(())
+    }
+
+    pub fn mark_dev_session_clean_exit(
+        &self,
+        session_id: &str,
+        ended_ts_ms: i64,
+    ) -> anyhow::Result<bool> {
+        let conn = self.db.lock();
+        Ok(super::dev_telemetry::mark_dev_session_clean_exit(
+            &conn,
+            session_id,
+            ended_ts_ms,
+        )?)
+    }
+
+    pub fn insert_dev_crash(&self, row: &super::dev_telemetry::DevCrashRow) -> anyhow::Result<()> {
+        let conn = self.db.lock();
+        super::dev_telemetry::insert_dev_crash(&conn, row)?;
+        Ok(())
+    }
+
+    pub fn list_dev_crashes(
+        &self,
+        status: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<super::dev_telemetry::DevCrashRow>> {
+        let conn = self.db.lock();
+        Ok(super::dev_telemetry::list_dev_crashes(
+            &conn, status, query, limit,
+        )?)
+    }
+
+    pub fn update_dev_crash_status(&self, id: &str, status: &str) -> anyhow::Result<bool> {
+        let conn = self.db.lock();
+        Ok(super::dev_telemetry::update_dev_crash_status(
+            &conn, id, status,
+        )?)
+    }
+
+    pub fn query_dev_crash_analytics(
+        &self,
+        since_days: u32,
+        recent_limit: usize,
+    ) -> anyhow::Result<super::dev_telemetry::DevCrashAnalyticsSummary> {
+        let clamped_days = since_days.clamp(1, 365);
+        let since_ms =
+            Utc::now().timestamp_millis() - i64::from(clamped_days).saturating_mul(86_400_000);
+        let conn = self.db.lock();
+        Ok(super::dev_telemetry::query_dev_crash_analytics(
+            &conn,
+            since_ms,
+            clamped_days,
+            recent_limit,
+        )?)
     }
 
     pub fn insert_shortcut_usage_event(
@@ -3787,7 +3877,16 @@ mod tests {
             .expect("record dictation");
 
         // Unapproved episodes are not included in export preview or bundle.
-        let opts = TraceExportOptions::default();
+        let consent = shared_types::ConsentStamp {
+            policy_version: shared_types::CLOUD_CONSENT_POLICY_VERSION.to_string(),
+            consented_purposes: vec![shared_types::CloudConsentPurpose::CloudSync],
+            consented_at: Some("2026-12-30T18:05:00Z".to_string()),
+        };
+        let opts = TraceExportOptions {
+            include_dictation_text: true,
+            scrub_pii_and_paths: true,
+            consent: consent.clone(),
+        };
         let empty_preview = store
             .preview_approved_trace_export(Some("usr_abcdef1234567890"), true, &opts)
             .expect("empty preview");
@@ -3804,6 +3903,7 @@ mod tests {
         assert_eq!(preview.total_event_count, 1);
         assert!(preview.redaction_count >= 5);
         assert!(!preview.redaction_samples.is_empty());
+        assert_eq!(preview.consent, consent);
 
         // Missing user_id is rejected even if approved episodes exist.
         let exports_root = dir.join("trace-exports");
@@ -3811,17 +3911,40 @@ mod tests {
             .export_approved_work_traces(&exports_root, "   ", "google", &opts)
             .is_err());
 
+        // Missing consented purpose or consentedAt is strictly rejected even with valid user_id.
+        assert!(store
+            .export_approved_work_traces(
+                &exports_root,
+                "usr_abcdef1234567890",
+                "google",
+                &TraceExportOptions::default(),
+            )
+            .is_err());
+
         let result = store
             .export_approved_work_traces(&exports_root, "usr_abcdef1234567890", "google", &opts)
             .expect("export bundle");
+        assert_eq!(result.manifest.schema_version, crate::TRACE_EXPORT_SCHEMA_VERSION);
         assert_eq!(result.manifest.user_id, "usr_abcdef1234567890");
         assert_eq!(result.manifest.auth_provider, "google");
+        assert_eq!(result.manifest.consent, consent);
+        assert!(result.manifest.biometric_voiceprints_excluded);
+        assert_eq!(
+            result.manifest.excluded_local_only_files,
+            vec!["voiceprints.json".to_string()]
+        );
         assert_eq!(result.manifest.episode_count, 1);
         assert_eq!(result.manifest.event_count, 1);
         assert_eq!(result.manifest.episodes_jsonl_sha256.len(), 64);
 
         let jsonl = std::fs::read_to_string(&result.jsonl_path).expect("read jsonl");
         assert!(jsonl.contains("\"userId\":\"usr_abcdef1234567890\""));
+        assert!(jsonl.contains("\"policyVersion\":\"2026-12-30\""));
+        assert!(jsonl.contains("\"consentedPurposes\":[\"cloudSync\"]"));
+        assert!(jsonl.contains("\"consentedAt\":\"2026-12-30T18:05:00Z\""));
+        // Sync-only consent must never stamp modelTraining or productAnalytics.
+        assert!(!jsonl.contains("modelTraining"));
+        assert!(!jsonl.contains("productAnalytics"));
         assert!(!jsonl.contains("alice@example.com"));
         assert!(!jsonl.contains("bob@company.io"));
         assert!(!jsonl.contains("carol@corp.org"));
@@ -3841,6 +3964,7 @@ mod tests {
                 &TraceExportOptions {
                     include_dictation_text: false,
                     scrub_pii_and_paths: true,
+                    consent: consent.clone(),
                 },
             )
             .expect("structure-only preview");
@@ -3978,6 +4102,14 @@ mod tests {
                 &crate::TraceExportOptions {
                     include_dictation_text: false,
                     scrub_pii_and_paths: true,
+                    consent: shared_types::ConsentStamp {
+                        policy_version: shared_types::CLOUD_CONSENT_POLICY_VERSION.to_string(),
+                        consented_purposes: vec![
+                            shared_types::CloudConsentPurpose::CloudSync,
+                            shared_types::CloudConsentPurpose::ProductAnalytics,
+                        ],
+                        consented_at: Some("2026-12-30T19:00:00Z".to_string()),
+                    },
                 },
             )
             .expect("export");
@@ -4802,6 +4934,11 @@ mod tests {
                 &TraceExportOptions {
                     include_dictation_text: true,
                     scrub_pii_and_paths: true,
+                    consent: shared_types::ConsentStamp {
+                        policy_version: shared_types::CLOUD_CONSENT_POLICY_VERSION.to_string(),
+                        consented_purposes: vec![shared_types::CloudConsentPurpose::ModelTraining],
+                        consented_at: Some("2026-12-30T19:00:00Z".to_string()),
+                    },
                 },
             )
             .unwrap();
@@ -4911,6 +5048,85 @@ mod tests {
         assert!(!flags[0].typed_text.as_deref().unwrap_or("").contains(dummy_key));
         assert!(!flags[0].corrected_text.as_deref().unwrap_or("").contains(dummy_key));
         assert!(!flags[0].note.as_deref().unwrap_or("").contains(dummy_key));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attention_queue_items_roundtrip_filters_expired_redacts_display_and_clears() {
+        let dir = std::env::temp_dir().join(format!("bugle-att-queue-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("memory.db");
+        let store = ContextStore::open_persistent(
+            db_path.clone(),
+            dir.join("frames"),
+            dir.join("latest.json"),
+        )
+        .expect("open persistent store");
+        let now = Utc::now();
+        let dummy_key = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+
+        let live = shared_types::AttentionItem {
+            id: "item-live".into(),
+            dedupe_key: "orca:term_alpha".into(),
+            source_id: "orca".into(),
+            source_label: "Orca".into(),
+            title: format!("Review {dummy_key}"),
+            subtitle: Some("acme · main".into()),
+            reason: "Asking a question".into(),
+            preview: format!("Token {dummy_key} ssn 123-45-6789"),
+            priority: shared_types::AttentionPriority::Blocked,
+            focus_target: shared_types::AttentionFocusTarget::AdapterTarget {
+                adapter_id: "orca".into(),
+                payload: serde_json::json!({
+                    "handle": "term_alpha",
+                    "worktreeId": "/Users/dev/orca/workspaces/acme/main",
+                    "canCliFocus": true
+                }),
+            },
+            auto_resolve: Some(shared_types::AttentionAutoResolve {
+                context_key_prefix: Some("orca:/Users/dev/orca/workspaces/acme/main".into()),
+                ..Default::default()
+            }),
+            created_at: now - chrono::Duration::seconds(20),
+            updated_at: now,
+            snoozed_until: Some(now + chrono::Duration::seconds(300)),
+            expires_at: Some(now + chrono::Duration::seconds(3600)),
+        };
+
+        let mut expired = live.clone();
+        expired.id = "item-expired".into();
+        expired.dedupe_key = "orca:term_old".into();
+        expired.expires_at = Some(now - chrono::Duration::seconds(10));
+
+        assert_eq!(
+            store
+                .replace_attention_queue_items(&[live.clone(), expired])
+                .unwrap(),
+            2
+        );
+
+        // Re-open the DB from disk to verify real SQLite persistence across restarts.
+        drop(store);
+        let reopened = ContextStore::open_persistent(
+            db_path,
+            dir.join("frames"),
+            dir.join("latest.json"),
+        )
+        .expect("reopen persistent store");
+        let loaded = reopened.load_attention_queue_items(now).unwrap();
+        assert_eq!(loaded.len(), 1, "expired row must not be loaded");
+        assert_eq!(loaded[0].id, "item-live");
+        assert_eq!(loaded[0].dedupe_key, "orca:term_alpha");
+        assert!(loaded[0].snoozed_until.is_some());
+        assert_eq!(loaded[0].focus_target, live.focus_target);
+        assert!(!loaded[0].title.contains(dummy_key));
+        assert!(!loaded[0].preview.contains(dummy_key));
+        assert!(!loaded[0].preview.contains("123-45-6789"));
+
+        // Replacing with an empty queue clears all rows.
+        assert_eq!(reopened.replace_attention_queue_items(&[]).unwrap(), 0);
+        assert!(reopened.load_attention_queue_items(now).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

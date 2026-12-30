@@ -378,6 +378,25 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     ],
   },
   {
+    id: "cloud-consent",
+    tab: "data",
+    tabLabel: "My Data",
+    title: "Account & granular cloud consent",
+    description:
+      "Separate default-off opt-in toggles for Cloud Sync, Product Analytics, and Model Training with versioned consent stamps; voiceprints stay strictly on-device",
+    keywords: [
+      "cloud sync",
+      "product analytics",
+      "model training",
+      "cloud consent",
+      "trace sharing",
+      "consent stamp",
+      "policy version",
+      "biometric",
+      "voiceprints local",
+    ],
+  },
+  {
     id: "data-storage",
     tab: "data",
     tabLabel: "My Data",

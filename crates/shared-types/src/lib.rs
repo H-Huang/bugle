@@ -2320,13 +2320,141 @@ pub struct AccountProfile {
     pub connected_at_ms: i64,
 }
 
+/// Current Privacy Policy / cloud consent schema version stamped onto every consented record.
+pub const CLOUD_CONSENT_POLICY_VERSION: &str = "2026-12-30";
+
+/// Local data store IDs containing biometric data that must NEVER be synced, exported, or uploaded
+/// to any cloud service — even if the user enables all cloud consent purposes.
+pub const LOCAL_ONLY_BIOMETRIC_STORE_IDS: &[&str] = &["voiceprints"];
+
+/// Local filenames containing biometric data that must NEVER leave the user's device.
+pub const LOCAL_ONLY_BIOMETRIC_FILENAMES: &[&str] = &["voiceprints.json"];
+
+/// Returns `true` if `name_or_path` refers to a strictly local-only biometric artifact
+/// (such as `voiceprints.json` or an owner voiceprint / speaker embedding field) that must
+/// be excluded from all trace exports and any future cloud sync/upload pipelines.
+pub fn is_local_only_biometric_artifact(name_or_path: &str) -> bool {
+    let lower = name_or_path.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let normalized = lower.replace('\\', "/");
+    let segments = normalized.split('/').filter(|s| !s.is_empty());
+    for seg in segments {
+        if LOCAL_ONLY_BIOMETRIC_FILENAMES.contains(&seg)
+            || LOCAL_ONLY_BIOMETRIC_STORE_IDS.contains(&seg)
+            || seg.contains("voiceprint")
+            || seg.contains("speaker_embedding")
+            || seg.contains("speakerembedding")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Separate, default-off consent purposes for opt-in trace exports and any future cloud tier.
+/// Each purpose is independent so sync-only records can never be accidentally used for model training.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub enum CloudConsentPurpose {
+    /// Sync non-biometric user data (settings, notes, approved traces) across devices.
+    /// Explicitly excludes `voiceprints.json` and is NEVER consent for model training.
+    CloudSync,
+    /// Share scrubbed usage, workflow, and product performance analytics (such as feature usage
+    /// and time spent across apps/workflows) to improve Bugle.
+    ProductAnalytics,
+    /// Contribute scrubbed approved work traces for model training / evaluation.
+    ModelTraining,
+}
+
+impl CloudConsentPurpose {
+    pub const ALL: [CloudConsentPurpose; 3] = [
+        CloudConsentPurpose::CloudSync,
+        CloudConsentPurpose::ProductAnalytics,
+        CloudConsentPurpose::ModelTraining,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CloudConsentPurpose::CloudSync => "cloudSync",
+            CloudConsentPurpose::ProductAnalytics => "productAnalytics",
+            CloudConsentPurpose::ModelTraining => "modelTraining",
+        }
+    }
+}
+
+/// Immutable consent provenance stamped onto every exported/uploaded record and bundle manifest.
+/// Proves exactly which policy version and purpose(s) a record was consented under at export time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsentStamp {
+    /// Privacy policy / consent version active when consent was granted (e.g. `"2026-12-30"`).
+    pub policy_version: String,
+    /// Explicit purposes consented by the user for this record (canonical order, deduplicated).
+    #[serde(default)]
+    pub consented_purposes: Vec<CloudConsentPurpose>,
+    /// RFC 3339 UTC timestamp when the user granted the current consented purpose set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consented_at: Option<String>,
+}
+
+impl Default for ConsentStamp {
+    fn default() -> Self {
+        Self {
+            policy_version: CLOUD_CONSENT_POLICY_VERSION.to_string(),
+            consented_purposes: Vec::new(),
+            consented_at: None,
+        }
+    }
+}
+
+impl ConsentStamp {
+    /// Returns `true` if this record is explicitly consented for `purpose`.
+    pub fn allows(&self, purpose: CloudConsentPurpose) -> bool {
+        self.consented_purposes.contains(&purpose)
+    }
+
+    /// Returns `true` if this stamp carries a non-empty policy version, at least one explicit
+    /// purpose, and a non-empty consent timestamp — required before any export or cloud upload.
+    pub fn is_valid_for_export(&self) -> bool {
+        !self.policy_version.trim().is_empty()
+            && !self.consented_purposes.is_empty()
+            && self
+                .consented_at
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TraceSharingConfig {
-    /// Opt-in gate for exporting/sharing curated work traces. Effectively `false` unless
-    /// `AppSettings.account` is connected with a non-empty `user_id`.
+    /// Derived convenience summary (`cloud_sync || product_analytics || model_training`).
+    /// Kept for backwards compatibility with legacy `settings.json` files; never grants any
+    /// purpose on its own without at least one explicit purpose flag enabled.
     #[serde(default)]
     pub opt_in_enabled: bool,
+    /// Separate, default-off opt-in for non-biometric cloud sync (settings, notes, approved traces).
+    /// Voiceprints (`voiceprints.json`) always stay strictly local-only.
+    #[serde(default)]
+    pub cloud_sync: bool,
+    /// Separate, default-off opt-in for scrubbed usage, workflow, and product analytics.
+    #[serde(default)]
+    pub product_analytics: bool,
+    /// Separate, default-off opt-in for model training on scrubbed approved traces.
+    #[serde(default)]
+    pub model_training: bool,
+    /// Privacy Policy / consent version acknowledged when any purpose above was granted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<String>,
+    /// RFC 3339 UTC timestamp when the active consented purpose set was granted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consented_at: Option<String>,
+    /// Epoch milliseconds matching `consented_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consented_at_ms: Option<i64>,
     /// Include scrubbed dictation and Ask HUD summaries in exported traces (disable for
     /// structure-only app/workflow sequences).
     #[serde(default = "default_true")]
@@ -2343,9 +2471,123 @@ impl Default for TraceSharingConfig {
     fn default() -> Self {
         Self {
             opt_in_enabled: false,
+            cloud_sync: false,
+            product_analytics: false,
+            model_training: false,
+            policy_version: None,
+            consented_at: None,
+            consented_at_ms: None,
             include_dictation_text: true,
             scrub_pii_and_paths: true,
             last_exported_at_ms: None,
+        }
+    }
+}
+
+impl TraceSharingConfig {
+    /// Returns the explicitly enabled consent purposes in canonical order.
+    pub fn consented_purposes(&self) -> Vec<CloudConsentPurpose> {
+        let mut out = Vec::with_capacity(3);
+        if self.cloud_sync {
+            out.push(CloudConsentPurpose::CloudSync);
+        }
+        if self.product_analytics {
+            out.push(CloudConsentPurpose::ProductAnalytics);
+        }
+        if self.model_training {
+            out.push(CloudConsentPurpose::ModelTraining);
+        }
+        out
+    }
+
+    /// True if at least one explicit granular purpose flag is enabled.
+    pub fn has_any_consented_purpose(&self) -> bool {
+        self.cloud_sync || self.product_analytics || self.model_training
+    }
+
+    /// Revokes every cloud consent purpose and clears versioned consent metadata.
+    pub fn revoke_all(&mut self) {
+        self.opt_in_enabled = false;
+        self.cloud_sync = false;
+        self.product_analytics = false;
+        self.model_training = false;
+        self.policy_version = None;
+        self.consented_at = None;
+        self.consented_at_ms = None;
+    }
+
+    /// Enforces account-gating and keeps derived `opt_in_enabled` & consent metadata consistent.
+    /// Returns `true` if any field was modified.
+    pub fn normalize_for_account(&mut self, has_connected_account: bool) -> bool {
+        let before = self.clone();
+        if !has_connected_account {
+            self.revoke_all();
+        } else {
+            let any_purpose = self.has_any_consented_purpose();
+            self.opt_in_enabled = any_purpose;
+            if !any_purpose {
+                self.policy_version = None;
+                self.consented_at = None;
+                self.consented_at_ms = None;
+            } else {
+                if self
+                    .policy_version
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    self.policy_version = Some(CLOUD_CONSENT_POLICY_VERSION.to_string());
+                }
+                if self
+                    .consented_at
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    if let Some(ms) = self.consented_at_ms {
+                        if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+                        {
+                            self.consented_at = Some(dt.to_rfc3339());
+                        }
+                    }
+                }
+            }
+        }
+        *self != before
+    }
+
+    /// Builds the versioned `ConsentStamp` reflecting currently enabled purposes.
+    /// When `has_connected_account` is `false`, always returns an empty unconsented stamp.
+    pub fn consent_stamp(&self, has_connected_account: bool) -> ConsentStamp {
+        if !has_connected_account || !self.has_any_consented_purpose() {
+            return ConsentStamp {
+                policy_version: CLOUD_CONSENT_POLICY_VERSION.to_string(),
+                consented_purposes: Vec::new(),
+                consented_at: None,
+            };
+        }
+        let policy_version = self
+            .policy_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(CLOUD_CONSENT_POLICY_VERSION)
+            .to_string();
+        let consented_at = self
+            .consented_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.consented_at_ms
+                    .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+                    .map(|dt| dt.to_rfc3339())
+            });
+        ConsentStamp {
+            policy_version,
+            consented_purposes: self.consented_purposes(),
+            consented_at,
         }
     }
 }
@@ -2453,10 +2695,16 @@ impl AppSettings {
             .filter(|id| !id.is_empty())
     }
 
-    /// True ONLY when an account with a valid `user_id` is connected AND the user explicitly
-    /// opted in to work trace sharing.
+    /// True ONLY when an account with a valid `user_id` is connected AND at least one explicit
+    /// granular cloud consent purpose (`cloud_sync`, `product_analytics`, or `model_training`) is enabled.
     pub fn trace_sharing_effectively_enabled(&self) -> bool {
-        self.trace_sharing.opt_in_enabled && self.connected_user_id().is_some()
+        self.connected_user_id().is_some() && self.trace_sharing.has_any_consented_purpose()
+    }
+
+    /// Returns the active versioned `ConsentStamp` for trace export / cloud sync.
+    pub fn trace_sharing_consent_stamp(&self) -> ConsentStamp {
+        self.trace_sharing
+            .consent_stamp(self.connected_user_id().is_some())
     }
     /// Returns the canonical top-level HUD mode ("input" | "ask" | "call") to restore.
     /// Falls back to `active_target.kind` for legacy settings files that predate `last_hud_mode`.
@@ -2843,5 +3091,85 @@ mod tests {
         cfg.enabled = true;
         cfg.auto_system_audio = false;
         assert!(!cfg.allows_auto_system_audio());
+    }
+
+    #[test]
+    fn granular_cloud_consent_defaults_legacy_migration_account_gating_and_biometric_guard() {
+        let mut settings = AppSettings::default();
+        assert!(!settings.trace_sharing.opt_in_enabled);
+        assert!(!settings.trace_sharing.cloud_sync);
+        assert!(!settings.trace_sharing.product_analytics);
+        assert!(!settings.trace_sharing.model_training);
+        assert!(settings.trace_sharing.policy_version.is_none());
+        assert!(settings.trace_sharing.consented_at.is_none());
+        assert!(!settings.trace_sharing_effectively_enabled());
+        assert!(!settings.trace_sharing_consent_stamp().is_valid_for_export());
+
+        // Legacy settings.json with generic `optInEnabled: true` MUST NOT silently grant any purpose.
+        let legacy: TraceSharingConfig = serde_json::from_str(
+            r#"{"optInEnabled":true,"includeDictationText":true,"scrubPiiAndPaths":true}"#,
+        )
+        .expect("deserialize legacy traceSharing");
+        assert!(!legacy.cloud_sync);
+        assert!(!legacy.product_analytics);
+        assert!(!legacy.model_training);
+        assert!(legacy.consented_purposes().is_empty());
+        let mut legacy_normalized = legacy;
+        assert!(legacy_normalized.normalize_for_account(true));
+        assert!(!legacy_normalized.opt_in_enabled);
+
+        // Connected account + Cloud Sync only -> stamp allows CloudSync ONLY (never ModelTraining).
+        settings.account = Some(AccountProfile {
+            user_id: "usr_a1b2c3d4e5f60718".to_string(),
+            provider: AccountAuthProvider::Google,
+            email: Some("user@example.com".to_string()),
+            display_name: Some("Alex".to_string()),
+            connected_at_ms: 1_767_117_900_000,
+        });
+        settings.trace_sharing.cloud_sync = true;
+        settings.trace_sharing.policy_version = Some(CLOUD_CONSENT_POLICY_VERSION.to_string());
+        settings.trace_sharing.consented_at = Some("2026-12-30T18:05:00Z".to_string());
+        settings.trace_sharing.normalize_for_account(true);
+        assert!(settings.trace_sharing.opt_in_enabled);
+        assert!(settings.trace_sharing_effectively_enabled());
+
+        let stamp = settings.trace_sharing_consent_stamp();
+        assert!(stamp.is_valid_for_export());
+        assert_eq!(stamp.policy_version, CLOUD_CONSENT_POLICY_VERSION);
+        assert_eq!(stamp.consented_purposes, vec![CloudConsentPurpose::CloudSync]);
+        assert!(stamp.allows(CloudConsentPurpose::CloudSync));
+        assert!(!stamp.allows(CloudConsentPurpose::ProductAnalytics));
+        assert!(!stamp.allows(CloudConsentPurpose::ModelTraining));
+
+        let stamp_json = serde_json::to_value(&stamp).unwrap();
+        assert_eq!(stamp_json["policyVersion"], CLOUD_CONSENT_POLICY_VERSION);
+        assert_eq!(stamp_json["consentedPurposes"], serde_json::json!(["cloudSync"]));
+        assert_eq!(stamp_json["consentedAt"], "2026-12-30T18:05:00Z");
+
+        // Disconnecting account revokes every granular purpose and clears consent metadata.
+        settings.account = None;
+        assert!(settings.trace_sharing.normalize_for_account(false));
+        assert!(!settings.trace_sharing.opt_in_enabled);
+        assert!(!settings.trace_sharing.cloud_sync);
+        assert!(!settings.trace_sharing.product_analytics);
+        assert!(!settings.trace_sharing.model_training);
+        assert!(settings.trace_sharing.policy_version.is_none());
+        assert!(settings.trace_sharing.consented_at.is_none());
+        assert!(!settings.trace_sharing_effectively_enabled());
+
+        // Local-only biometric guard rejects voiceprint stores/paths and allows non-biometric files.
+        assert!(is_local_only_biometric_artifact("voiceprints.json"));
+        assert!(is_local_only_biometric_artifact(
+            "/Users/dev/Library/Application Support/bugle/voiceprints.json"
+        ));
+        assert!(is_local_only_biometric_artifact(
+            r"C:\Users\dev\AppData\Roaming\bugle\voiceprints.json"
+        ));
+        assert!(is_local_only_biometric_artifact("voiceprints"));
+        assert!(is_local_only_biometric_artifact("owner_voiceprint"));
+        assert!(is_local_only_biometric_artifact("speaker_embedding"));
+        assert!(!is_local_only_biometric_artifact("settings.json"));
+        assert!(!is_local_only_biometric_artifact("episodes.jsonl"));
+        assert!(!is_local_only_biometric_artifact("memory.db"));
     }
 }

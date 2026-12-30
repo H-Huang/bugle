@@ -215,9 +215,30 @@ function loadTelemetryByCommit(dbPath, baselineDays) {
      GROUP BY sha7;`
   );
 
-  // Fail closed on any partial SQLite read error (e.g. SQLITE_BUSY) so flagged or regressed
-  // commits are never silently promoted as RC_READY with zeroed flags/signals.
-  if (!uttRows || !sigRows || !flagRows) {
+  // Gracefully support older memory.db files that predate dev_crashes, while still failing closed
+  // on SQLITE_BUSY / read failures when the table exists.
+  const crashTableCheck = querySqliteJson(
+    dbPath,
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dev_crashes';`
+  );
+  const crashRows =
+    crashTableCheck === null
+      ? null
+      : crashTableCheck.length > 0
+        ? querySqliteJson(
+            dbPath,
+            `SELECT LOWER(SUBSTR(TRIM(git_head), 1, 7)) AS sha7, COUNT(*) AS crashes
+             FROM dev_crashes
+             WHERE git_head IS NOT NULL
+               AND TRIM(git_head) != ''
+               AND status != 'ignored'
+             GROUP BY sha7;`
+          )
+        : [];
+
+  // Fail closed on any partial SQLite read error (e.g. SQLITE_BUSY) so flagged, crashed, or regressed
+  // commits are never silently promoted as RC_READY with zeroed flags/signals/crashes.
+  if (!uttRows || !sigRows || !flagRows || !crashRows) {
     console.error(
       `[rc:check] Warning: partial SQLite telemetry read failure at ${dbPath}; withholding local telemetry verdict.`
     );
@@ -234,6 +255,7 @@ function loadTelemetryByCommit(dbPath, baselineDays) {
         heavyBackspaces: 0,
         missedSubmits: 0,
         manualFlags: 0,
+        crashes: 0,
       };
       byShortSha.set(sha7, entry);
     }
@@ -253,6 +275,9 @@ function loadTelemetryByCommit(dbPath, baselineDays) {
   for (const r of flagRows) {
     if (r.sha7) ensure(r.sha7).manualFlags = Number(r.flags || 0);
   }
+  for (const r of crashRows) {
+    if (r.sha7) ensure(r.sha7).crashes = Number(r.crashes || 0);
+  }
 
   return { available: true, baselineRate, baselineUtterances: baseUtt, byShortSha };
 }
@@ -267,6 +292,7 @@ function evaluateCommit(commit, lkgTags, telemetry, opts) {
     heavyBackspaces: 0,
     missedSubmits: 0,
     manualFlags: 0,
+    crashes: 0,
   };
   const frictionRate = stats.utterances > 0 ? stats.signals / stats.utterances : null;
   const regressionThreshold = Math.max(0.1, telemetry.baselineRate * 2.0);
@@ -276,9 +302,12 @@ function evaluateCommit(commit, lkgTags, telemetry, opts) {
     frictionRate >= regressionThreshold;
   const hasSoak = telemetry.available && stats.utterances >= opts.minUtterances;
   const flagged = stats.manualFlags > 0;
+  const crashed = stats.crashes > 0;
 
   let status = "UNVERIFIED";
-  if (flagged) {
+  if (crashed) {
+    status = "CRASH_VETO";
+  } else if (flagged) {
     status = "FLAGGED";
   } else if (frictionSpike) {
     status = "FRICTION_SPIKE";
@@ -301,6 +330,7 @@ function evaluateCommit(commit, lkgTags, telemetry, opts) {
     missedSubmits: stats.missedSubmits,
     frictionRate,
     manualFlags: stats.manualFlags,
+    crashes: stats.crashes,
     status,
   };
 }
@@ -331,7 +361,14 @@ function main() {
   const evaluated = commits.map((c) => evaluateCommit(c, lkgTags, telemetry, opts));
 
   const bestRcReady = evaluated.find((e) => e.status === "RC_READY") || null;
-  const bestCiGreen = evaluated.find((e) => e.ciGreen && e.status !== "FLAGGED" && e.status !== "FRICTION_SPIKE") || null;
+  const bestCiGreen =
+    evaluated.find(
+      (e) =>
+        e.ciGreen &&
+        e.status !== "CRASH_VETO" &&
+        e.status !== "FLAGGED" &&
+        e.status !== "FRICTION_SPIKE"
+    ) || null;
 
   if (opts.json) {
     console.log(
@@ -369,18 +406,19 @@ function main() {
   console.log("");
 
   console.log(
-    "SHA     | Date       | CI LKG |  Utt | Frict | Flags | Status         | Commit"
+    "SHA     | Date       | CI LKG |  Utt | Frict | Flags | Crash | Status         | Commit"
   );
   console.log(
-    "────────┼────────────┼────────┼──────┼───────┼───────┼────────────────┼──────────────────────────────"
+    "────────┼────────────┼────────┼──────┼───────┼───────┼───────┼────────────────┼──────────────────────────────"
   );
   for (const row of evaluated) {
     const ciCell = row.ciGreen ? "  yes " : "   -  ";
     const uttCell = String(row.utterances).padStart(4);
     const flagCell = String(row.manualFlags).padStart(5);
+    const crashCell = String(row.crashes).padStart(5);
     const statusCell = row.status.padEnd(14);
     console.log(
-      `${row.shortSha} | ${row.date} | ${ciCell} | ${uttCell} | ${formatPct(row.frictionRate)} | ${flagCell} | ${statusCell} | ${clip(row.subject, 44)}`
+      `${row.shortSha} | ${row.date} | ${ciCell} | ${uttCell} | ${formatPct(row.frictionRate)} | ${flagCell} | ${crashCell} | ${statusCell} | ${clip(row.subject, 44)}`
     );
   }
 

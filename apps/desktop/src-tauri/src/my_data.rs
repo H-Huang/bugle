@@ -78,6 +78,7 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
     let dev_rec_clips = count_dir_entries(&dev_rec_dir.join("clips"));
     let dev_rec_signals = count_dir_entries(&dev_rec_dir.join("signals"));
     let dev_rec_flags = count_dir_entries(&dev_rec_dir.join("flags"));
+    let dev_rec_crashes = count_dir_entries(&dev_rec_dir.join("crashes"));
     let voiceprints_path = root.join("voiceprints.json");
     let voiceprints_bytes = dir_size_bytes(&voiceprints_path);
     let voiceprints_count = usize::from(state.owner_voiceprint.read().is_some());
@@ -162,13 +163,13 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
         DataStoreSummary {
             id: "devRecorder".to_string(),
             label: "Dev Flight Recorder".to_string(),
-            description: "3-tier local audio & log bundles: rolling clips, rolling friction signals, and permanent manual flags.".to_string(),
-            item_count: dev_rec_clips + dev_rec_signals + dev_rec_flags,
+            description: "Local audio, crash, and log bundles: rolling clips, friction signals, manual flags, and permanent crash reports.".to_string(),
+            item_count: dev_rec_clips + dev_rec_signals + dev_rec_flags + dev_rec_crashes,
             size_bytes: dev_rec_bytes,
             path: dev_rec_dir.to_string_lossy().to_string(),
             used_for_local_training: false,
             retention_note: format!(
-                "Clips {}m · Signals 7d · Flags permanent",
+                "Clips {}m · Signals 7d · Flags & Crashes permanent",
                 dev_rec_cfg.clip_retention_mins
             ),
         },
@@ -525,6 +526,7 @@ pub struct MyDataTelemetryAnalytics {
     pub table_counts: context_engine::MemoryDbTableCounts,
     pub analytics: context_engine::DevFrictionAnalyticsSummary,
     pub shortcut_usage: context_engine::ShortcutUsageAnalyticsSummary,
+    pub crash_analytics: context_engine::DevCrashAnalyticsSummary,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -609,11 +611,16 @@ pub async fn get_my_data_friction_analytics(
             .store
             .query_shortcut_usage_analytics(days, 25)
             .unwrap_or_default();
+        let crash_analytics = st
+            .store
+            .query_dev_crash_analytics(days, recent)
+            .unwrap_or_default();
         Ok(MyDataTelemetryAnalytics {
             db_path: memory_db_path_for(&st).to_string_lossy().to_string(),
             table_counts,
             analytics,
             shortcut_usage,
+            crash_analytics,
         })
     })
     .await
@@ -811,6 +818,42 @@ pub async fn query_my_data_db_table(
                     })
                     .collect();
                 (counts.dev_flags, rows)
+            }
+            "dev_crashes" => {
+                let items = st
+                    .store
+                    .list_dev_crashes(status_opt, q, limit)
+                    .map_err(|e| format!("failed to query dev_crashes: {e}"))?;
+                let rows = items
+                    .into_iter()
+                    .map(|row| {
+                        let mut meta = vec![format!("v{}", row.app_version), row.os.clone()];
+                        if let Some(ref loc) = row.location {
+                            meta.push(loc.clone());
+                        }
+                        if let Some(ref gh) = row.git_head {
+                            meta.push(format!("@{gh}"));
+                        }
+                        if row.os_crash_path.is_some() {
+                            meta.push(".ips attached".to_string());
+                        }
+                        let artifact_path =
+                            resolve_dev_recorder_artifact_path(Some(&row.bundle_dir));
+                        let raw_json = serde_json::to_value(&row).unwrap_or(serde_json::Value::Null);
+                        MyDataTableRow {
+                            id: row.id,
+                            ts_ms: row.ts_ms,
+                            primary_label: row.signature,
+                            badge: row.kind,
+                            status: Some(row.status),
+                            summary: row.message,
+                            meta,
+                            artifact_path,
+                            raw_json,
+                        }
+                    })
+                    .collect();
+                (counts.dev_crashes, rows)
             }
             "shortcut_usage_events" => {
                 let items = st
@@ -1183,6 +1226,29 @@ pub async fn set_friction_signal_status(
 }
 
 #[tauri::command]
+pub async fn set_crash_status(
+    state: State<'_, AppState>,
+    id: String,
+    status: String,
+) -> Result<bool, String> {
+    let normalized = match status.trim().to_ascii_lowercase().as_str() {
+        "open" => "open",
+        "resolved" => "resolved",
+        "ignored" => "ignored",
+        other => return Err(format!("invalid crash status: {other}")),
+    };
+    let st = state.inner().clone();
+    let status_owned = normalized.to_string();
+    tokio::task::spawn_blocking(move || {
+        st.store
+            .update_dev_crash_status(&id, &status_owned)
+            .map_err(|e| format!("failed to update crash status: {e}"))
+    })
+    .await
+    .map_err(|e| format!("crash status worker error: {e}"))?
+}
+
+#[tauri::command]
 pub async fn list_my_data_work_episodes(
     state: State<'_, AppState>,
     share_state: Option<String>,
@@ -1320,8 +1386,8 @@ pub async fn disconnect_trace_account(
     let updated = {
         let mut guard = st.settings.write();
         guard.account = None;
-        // Opt-in trace sharing is strictly tied to a connected account userId.
-        guard.trace_sharing.opt_in_enabled = false;
+        // All granular cloud consent purposes are strictly tied to a connected account userId.
+        guard.trace_sharing.revoke_all();
         guard.clone()
     };
     let settings_lock = st.settings.clone();
@@ -1341,14 +1407,58 @@ pub async fn set_trace_sharing_config(
     let st = state.inner().clone();
     let updated = {
         let mut guard = st.settings.write();
-        if config.opt_in_enabled && guard.connected_user_id().is_none() {
+        let any_purpose = config.has_any_consented_purpose();
+        if (any_purpose || config.opt_in_enabled) && guard.connected_user_id().is_none() {
             return Err(
-                "Connect an account (userId) before opting in to work trace sharing.".to_string(),
+                "Connect an account (userId) before enabling any cloud consent purpose."
+                    .to_string(),
             );
         }
-        let prev_last_export = guard.trace_sharing.last_exported_at_ms;
+        if config.opt_in_enabled && !any_purpose {
+            return Err(
+                "Select at least one explicit consent purpose (Cloud Sync, Product Analytics, or Model Training)."
+                    .to_string(),
+            );
+        }
+
+        let prev = &guard.trace_sharing;
+        let prev_last_export = prev.last_exported_at_ms;
+        let current_policy = shared_types::CLOUD_CONSENT_POLICY_VERSION;
+        let same_purposes_and_policy = prev.cloud_sync == config.cloud_sync
+            && prev.product_analytics == config.product_analytics
+            && prev.model_training == config.model_training
+            && prev.policy_version.as_deref() == Some(current_policy)
+            && prev
+                .consented_at
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+
+        let (policy_version, consented_at, consented_at_ms) = if !any_purpose {
+            (None, None, None)
+        } else if same_purposes_and_policy {
+            (
+                prev.policy_version.clone(),
+                prev.consented_at.clone(),
+                prev.consented_at_ms,
+            )
+        } else {
+            let now = chrono::Utc::now();
+            (
+                Some(current_policy.to_string()),
+                Some(now.to_rfc3339()),
+                Some(now.timestamp_millis()),
+            )
+        };
+
         guard.trace_sharing = shared_types::TraceSharingConfig {
-            opt_in_enabled: config.opt_in_enabled,
+            opt_in_enabled: any_purpose,
+            cloud_sync: config.cloud_sync,
+            product_analytics: config.product_analytics,
+            model_training: config.model_training,
+            policy_version,
+            consented_at,
+            consented_at_ms,
             include_dictation_text: config.include_dictation_text,
             scrub_pii_and_paths: config.scrub_pii_and_paths,
             last_exported_at_ms: config.last_exported_at_ms.or(prev_last_export),
@@ -1377,6 +1487,7 @@ pub async fn preview_my_data_trace_export(
             context_engine::TraceExportOptions {
                 include_dictation_text: guard.trace_sharing.include_dictation_text,
                 scrub_pii_and_paths: guard.trace_sharing.scrub_pii_and_paths,
+                consent: guard.trace_sharing_consent_stamp(),
             },
         )
     };
@@ -1403,11 +1514,20 @@ pub async fn export_my_data_work_traces(
         if uid.is_empty() {
             return Err("Connected account is missing a valid userId.".to_string());
         }
-        if !guard.trace_sharing.opt_in_enabled {
+        if !guard.trace_sharing_effectively_enabled() {
             return Err(
-                "Enable Opt-In Trace Sharing before exporting your approved work traces."
+                "Enable at least one explicit consent purpose (Cloud Sync, Product Analytics, or Model Training) before exporting your approved work traces."
                     .to_string(),
             );
+        }
+        let mut consent = guard.trace_sharing_consent_stamp();
+        if consent
+            .consented_at
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            consent.consented_at = Some(chrono::Utc::now().to_rfc3339());
         }
         (
             uid.to_string(),
@@ -1415,6 +1535,7 @@ pub async fn export_my_data_work_traces(
             context_engine::TraceExportOptions {
                 include_dictation_text: guard.trace_sharing.include_dictation_text,
                 scrub_pii_and_paths: guard.trace_sharing.scrub_pii_and_paths,
+                consent,
             },
         )
     };

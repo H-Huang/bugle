@@ -64,6 +64,12 @@ export const DEFAULT_GHOST_CURSOR_SETTINGS: GhostCursorSettings = {
 
 export const DEFAULT_TRACE_SHARING: TraceSharingConfig = {
   optInEnabled: false,
+  cloudSync: false,
+  productAnalytics: false,
+  modelTraining: false,
+  policyVersion: null,
+  consentedAt: null,
+  consentedAtMs: null,
   includeDictationText: true,
   scrubPiiAndPaths: true,
   lastExportedAtMs: null,

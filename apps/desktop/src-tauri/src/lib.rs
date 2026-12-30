@@ -979,6 +979,11 @@ pub fn run() {
         .with(LogRingLayer)
         .try_init();
 
+    // Install synchronous Rust panic hook immediately so any panic persists a redacted crash
+    // bundle (`manifest.json`, `backtrace.txt`, `logs.txt`, `github-issue.md`) under
+    // `dev-recorder/crashes/` before process abort.
+    hud_devtools::crash_recorder::install_rust_panic_hook(env!("CARGO_PKG_VERSION"));
+
     if let Some(sandbox_dir) = reattached_debug_sandbox {
         tracing::info!(
             sandbox = %sandbox_dir.display(),
@@ -1058,6 +1063,53 @@ pub fn run() {
         ContextStore::default()
     }));
 
+    // Start local Crash Flight Recorder session: recover any previous unclean exit / `.ips`
+    // native crash report and idempotently index all crash bundles on disk into `memory.db`.
+    {
+        let boot_report = hud_devtools::crash_recorder::begin_crash_recorder_session(
+            env!("CARGO_PKG_VERSION"),
+            cfg!(debug_assertions),
+        );
+        let sess = &boot_report.current_session;
+        let _ = persistent_store.insert_dev_session(&context_engine::DevSessionRow {
+            id: sess.session_id.clone(),
+            started_ts_ms: sess.started_ts_ms,
+            ended_ts_ms: None,
+            clean_exit: false,
+            app_version: sess.app_version.clone(),
+            git_head: sess.git_head.clone(),
+            os: sess.os.clone(),
+            arch: sess.arch.clone(),
+            is_debug: sess.is_debug,
+        });
+        for manifest in &boot_report.all_disk_manifests {
+            let _ = persistent_store.insert_dev_crash(&context_engine::DevCrashRow {
+                id: manifest.id.clone(),
+                ts_ms: manifest.ts_ms,
+                kind: manifest.kind.clone(),
+                signature: manifest.signature.clone(),
+                message: manifest.message.clone(),
+                location: manifest.location.clone(),
+                thread: manifest.thread.clone(),
+                app_version: manifest.app_version.clone(),
+                git_head: manifest.git_head.clone(),
+                os: manifest.os.clone(),
+                session_id: manifest.session_id.clone(),
+                bundle_dir: manifest.bundle_dir.clone(),
+                os_crash_path: manifest.os_crash_path.clone(),
+                status: "open".to_string(),
+            });
+        }
+        if let Some(ref recovered) = boot_report.recovered_unclean_crash {
+            tracing::warn!(
+                crash_id = %recovered.id,
+                signature = %recovered.signature,
+                bundle_dir = %recovered.bundle_dir,
+                "recovered previous unclean exit into local Crash Flight Recorder"
+            );
+        }
+    }
+
     let initial_clips_dir = settings.dashcam.clips_dir.clone();
     let initial_cards = load_recent_activity_log_cards(
         &activity_log_path(),
@@ -1065,6 +1117,8 @@ pub fn run() {
         settings.show_context_switches_in_activity_log,
         shared_types::MAX_HUD_CARDS,
     );
+    let initial_attention_queue =
+        crate::attention::restore_attention_queue_from_store(&persistent_store);
     let app_state = AppState {
         settings: Arc::new(RwLock::new(settings)),
         store: persistent_store.clone(),
@@ -1074,7 +1128,7 @@ pub fn run() {
         )),
         personal_lora: Arc::new(personal_lora::PersonalLoraManager::new()),
         cards: Arc::new(RwLock::new(initial_cards)),
-        attention_queue: Arc::new(RwLock::new(shared_types::AttentionQueueState::new())),
+        attention_queue: Arc::new(RwLock::new(initial_attention_queue)),
         thread_watches: Arc::new(crate::attention::ThreadWatchManager::new()),
         work_context: Arc::new(crate::work_context::WorkContextRuntime::new()),
         secrets,
@@ -1202,10 +1256,17 @@ pub fn run() {
             // Bridge broadcast HudEvents into Tauri frontend events
             let mut rx = setup_state.events_tx.subscribe();
             let emit_handle = handle.clone();
+            let bridge_state = setup_state.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     match rx.recv().await {
                         Ok(evt) => {
+                            if matches!(evt, HudEvent::AttentionQueueUpdated(_)) {
+                                // Flushes MCP/HTTP mutations from `agent-bus` (no-op if already flushed).
+                                crate::attention::flush_pending_attention_persistence(
+                                    &bridge_state,
+                                );
+                            }
                             let _ = emit_handle.emit("hud-event", &evt);
                         }
                         Err(broadcast::error::RecvError::Lagged(missed)) => {
@@ -1529,6 +1590,8 @@ pub fn run() {
             my_data::record_shortcut_usage,
             my_data::query_my_data_db_table,
             my_data::set_friction_signal_status,
+            my_data::set_crash_status,
+            commands::report_frontend_crash,
             my_data::list_my_data_work_episodes,
             my_data::get_my_data_work_episode,
             my_data::set_work_episode_share_state,

@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
-  Clock,
   Eye,
   FastForward,
   Flame,
@@ -27,7 +26,6 @@ interface AttentionQueueStripProps {
   onWatchOrca?: () => Promise<void> | void;
   onOpenQueue?: () => void;
   onFocusItem: (id: string) => Promise<void> | void;
-  onSnoozeItem: (id: string) => Promise<void> | void;
   onDismissItem: (id: string) => Promise<void> | void;
 }
 
@@ -78,6 +76,13 @@ export function canDirectlyFocusAttentionItem(item: AttentionItem): boolean {
     const handle =
       typeof payload.handle === "string" ? payload.handle.trim() : "";
     if (handle.length > 0) return true;
+    const botName =
+      typeof payload.botName === "string" ? payload.botName.trim() : "";
+    const sessionId =
+      typeof payload.orcaSessionId === "string"
+        ? payload.orcaSessionId.trim()
+        : "";
+    if (botName.length > 0 && sessionId.length > 0) return true;
     const wt =
       typeof payload.worktreeId === "string"
         ? payload.worktreeId.trim().toLowerCase()
@@ -96,7 +101,6 @@ export const AttentionQueueStrip: React.FC<AttentionQueueStripProps> = ({
   onWatchOrca,
   onOpenQueue,
   onFocusItem,
-  onSnoozeItem,
   onDismissItem,
 }) => {
   const { items, activeWatches } = snapshot;
@@ -223,16 +227,6 @@ export const AttentionQueueStrip: React.FC<AttentionQueueStripProps> = ({
       await onFocusItem(current.id);
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleSnooze = async () => {
-    if (busyAction) return;
-    setBusyAction("snooze");
-    try {
-      await onSnoozeItem(current.id);
     } finally {
       setBusyAction(null);
     }
@@ -375,8 +369,8 @@ export const AttentionQueueStrip: React.FC<AttentionQueueStripProps> = ({
           )}
         </button>
 
-        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
-          {onToggleFlowAutoAdvance && (
+        {onToggleFlowAutoAdvance && (
+          <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
             <button
               type="button"
               data-testid="attention-strip-flow-toggle"
@@ -402,18 +396,8 @@ export const AttentionQueueStrip: React.FC<AttentionQueueStripProps> = ({
                 {flowAppLabel ? `Auto-next · ${flowAppLabel}` : "Auto-next"}
               </span>
             </button>
-          )}
-          <button
-            type="button"
-            disabled={busyAction !== null}
-            onClick={handleSnooze}
-            title="Snooze for 15 minutes"
-            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] font-medium text-zinc-300 transition hover:bg-white/[0.1] disabled:opacity-50"
-          >
-            <Clock className="h-3 w-3 shrink-0" />
-            Snooze 15m
-          </button>
-        </div>
+          </div>
+        )}
       </div>
     </section>
   );

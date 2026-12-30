@@ -233,6 +233,75 @@ pub fn count_shortcut_keys(shortcut: &str) -> u32 {
     (count.max(1)) as u32
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DevSessionRow {
+    pub id: String,
+    pub started_ts_ms: i64,
+    pub ended_ts_ms: Option<i64>,
+    pub clean_exit: bool,
+    pub app_version: String,
+    pub git_head: Option<String>,
+    pub os: String,
+    pub arch: String,
+    pub is_debug: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCrashRow {
+    pub id: String,
+    pub ts_ms: i64,
+    /// `"rust_panic"`, `"frontend_error"`, `"frontend_rejection"`, or `"unclean_exit"`
+    pub kind: String,
+    pub signature: String,
+    pub message: String,
+    pub location: Option<String>,
+    pub thread: Option<String>,
+    pub app_version: String,
+    pub git_head: Option<String>,
+    pub os: String,
+    pub session_id: Option<String>,
+    pub bundle_dir: String,
+    pub os_crash_path: Option<String>,
+    /// `"open"`, `"resolved"`, or `"ignored"`
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCrashSignatureBucket {
+    pub signature: String,
+    pub kind: String,
+    pub count: usize,
+    pub last_seen_ms: i64,
+    pub sample_message: String,
+    pub sample_location: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCrashCommitBucket {
+    pub git_head: String,
+    pub sessions: usize,
+    pub crashes: usize,
+    pub crash_free_rate: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DevCrashAnalyticsSummary {
+    pub since_days: u32,
+    pub total_sessions: usize,
+    pub crashed_sessions: usize,
+    pub crash_free_session_rate: f64,
+    pub total_crashes: usize,
+    pub open_crashes: usize,
+    pub by_signature: Vec<DevCrashSignatureBucket>,
+    pub by_commit: Vec<DevCrashCommitBucket>,
+    pub recent_crashes: Vec<DevCrashRow>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryDbTableCounts {
@@ -244,6 +313,8 @@ pub struct MemoryDbTableCounts {
     pub dev_utterances: usize,
     pub dev_friction_signals: usize,
     pub dev_flags: usize,
+    #[serde(default)]
+    pub dev_crashes: usize,
     #[serde(default)]
     pub shortcut_usage_events: usize,
     #[serde(default)]
@@ -358,7 +429,42 @@ pub(crate) fn init_dev_telemetry_schema(conn: &Connection) -> rusqlite::Result<(
         CREATE INDEX IF NOT EXISTS idx_mcp_tool_events_tool_ts
             ON mcp_tool_events(tool_name, ts_ms);
         CREATE INDEX IF NOT EXISTS idx_mcp_tool_events_client_ts
-            ON mcp_tool_events(client_name, ts_ms);",
+            ON mcp_tool_events(client_name, ts_ms);
+
+        CREATE TABLE IF NOT EXISTS dev_sessions (
+            id TEXT PRIMARY KEY,
+            started_ts_ms INTEGER NOT NULL,
+            ended_ts_ms INTEGER,
+            clean_exit INTEGER NOT NULL DEFAULT 0,
+            app_version TEXT NOT NULL,
+            git_head TEXT,
+            os TEXT NOT NULL,
+            arch TEXT NOT NULL,
+            is_debug INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_dev_sessions_started ON dev_sessions(started_ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_dev_sessions_git ON dev_sessions(git_head);
+
+        CREATE TABLE IF NOT EXISTS dev_crashes (
+            id TEXT PRIMARY KEY,
+            ts_ms INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            signature TEXT NOT NULL,
+            message TEXT NOT NULL,
+            location TEXT,
+            thread TEXT,
+            app_version TEXT NOT NULL,
+            git_head TEXT,
+            os TEXT NOT NULL,
+            session_id TEXT,
+            bundle_dir TEXT NOT NULL,
+            os_crash_path TEXT,
+            status TEXT NOT NULL DEFAULT 'open'
+        );
+        CREATE INDEX IF NOT EXISTS idx_dev_crashes_ts ON dev_crashes(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_dev_crashes_sig ON dev_crashes(signature, ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_dev_crashes_git ON dev_crashes(git_head);
+        CREATE INDEX IF NOT EXISTS idx_dev_crashes_status ON dev_crashes(status, ts_ms DESC);",
     )
 }
 
@@ -791,6 +897,7 @@ pub(crate) fn query_memory_db_table_counts(conn: &Connection) -> MemoryDbTableCo
         dev_utterances: table_row_count(conn, "dev_utterances"),
         dev_friction_signals: table_row_count(conn, "dev_friction_signals"),
         dev_flags: table_row_count(conn, "dev_flags"),
+        dev_crashes: table_row_count(conn, "dev_crashes"),
         shortcut_usage_events: table_row_count(conn, "shortcut_usage_events"),
         mcp_tool_events: table_row_count(conn, "mcp_tool_events"),
         work_episodes: table_row_count(conn, "work_episodes"),
@@ -1350,4 +1457,390 @@ pub(crate) fn query_mcp_tool_usage_analytics(
         by_client,
         by_day,
     })
+}
+
+pub(crate) fn insert_dev_session(conn: &Connection, row: &DevSessionRow) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO dev_sessions (
+            id, started_ts_ms, ended_ts_ms, clean_exit, app_version, git_head, os, arch, is_debug
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            row.id,
+            row.started_ts_ms,
+            row.ended_ts_ms,
+            i64::from(row.clean_exit),
+            row.app_version,
+            row.git_head,
+            row.os,
+            row.arch,
+            i64::from(row.is_debug),
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn mark_dev_session_clean_exit(
+    conn: &Connection,
+    session_id: &str,
+    ended_ts_ms: i64,
+) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE dev_sessions SET clean_exit = 1, ended_ts_ms = ?1 WHERE id = ?2",
+        params![ended_ts_ms, session_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn insert_dev_crash(conn: &Connection, row: &DevCrashRow) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO dev_crashes (
+            id, ts_ms, kind, signature, message, location, thread,
+            app_version, git_head, os, session_id, bundle_dir, os_crash_path, status
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            row.id,
+            row.ts_ms,
+            row.kind,
+            row.signature,
+            row.message,
+            row.location,
+            row.thread,
+            row.app_version,
+            row.git_head,
+            row.os,
+            row.session_id,
+            row.bundle_dir,
+            row.os_crash_path,
+            row.status,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn list_dev_crashes(
+    conn: &Connection,
+    status: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+) -> rusqlite::Result<Vec<DevCrashRow>> {
+    let clamped = limit.clamp(1, 200) as i64;
+    let status_filter = status
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let pattern = like_pattern(query);
+    let mut stmt = conn.prepare(
+        "SELECT id, ts_ms, kind, signature, message, location, thread,
+                app_version, git_head, os, session_id, bundle_dir, os_crash_path, status
+         FROM dev_crashes
+         WHERE (?1 IS NULL OR status = ?1)
+           AND (?2 IS NULL
+                OR kind LIKE ?2 ESCAPE '\\'
+                OR signature LIKE ?2 ESCAPE '\\'
+                OR message LIKE ?2 ESCAPE '\\'
+                OR COALESCE(location, '') LIKE ?2 ESCAPE '\\'
+                OR COALESCE(git_head, '') LIKE ?2 ESCAPE '\\'
+                OR COALESCE(app_version, '') LIKE ?2 ESCAPE '\\')
+         ORDER BY ts_ms DESC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![status_filter, pattern, clamped], |r| {
+        Ok(DevCrashRow {
+            id: r.get(0)?,
+            ts_ms: r.get(1)?,
+            kind: r.get(2)?,
+            signature: r.get(3)?,
+            message: r.get(4)?,
+            location: r.get(5)?,
+            thread: r.get(6)?,
+            app_version: r.get(7)?,
+            git_head: r.get(8)?,
+            os: r.get(9)?,
+            session_id: r.get(10)?,
+            bundle_dir: r.get(11)?,
+            os_crash_path: r.get(12)?,
+            status: r.get(13)?,
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
+pub(crate) fn update_dev_crash_status(
+    conn: &Connection,
+    id: &str,
+    status: &str,
+) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE dev_crashes SET status = ?1 WHERE id = ?2",
+        params![status, id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn query_dev_crash_analytics(
+    conn: &Connection,
+    since_ms: i64,
+    since_days: u32,
+    recent_limit: usize,
+) -> rusqlite::Result<DevCrashAnalyticsSummary> {
+    let total_sessions: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM dev_sessions WHERE started_ts_ms >= ?1",
+            params![since_ms],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
+
+    let mut stmt = conn.prepare(
+        "SELECT id, ts_ms, kind, signature, message, location, thread,
+                app_version, git_head, os, session_id, bundle_dir, os_crash_path, status
+         FROM dev_crashes
+         WHERE ts_ms >= ?1 AND status != 'ignored'
+         ORDER BY ts_ms DESC",
+    )?;
+    let rows: Vec<DevCrashRow> = stmt
+        .query_map(params![since_ms], |r| {
+            Ok(DevCrashRow {
+                id: r.get(0)?,
+                ts_ms: r.get(1)?,
+                kind: r.get(2)?,
+                signature: r.get(3)?,
+                message: r.get(4)?,
+                location: r.get(5)?,
+                thread: r.get(6)?,
+                app_version: r.get(7)?,
+                git_head: r.get(8)?,
+                os: r.get(9)?,
+                session_id: r.get(10)?,
+                bundle_dir: r.get(11)?,
+                os_crash_path: r.get(12)?,
+                status: r.get(13)?,
+            })
+        })?
+        .flatten()
+        .collect();
+
+    let total_crashes = rows.len();
+    let open_crashes = rows.iter().filter(|r| r.status == "open").count();
+
+    let mut crashed_session_keys: HashSet<String> = HashSet::new();
+    let mut sig_map: HashMap<String, DevCrashSignatureBucket> = HashMap::new();
+    let mut commit_crashes: HashMap<String, usize> = HashMap::new();
+    for row in &rows {
+        let sess_key = row
+            .session_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("crash:{}", row.id));
+        crashed_session_keys.insert(sess_key);
+
+        let entry = sig_map
+            .entry(row.signature.clone())
+            .or_insert_with(|| DevCrashSignatureBucket {
+                signature: row.signature.clone(),
+                kind: row.kind.clone(),
+                count: 0,
+                last_seen_ms: row.ts_ms,
+                sample_message: row.message.clone(),
+                sample_location: row.location.clone(),
+            });
+        entry.count += 1;
+        if row.ts_ms > entry.last_seen_ms {
+            entry.last_seen_ms = row.ts_ms;
+            entry.sample_message = row.message.clone();
+            entry.sample_location = row.location.clone();
+        }
+
+        if let Some(sha) = row
+            .git_head
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *commit_crashes.entry(sha.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let mut commit_sessions: HashMap<String, usize> = HashMap::new();
+    {
+        let mut s_stmt = conn.prepare(
+            "SELECT git_head, COUNT(*)
+             FROM dev_sessions
+             WHERE started_ts_ms >= ?1 AND git_head IS NOT NULL AND TRIM(git_head) != ''
+             GROUP BY git_head",
+        )?;
+        let s_rows = s_stmt.query_map(params![since_ms], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+        })?;
+        for (sha, cnt) in s_rows.flatten() {
+            commit_sessions.insert(sha, cnt);
+        }
+    }
+
+    let mut by_signature: Vec<DevCrashSignatureBucket> = sig_map.into_values().collect();
+    by_signature.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+            .then_with(|| a.signature.cmp(&b.signature))
+    });
+    by_signature.truncate(12);
+
+    let mut all_commits: HashSet<String> = commit_crashes.keys().cloned().collect();
+    all_commits.extend(commit_sessions.keys().cloned());
+    let mut by_commit: Vec<DevCrashCommitBucket> = all_commits
+        .into_iter()
+        .map(|git_head| {
+            let crashes = *commit_crashes.get(&git_head).unwrap_or(&0);
+            let sessions = (*commit_sessions.get(&git_head).unwrap_or(&0)).max(crashes);
+            let crash_free_rate = if sessions == 0 {
+                1.0
+            } else {
+                let clean = sessions.saturating_sub(crashes);
+                (clean as f64 / sessions as f64).clamp(0.0, 1.0)
+            };
+            DevCrashCommitBucket {
+                git_head,
+                sessions,
+                crashes,
+                crash_free_rate,
+            }
+        })
+        .collect();
+    by_commit.sort_by(|a, b| {
+        b.crashes
+            .cmp(&a.crashes)
+            .then_with(|| b.sessions.cmp(&a.sessions))
+            .then_with(|| a.git_head.cmp(&b.git_head))
+    });
+    by_commit.truncate(12);
+
+    let crashed_sessions = crashed_session_keys.len();
+    let effective_sessions = total_sessions.max(crashed_sessions);
+    let crash_free_session_rate = if effective_sessions == 0 {
+        1.0
+    } else {
+        (effective_sessions.saturating_sub(crashed_sessions) as f64 / effective_sessions as f64)
+            .clamp(0.0, 1.0)
+    };
+
+    let recent_crashes = rows.into_iter().take(recent_limit.clamp(1, 50)).collect();
+
+    Ok(DevCrashAnalyticsSummary {
+        since_days,
+        total_sessions: effective_sessions,
+        crashed_sessions,
+        crash_free_session_rate,
+        total_crashes,
+        open_crashes,
+        by_signature,
+        by_commit,
+        recent_crashes,
+    })
+}
+
+#[cfg(test)]
+mod crash_telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn crash_analytics_aggregates_sessions_signatures_commits_and_excludes_ignored() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_dev_telemetry_schema(&conn).unwrap();
+
+        let t0 = 1_700_000_000_000i64;
+        for (idx, clean) in [(1, true), (2, true), (3, false), (4, true)] {
+            insert_dev_session(
+                &conn,
+                &DevSessionRow {
+                    id: format!("sess-{idx}"),
+                    started_ts_ms: t0 + idx * 1_000,
+                    ended_ts_ms: clean.then_some(t0 + idx * 1_000 + 500),
+                    clean_exit: clean,
+                    app_version: "0.1.0".into(),
+                    git_head: Some("abc1234".into()),
+                    os: "macos".into(),
+                    arch: "aarch64".into(),
+                    is_debug: false,
+                },
+            )
+            .unwrap();
+        }
+        assert!(mark_dev_session_clean_exit(&conn, "sess-1", t0 + 9_999).unwrap());
+
+        insert_dev_crash(
+            &conn,
+            &DevCrashRow {
+                id: "crash-1".into(),
+                ts_ms: t0 + 3_100,
+                kind: "rust_panic".into(),
+                signature: "panic:src/attention.rs:100".into(),
+                message: "index out of bounds".into(),
+                location: Some("src/attention.rs:100".into()),
+                thread: Some("main".into()),
+                app_version: "0.1.0".into(),
+                git_head: Some("abc1234".into()),
+                os: "macos".into(),
+                session_id: Some("sess-3".into()),
+                bundle_dir: "/tmp/crashes/1".into(),
+                os_crash_path: None,
+                status: "open".into(),
+            },
+        )
+        .unwrap();
+        insert_dev_crash(
+            &conn,
+            &DevCrashRow {
+                id: "crash-2".into(),
+                ts_ms: t0 + 3_200,
+                kind: "rust_panic".into(),
+                signature: "panic:src/attention.rs:100".into(),
+                message: "index out of bounds".into(),
+                location: Some("src/attention.rs:100".into()),
+                thread: Some("main".into()),
+                app_version: "0.1.0".into(),
+                git_head: Some("abc1234".into()),
+                os: "macos".into(),
+                session_id: Some("sess-3".into()),
+                bundle_dir: "/tmp/crashes/2".into(),
+                os_crash_path: None,
+                status: "open".into(),
+            },
+        )
+        .unwrap();
+        insert_dev_crash(
+            &conn,
+            &DevCrashRow {
+                id: "crash-ignored".into(),
+                ts_ms: t0 + 4_100,
+                kind: "frontend_error".into(),
+                signature: "js:TypeError".into(),
+                message: "ignored test error".into(),
+                location: None,
+                thread: None,
+                app_version: "0.1.0".into(),
+                git_head: Some("abc1234".into()),
+                os: "macos".into(),
+                session_id: Some("sess-4".into()),
+                bundle_dir: "/tmp/crashes/3".into(),
+                os_crash_path: None,
+                status: "open".into(),
+            },
+        )
+        .unwrap();
+        assert!(update_dev_crash_status(&conn, "crash-ignored", "ignored").unwrap());
+
+        let summary = query_dev_crash_analytics(&conn, t0, 30, 10).unwrap();
+        assert_eq!(summary.total_sessions, 4);
+        assert_eq!(summary.crashed_sessions, 1);
+        assert!((summary.crash_free_session_rate - 0.75).abs() < 1e-6);
+        assert_eq!(summary.total_crashes, 2);
+        assert_eq!(summary.open_crashes, 2);
+        assert_eq!(summary.by_signature.len(), 1);
+        assert_eq!(summary.by_signature[0].count, 2);
+        assert_eq!(summary.by_commit.len(), 1);
+        assert_eq!(summary.by_commit[0].crashes, 2);
+        assert_eq!(list_dev_crashes(&conn, Some("open"), None, 10).unwrap().len(), 2);
+        assert_eq!(list_dev_crashes(&conn, Some("ignored"), None, 10).unwrap().len(), 1);
+    }
 }

@@ -20,6 +20,7 @@ const mockApi = vi.hoisted(() => ({
   getMyDataFrictionAnalytics: vi.fn(),
   queryMyDataDbTable: vi.fn(),
   setFrictionSignalStatus: vi.fn(),
+  setCrashStatus: vi.fn(),
   listMyDataWorkEpisodes: vi.fn(),
   getMyDataWorkEpisode: vi.fn(),
   setWorkEpisodeShareState: vi.fn(),
@@ -353,6 +354,11 @@ describe("MyDataTab", () => {
     mockApi.previewMyDataTraceExport.mockResolvedValue({
       userId: null,
       optInEnabled: false,
+      consent: {
+        policyVersion: "2026-12-30",
+        consentedPurposes: [],
+        consentedAt: null,
+      },
       approvedEpisodeCount: 1,
       totalEventCount: 2,
       redactionCount: 2,
@@ -366,7 +372,7 @@ describe("MyDataTab", () => {
         },
       ],
       sampleJsonlLine:
-        '{"schemaVersion":1,"userId":"usr_a1b2c3d4e5f60718","episode":{"id":"ep-1"},"events":[]}',
+        '{"schemaVersion":2,"userId":"usr_a1b2c3d4e5f60718","consent":{"policyVersion":"2026-12-30","consentedPurposes":["cloudSync"],"consentedAt":"2026-12-30T18:05:00Z"},"episode":{"id":"ep-1"},"events":[]}',
     });
     mockApi.connectTraceAccount.mockImplementation(async ({ provider, email, displayName }) => ({
       ...makeSettings(),
@@ -379,6 +385,12 @@ describe("MyDataTab", () => {
       },
       traceSharing: {
         optInEnabled: false,
+        cloudSync: false,
+        productAnalytics: false,
+        modelTraining: false,
+        policyVersion: null,
+        consentedAt: null,
+        consentedAtMs: null,
         includeDictationText: true,
         scrubPiiAndPaths: true,
         lastExportedAtMs: null,
@@ -389,22 +401,41 @@ describe("MyDataTab", () => {
       account: null,
       traceSharing: {
         optInEnabled: false,
+        cloudSync: false,
+        productAnalytics: false,
+        modelTraining: false,
+        policyVersion: null,
+        consentedAt: null,
+        consentedAtMs: null,
         includeDictationText: true,
         scrubPiiAndPaths: true,
         lastExportedAtMs: null,
       },
     });
-    mockApi.setTraceSharingConfig.mockImplementation(async (config) => ({
-      ...makeSettings(),
-      account: {
-        userId: "usr_a1b2c3d4e5f60718",
-        provider: "google",
-        email: "dev@gmail.com",
-        displayName: "Dev",
-        connectedAtMs: Date.parse("2026-04-20T18:05:00.000Z"),
-      },
-      traceSharing: config,
-    }));
+    mockApi.setTraceSharingConfig.mockImplementation(async (config) => {
+      const hasAnyPurpose = Boolean(
+        config.cloudSync || config.productAnalytics || config.modelTraining
+      );
+      return {
+        ...makeSettings(),
+        account: {
+          userId: "usr_a1b2c3d4e5f60718",
+          provider: "google",
+          email: "dev@gmail.com",
+          displayName: "Dev",
+          connectedAtMs: Date.parse("2026-04-20T18:05:00.000Z"),
+        },
+        traceSharing: {
+          ...config,
+          optInEnabled: hasAnyPurpose,
+          policyVersion: hasAnyPurpose ? "2026-12-30" : null,
+          consentedAt: hasAnyPurpose ? "2026-12-30T18:05:00Z" : null,
+          consentedAtMs: hasAnyPurpose
+            ? Date.parse("2026-12-30T18:05:00Z")
+            : null,
+        },
+      };
+    });
     mockApi.exportMyDataWorkTraces.mockResolvedValue({
       exportDir:
         "/Users/test/Library/Application Support/computer-hud/trace-exports/20260420-180500-usr_a1b2c3d4e5f60718",
@@ -413,10 +444,17 @@ describe("MyDataTab", () => {
       jsonlPath:
         "/Users/test/Library/Application Support/computer-hud/trace-exports/20260420-180500-usr_a1b2c3d4e5f60718/episodes.jsonl",
       manifest: {
-        schemaVersion: 1,
+        schemaVersion: 2,
         exportedAtMs: Date.parse("2026-04-20T18:05:00.000Z"),
         userId: "usr_a1b2c3d4e5f60718",
         authProvider: "google",
+        consent: {
+          policyVersion: "2026-12-30",
+          consentedPurposes: ["cloudSync"],
+          consentedAt: "2026-12-30T18:05:00Z",
+        },
+        biometricVoiceprintsExcluded: true,
+        excludedLocalOnlyFiles: ["voiceprints.json"],
         episodeCount: 1,
         eventCount: 2,
         redactionCount: 2,
@@ -779,16 +817,28 @@ describe("MyDataTab", () => {
     );
 
     const card = await screen.findByTestId("account-opt-in-card");
-    const optInSwitch = within(card).getByRole("switch", {
-      name: "Opt in to work trace sharing",
+    const cloudSyncSwitch = within(card).getByRole("switch", {
+      name: "Opt in to Cloud Sync",
+    });
+    const analyticsSwitch = within(card).getByRole("switch", {
+      name: "Opt in to Product Analytics",
+    });
+    const trainingSwitch = within(card).getByRole("switch", {
+      name: "Opt in to Model Training",
     });
     const exportBtn = within(card).getByRole("button", {
       name: /Export Scrubbed Bundle/i,
     });
 
-    // While signed out, both opt-in and export are disabled.
-    expect(optInSwitch).toBeDisabled();
+    // While signed out, all three separate consent toggles and export are disabled,
+    // and the local-only biometric guarantee is always visible.
+    expect(cloudSyncSwitch).toBeDisabled();
+    expect(analyticsSwitch).toBeDisabled();
+    expect(trainingSwitch).toBeDisabled();
     expect(exportBtn).toBeDisabled();
+    expect(screen.getByTestId("biometric-local-only-badge")).toHaveTextContent(
+      "voiceprints.json"
+    );
 
     // Connect a Google account to acquire a stable opaque userId.
     await user.type(
@@ -822,16 +872,21 @@ describe("MyDataTab", () => {
     expect(screen.getByTestId("connected-user-id")).toHaveTextContent(
       "usr_a1b2c3d4e5f60718"
     );
-    const unlockedSwitch = within(card).getByRole("switch", {
-      name: "Opt in to work trace sharing",
+    const unlockedCloudSync = within(card).getByRole("switch", {
+      name: "Opt in to Cloud Sync",
     });
-    expect(unlockedSwitch).not.toBeDisabled();
+    expect(unlockedCloudSync).not.toBeDisabled();
 
-    // Enable opt-in sharing.
-    await user.click(unlockedSwitch);
+    // Enable ONLY Cloud Sync — Product Analytics and Model Training MUST remain false.
+    await user.click(unlockedCloudSync);
     await waitFor(() => {
       expect(mockApi.setTraceSharingConfig).toHaveBeenCalledWith(
-        expect.objectContaining({ optInEnabled: true })
+        expect.objectContaining({
+          optInEnabled: true,
+          cloudSync: true,
+          productAnalytics: false,
+          modelTraining: false,
+        })
       );
     });
 
@@ -845,12 +900,19 @@ describe("MyDataTab", () => {
       />
     );
 
+    // Versioned consent stamp displays policy version, active purpose, and grant timestamp.
+    const stampSummary = screen.getByTestId("consent-stamp-summary");
+    expect(stampSummary).toHaveTextContent("2026-12-30");
+    expect(stampSummary).toHaveTextContent("Cloud Sync");
+    expect(stampSummary).not.toHaveTextContent("Model Training");
+
     // Preview redactions before exporting.
     await user.click(
       within(card).getByRole("button", { name: /Preview Redactions/i })
     );
     const previewBox = await screen.findByTestId("export-redaction-preview");
     expect(previewBox).toHaveTextContent("[REDACTED_EMAIL]");
+    expect(previewBox).toHaveTextContent("consentedPurposes");
 
     // Export scrubbed bundle and verify Open Export button appears.
     await user.click(
@@ -1198,6 +1260,119 @@ describe("MyDataTab", () => {
       expect(mockApi.refreshAdaptiveProfile).toHaveBeenCalledTimes(1);
       expect(screen.getByTestId("adaptive-profile-panel")).toHaveTextContent(
         "91 utterances"
+      );
+    });
+  });
+
+  it("displays Crash Flight Recorder analytics and triages dev_crashes rows", async () => {
+    const user = userEvent.setup();
+    mockApi.setCrashStatus.mockResolvedValue(undefined);
+    mockApi.getMyDataFrictionAnalytics.mockResolvedValue({
+      dbPath: "/Users/dev/Library/Application Support/bugle/dashcam/memory.db",
+      tableCounts: {
+        snapshots: 12,
+        transcripts: 8,
+        clips: 1,
+        devUtterances: 10,
+        devFrictionSignals: 0,
+        devFlags: 0,
+        devCrashes: 2,
+        workEpisodes: 1,
+        workEvents: 2,
+      },
+      analytics: {
+        sinceDays: 30,
+        totalUtterances: 10,
+        totalSignals: 0,
+        totalFlags: 0,
+        overallFrictionRate: 0,
+        byApp: [],
+        byCommit: [],
+        recentSignals: [],
+      },
+      crashAnalytics: {
+        sinceDays: 30,
+        totalSessions: 20,
+        crashedSessions: 1,
+        crashFreeSessionRate: 0.95,
+        totalCrashes: 2,
+        openCrashes: 1,
+        bySignature: [
+          {
+            signature: "rust_panic:crates/dictation-core/src/engine.rs:42",
+            kind: "rust_panic",
+            count: 2,
+            lastSeenMs: 1_760_000_000_000,
+            sampleMessage: "index out of bounds: the len is 0 but the index is 1",
+            sampleLocation: "crates/dictation-core/src/engine.rs:42",
+          },
+        ],
+        byCommit: [
+          {
+            gitHead: "abc1234",
+            crashes: 2,
+            sessions: 5,
+            crashFreeRate: 0.8,
+          },
+        ],
+        recentCrashes: [],
+      },
+    });
+    mockApi.queryMyDataDbTable.mockImplementation(async (args) => {
+      if (args.table === "dev_crashes") {
+        return {
+          table: "dev_crashes",
+          totalCount: 1,
+          rows: [
+            {
+              id: "crash-1",
+              tsMs: 1_760_000_000_000,
+              badge: "rust_panic",
+              primaryLabel: "rust_panic:crates/dictation-core/src/engine.rs:42",
+              summary: "index out of bounds: the len is 0 but the index is 1",
+              meta: ["@abc1234", "v0.1.0", "macos/aarch64"],
+              status: "open",
+              artifactPath:
+                "/Users/dev/Library/Application Support/bugle/dev-recorder/crashes/20261231-rust_panic-crash-1",
+              rawJson: { id: "crash-1", kind: "rust_panic" },
+            },
+          ],
+        };
+      }
+      return { table: args.table, totalCount: 0, rows: [] };
+    });
+
+    render(
+      <MyDataTab
+        draft={makeSettings()}
+        commitDraft={vi.fn()}
+        highlightedSettingId={null}
+      />
+    );
+
+    const crashCard = await screen.findByTestId(
+      "crash-flight-recorder-analytics"
+    );
+    expect(crashCard).toHaveTextContent("95.0% crash-free");
+    expect(crashCard).toHaveTextContent("2 crashes");
+    expect(crashCard).toHaveTextContent("(1 open)");
+
+    // Clicking the recurring crash signature switches to dev_crashes and filters it
+    await user.click(
+      within(crashCard).getByRole("button", {
+        name: /rust_panic:crates\/dictation-core\/src\/engine\.rs:42/i,
+      })
+    );
+
+    const row = await screen.findByTestId("db-table-row");
+    await user.click(within(row).getByRole("button"));
+
+    const resolveBtn = await screen.findByRole("button", { name: /^Resolve$/i });
+    await user.click(resolveBtn);
+    await waitFor(() => {
+      expect(mockApi.setCrashStatus).toHaveBeenCalledWith(
+        "crash-1",
+        "resolved"
       );
     });
   });

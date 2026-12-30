@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ArrowUpRight,
   CheckCircle2,
-  Clock,
   Eye,
   FastForward,
   Flame,
@@ -30,7 +29,6 @@ export interface AttentionQueueDrawerProps {
   onChangeFlowAutoAdvanceMode?: (mode: AttentionAutoNextMode) => Promise<void> | void;
   onWatchOrca?: () => Promise<void> | void;
   onFocusItem: (id: string) => Promise<void> | void;
-  onSnoozeItem: (id: string) => Promise<void> | void;
   onDismissItem: (id: string) => Promise<void> | void;
   onClose: () => void;
 }
@@ -89,7 +87,6 @@ const QueueItemCard: React.FC<{
   showFocusRing?: boolean;
   onSelect?: () => void;
   onFocusItem: (id: string) => Promise<void> | void;
-  onSnoozeItem: (id: string) => Promise<void> | void;
   onDismissItem: (id: string) => Promise<void> | void;
 }> = ({
   item,
@@ -97,7 +94,6 @@ const QueueItemCard: React.FC<{
   showFocusRing = false,
   onSelect,
   onFocusItem,
-  onSnoozeItem,
   onDismissItem,
 }) => {
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -123,16 +119,6 @@ const QueueItemCard: React.FC<{
       await onFocusItem(item.id);
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleSnooze = async () => {
-    if (busyAction) return;
-    setBusyAction("snooze");
-    try {
-      await onSnoozeItem(item.id);
     } finally {
       setBusyAction(null);
     }
@@ -238,17 +224,6 @@ const QueueItemCard: React.FC<{
               ? "Jump & Talk"
               : "Open Orca"}
         </button>
-
-        <button
-          type="button"
-          disabled={busyAction !== null}
-          onClick={handleSnooze}
-          title="Snooze for 15 minutes"
-          className="ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] font-medium text-zinc-300 transition hover:bg-white/[0.1] disabled:opacity-50"
-        >
-          <Clock className="h-3 w-3 shrink-0" />
-          Snooze 15m
-        </button>
       </div>
     </article>
   );
@@ -265,7 +240,6 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
   onChangeFlowAutoAdvanceMode,
   onWatchOrca,
   onFocusItem,
-  onSnoozeItem,
   onDismissItem,
   onClose,
 }) => {
@@ -364,11 +338,6 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
         void onFocusItem(effectiveSelectedItem.id);
         return;
       }
-      if (e.key === "s" || e.key === "S") {
-        e.preventDefault();
-        void onSnoozeItem(effectiveSelectedItem.id);
-        return;
-      }
       if (e.key === "d" || e.key === "D" || e.key === "Backspace" || e.key === "Delete") {
         e.preventDefault();
         void onDismissItem(effectiveSelectedItem.id);
@@ -381,7 +350,6 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
     effectiveSelectedItem,
     onDismissItem,
     onFocusItem,
-    onSnoozeItem,
     visibleItems,
   ]);
 
@@ -651,7 +619,6 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
               showFocusRing={isHudFocused}
               onSelect={() => setSelectedId(item.id)}
               onFocusItem={onFocusItem}
-              onSnoozeItem={onSnoozeItem}
               onDismissItem={onDismissItem}
             />
           ))
@@ -674,12 +641,6 @@ export const AttentionQueueDrawer: React.FC<AttentionQueueDrawerProps> = ({
               ↵
             </kbd>{" "}
             jump
-          </span>
-          <span>
-            <kbd className="rounded border border-white/15 bg-white/[0.06] px-1 py-[1px] font-mono text-[9px] text-zinc-200">
-              s
-            </kbd>{" "}
-            snooze
           </span>
           <span>
             <kbd className="rounded border border-white/15 bg-white/[0.06] px-1 py-[1px] font-mono text-[9px] text-zinc-200">

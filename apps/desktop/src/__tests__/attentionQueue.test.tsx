@@ -65,7 +65,6 @@ describe("AttentionQueueStrip", () => {
       <AttentionQueueStrip
         snapshot={makeSnapshot([], 0)}
         onFocusItem={vi.fn()}
-        onSnoozeItem={vi.fn()}
         onDismissItem={vi.fn()}
       />
     );
@@ -80,7 +79,6 @@ describe("AttentionQueueStrip", () => {
         isFocusedOnOrca={true}
         onWatchOrca={onWatchOrca}
         onFocusItem={vi.fn()}
-        onSnoozeItem={vi.fn()}
         onDismissItem={vi.fn()}
       />
     );
@@ -91,7 +89,7 @@ describe("AttentionQueueStrip", () => {
     await waitFor(() => expect(onWatchOrca).toHaveBeenCalledTimes(1));
   });
 
-  it("pages through ranked items, jumps, snoozes, and dismisses without inline reply", async () => {
+  it("pages through ranked items, jumps, and dismisses without Snooze or inline reply", async () => {
     const blocked = makeItem({
       id: "attn-blocked",
       priority: "blocked",
@@ -106,14 +104,12 @@ describe("AttentionQueueStrip", () => {
     });
 
     const onFocusItem = vi.fn().mockResolvedValue(undefined);
-    const onSnoozeItem = vi.fn().mockResolvedValue(undefined);
     const onDismissItem = vi.fn().mockResolvedValue(undefined);
 
     render(
       <AttentionQueueStrip
         snapshot={makeSnapshot([blocked, ready], 1)}
         onFocusItem={onFocusItem}
-        onSnoozeItem={onSnoozeItem}
         onDismissItem={onDismissItem}
       />
     );
@@ -122,6 +118,7 @@ describe("AttentionQueueStrip", () => {
     expect(screen.getByText("Allow git push?")).toBeInTheDocument();
     expect(screen.getByText("1/2")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Reply/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Snooze/i })).toBeNull();
 
     // Jump & Talk focuses blocked item
     fireEvent.click(screen.getByRole("button", { name: /Jump & Talk/i }));
@@ -129,16 +126,14 @@ describe("AttentionQueueStrip", () => {
       expect(onFocusItem).toHaveBeenCalledWith("attn-blocked")
     );
 
-    // Page to item 2 (Ready — jumps into app, no inline Reply button)
+    // Page to item 2 (Ready — jumps into app, no inline Reply or Snooze button)
     fireEvent.click(screen.getByLabelText("Next attention item"));
     expect(screen.getByText("2/2")).toBeInTheDocument();
     expect(screen.getByText("Refactor audio DSP")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Reply/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Snooze/i })).toBeNull();
 
-    // Snooze & Dismiss
-    fireEvent.click(screen.getByTitle("Snooze for 15 minutes"));
-    await waitFor(() => expect(onSnoozeItem).toHaveBeenCalledWith("attn-ready"));
-
+    // Dismiss
     fireEvent.click(screen.getByLabelText("Dismiss attention item"));
     await waitFor(() =>
       expect(onDismissItem).toHaveBeenCalledWith("attn-ready")
@@ -313,7 +308,6 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
         isFocusedOnOrca={true}
         onWatchOrca={onWatchOrca}
         onFocusItem={onFocusItem}
-        onSnoozeItem={vi.fn()}
         onDismissItem={vi.fn()}
         onClose={onClose}
       />
@@ -350,7 +344,6 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
         onFocusNext={onFocusNext}
         onToggleFlowAutoAdvance={onToggleFlowAutoAdvance}
         onFocusItem={vi.fn()}
-        onSnoozeItem={vi.fn()}
         onDismissItem={vi.fn()}
         onClose={vi.fn()}
       />
@@ -381,7 +374,6 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
         onFocusNext={onFocusNext}
         onToggleFlowAutoAdvance={onToggleFlowAutoAdvance}
         onFocusItem={vi.fn()}
-        onSnoozeItem={vi.fn()}
         onDismissItem={vi.fn()}
         onClose={vi.fn()}
       />
@@ -410,7 +402,6 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
         onToggleFlowAutoAdvance={vi.fn()}
         onChangeFlowAutoAdvanceMode={onChangeFlowAutoAdvanceMode}
         onFocusItem={vi.fn()}
-        onSnoozeItem={vi.fn()}
         onDismissItem={vi.fn()}
         onClose={vi.fn()}
       />
@@ -434,7 +425,6 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
         onToggleFlowAutoAdvance={vi.fn()}
         onChangeFlowAutoAdvanceMode={onChangeFlowAutoAdvanceMode}
         onFocusItem={vi.fn()}
-        onSnoozeItem={vi.fn()}
         onDismissItem={vi.fn()}
         onClose={vi.fn()}
       />
@@ -448,11 +438,29 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
     );
   });
 
-  it("shows Open Orca for folder-workspace chats with canCliFocus=false", async () => {
+  it("shows Jump & Talk for Orca bot chats and Open Orca only for unfocusable folder chats", async () => {
+    const botChat = makeItem({
+      id: "attn-bot-chat",
+      title: "PR Reviewer",
+      subtitle: "PR Reviewer",
+      focusTarget: {
+        kind: "adapterTarget",
+        adapterId: "orca",
+        payload: {
+          kind: "chat",
+          handle: null,
+          orcaSessionId: "sess-bot-1",
+          worktreeId: "folder:test-bot-workspace",
+          workspace: "PR Reviewer",
+          botName: "PR Reviewer",
+          canCliFocus: true,
+        },
+      },
+    });
     const folderChat = makeItem({
       id: "attn-folder-chat",
-      title: "PR shepherd",
-      subtitle: "PR shepherd",
+      title: "Scratchpad",
+      subtitle: "Scratchpad",
       focusTarget: {
         kind: "adapterTarget",
         adapterId: "orca",
@@ -466,18 +474,36 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
     });
     const onFocusItem = vi.fn().mockResolvedValue(undefined);
 
+    const { unmount: unmountBot } = render(
+      <AttentionQueueDrawer
+        snapshot={makeSnapshot([botChat], 1)}
+        nextHotkeyLabel="⌥N"
+        onFocusNext={vi.fn()}
+        onFocusItem={onFocusItem}
+        onDismissItem={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    expect(screen.getByTestId("attention-next-btn")).not.toBeDisabled();
+    expect(screen.queryByRole("button", { name: /Snooze/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Jump & Talk/i }));
+    await waitFor(() =>
+      expect(onFocusItem).toHaveBeenCalledWith("attn-bot-chat")
+    );
+    unmountBot();
+
     const { unmount } = render(
       <AttentionQueueStrip
         snapshot={makeSnapshot([folderChat], 1)}
         nextHotkeyLabel="⌥N"
         onFocusItem={onFocusItem}
-        onSnoozeItem={vi.fn()}
         onDismissItem={vi.fn()}
       />
     );
 
     expect(screen.queryByRole("button", { name: /Jump & Talk/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /Reply/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Snooze/i })).toBeNull();
     const openOrca = screen.getByRole("button", { name: /Open Orca/i });
     expect(openOrca).not.toHaveTextContent("⌥N");
     fireEvent.click(openOrca);
@@ -492,7 +518,6 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
         nextHotkeyLabel="⌥N"
         onFocusNext={vi.fn()}
         onFocusItem={onFocusItem}
-        onSnoozeItem={vi.fn()}
         onDismissItem={vi.fn()}
         onClose={vi.fn()}
       />
@@ -500,12 +525,12 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
     expect(screen.getByTestId("attention-next-btn")).toBeDisabled();
     expect(screen.queryByRole("button", { name: /Jump & Talk/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /Reply/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Snooze/i })).toBeNull();
     expect(screen.getByRole("button", { name: /Open Orca/i })).toBeInTheDocument();
   });
 
-  it("supports keyboard navigation (↑↓/jk select, Enter jump, s snooze, d dismiss) without hijacking focused inputs or buttons", async () => {
+  it("supports keyboard navigation (↑↓/jk select, Enter jump, d dismiss) without hijacking focused inputs or buttons", async () => {
     const onFocusItem = vi.fn();
-    const onSnoozeItem = vi.fn();
     const onDismissItem = vi.fn();
     const first = makeItem({ id: "attn-k1", title: "First Agent" });
     const second = makeItem({
@@ -521,14 +546,15 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
           snapshot={makeSnapshot([first, second], 1)}
           isHudFocused={true}
           onFocusItem={onFocusItem}
-          onSnoozeItem={onSnoozeItem}
           onDismissItem={onDismissItem}
           onClose={vi.fn()}
         />
       </div>
     );
 
-    expect(screen.getByTestId("attention-queue-kbd-hints")).toBeInTheDocument();
+    const kbdHints = screen.getByTestId("attention-queue-kbd-hints");
+    expect(kbdHints).toBeInTheDocument();
+    expect(kbdHints).not.toHaveTextContent(/snooze/i);
     expect(screen.getByTestId("attention-drawer-item-attn-k1")).toHaveAttribute(
       "data-selected",
       "true"
@@ -543,9 +569,7 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
     fireEvent.keyDown(window, { key: "Enter" });
     expect(onFocusItem).toHaveBeenCalledWith("attn-k2");
 
-    // s snoozes selected, ArrowUp returns to first, d dismisses first
-    fireEvent.keyDown(window, { key: "s" });
-    expect(onSnoozeItem).toHaveBeenCalledWith("attn-k2");
+    // ArrowUp returns to first, d dismisses first
     fireEvent.keyDown(window, { key: "ArrowUp" });
     expect(screen.getByTestId("attention-drawer-item-attn-k1")).toHaveAttribute(
       "data-selected",
@@ -554,17 +578,14 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
     fireEvent.keyDown(window, { key: "d" });
     expect(onDismissItem).toHaveBeenCalledWith("attn-k1");
 
-    // Negative guard: typing s/d/Enter inside an input must not trigger queue actions
+    // Negative guard: typing d/Enter inside an input must not trigger queue actions
     onFocusItem.mockClear();
-    onSnoozeItem.mockClear();
     onDismissItem.mockClear();
     const input = screen.getByLabelText("External draft");
     input.focus();
-    fireEvent.keyDown(input, { key: "s" });
     fireEvent.keyDown(input, { key: "d" });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(onFocusItem).not.toHaveBeenCalled();
-    expect(onSnoozeItem).not.toHaveBeenCalled();
     expect(onDismissItem).not.toHaveBeenCalled();
   });
 });
@@ -760,7 +781,6 @@ describe("Auto-next toast notification", () => {
         nextHotkeyLabel="⌥N"
         onToggleFlowAutoAdvance={vi.fn()}
         onFocusItem={vi.fn()}
-        onSnoozeItem={vi.fn()}
         onDismissItem={vi.fn()}
       />
     );
@@ -791,7 +811,6 @@ describe("Auto-next toast notification", () => {
         onToggleFlowAutoAdvance={vi.fn()}
         onFocusNext={vi.fn()}
         onFocusItem={vi.fn()}
-        onSnoozeItem={vi.fn()}
         onDismissItem={vi.fn()}
         onClose={vi.fn()}
       />

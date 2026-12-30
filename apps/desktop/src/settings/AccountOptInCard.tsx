@@ -6,6 +6,7 @@ import {
   Download,
   FolderOpen,
   Loader2,
+  Lock,
   LogOut,
   ShieldCheck,
   UserCheck,
@@ -16,6 +17,7 @@ import { api } from "../lib/ipc";
 import type {
   AccountAuthProvider,
   AppSettings,
+  CloudConsentPurpose,
   TraceExportPreview,
   TraceExportResult,
   TraceSharingConfig,
@@ -35,6 +37,24 @@ const PROVIDER_LABELS: Record<AccountAuthProvider, string> = {
   custom: "Custom",
 };
 
+const PURPOSE_LABELS: Record<CloudConsentPurpose, string> = {
+  cloudSync: "Cloud Sync",
+  productAnalytics: "Product Analytics",
+  modelTraining: "Model Training",
+};
+
+function activePurposesFor(
+  cfg: TraceSharingConfig,
+  isSignedIn: boolean
+): CloudConsentPurpose[] {
+  if (!isSignedIn) return [];
+  const purposes: CloudConsentPurpose[] = [];
+  if (cfg.cloudSync) purposes.push("cloudSync");
+  if (cfg.productAnalytics) purposes.push("productAnalytics");
+  if (cfg.modelTraining) purposes.push("modelTraining");
+  return purposes;
+}
+
 export function AccountOptInCard({
   draft,
   commitDraft,
@@ -47,7 +67,8 @@ export function AccountOptInCard({
     ...DEFAULT_TRACE_SHARING,
     ...(draft.traceSharing ?? {}),
   };
-  const effectiveOptIn = isSignedIn && traceSharing.optInEnabled;
+  const activePurposes = activePurposesFor(traceSharing, isSignedIn);
+  const effectiveOptIn = isSignedIn && activePurposes.length > 0;
 
   const [provider, setProvider] = useState<AccountAuthProvider>("google");
   const [emailInput, setEmailInput] = useState("");
@@ -95,6 +116,11 @@ export function AccountOptInCard({
     refreshSignal,
     account?.userId,
     traceSharing.optInEnabled,
+    traceSharing.cloudSync,
+    traceSharing.productAnalytics,
+    traceSharing.modelTraining,
+    traceSharing.policyVersion,
+    traceSharing.consentedAt,
     traceSharing.includeDictationText,
     traceSharing.scrubPiiAndPaths,
   ]);
@@ -144,6 +170,12 @@ export function AccountOptInCard({
         traceSharing: updated.traceSharing ?? {
           ...traceSharing,
           optInEnabled: false,
+          cloudSync: false,
+          productAnalytics: false,
+          modelTraining: false,
+          policyVersion: null,
+          consentedAt: null,
+          consentedAtMs: null,
         },
       }));
       setLastExportResult(null);
@@ -162,9 +194,15 @@ export function AccountOptInCard({
   const updateTraceSharing = useCallback(
     async (patch: Partial<TraceSharingConfig>) => {
       if (typeof api.setTraceSharingConfig !== "function") return;
-      const next: TraceSharingConfig = {
+      const merged: TraceSharingConfig = {
         ...traceSharing,
         ...patch,
+      };
+      const hasAnyPurpose =
+        merged.cloudSync || merged.productAnalytics || merged.modelTraining;
+      const next: TraceSharingConfig = {
+        ...merged,
+        optInEnabled: hasAnyPurpose,
       };
       setConfigBusy(true);
       setError(null);
@@ -227,10 +265,10 @@ export function AccountOptInCard({
   const canExport = effectiveOptIn && approvedCount > 0 && !exportBusy;
 
   return (
-    <div data-testid="account-opt-in-card">
+    <div data-testid="account-opt-in-card" data-setting-id="cloud-consent">
       <SettingCard
-        title="Account & Opt-In Trace Sharing"
-        description="Opt-in sharing is strictly tied to a connected account userId. Local viewing works without an account; exported traces stamp your opaque userId and omit your raw email."
+        title="Account & Granular Cloud Consent"
+        description="Every purpose is default-off and strictly gated behind a connected account userId. Exported records stamp { policyVersion, consentedPurposes, consentedAt } so sync-only data is never used for training."
         icon={<ShieldCheck className="h-3.5 w-3.5 text-emerald-300" />}
         right={
           isSignedIn ? (
@@ -346,23 +384,61 @@ export function AccountOptInCard({
             </form>
           )}
 
-          {/* Account-gated opt-in switches */}
+          {/* Granular, default-off purpose consent switches */}
           <div className="divide-y divide-white/[0.06] rounded-lg border border-white/[0.06] bg-slate-950/45 px-2.5">
             <SettingRow
-              title="Opt in to work trace sharing & export"
+              title="Cloud Sync (non-biometric data only)"
               description={
                 isSignedIn
-                  ? "Allow exporting episodes you explicitly mark Approved as scrubbed JSONL bundles keyed by your userId."
-                  : "Requires a connected account above before opt-in can be enabled."
+                  ? "Opt in to sync settings, notes, and approved traces across devices. Sync-only data is never eligible for model training."
+                  : "Requires a connected account above before Cloud Sync can be enabled."
               }
             >
               <ToggleSwitch
-                checked={effectiveOptIn}
+                checked={isSignedIn && traceSharing.cloudSync}
                 disabled={!isSignedIn || configBusy}
                 tone="emerald"
-                ariaLabel="Opt in to work trace sharing"
+                ariaLabel="Opt in to Cloud Sync"
                 onChange={(next) =>
-                  void updateTraceSharing({ optInEnabled: next })
+                  void updateTraceSharing({ cloudSync: next })
+                }
+              />
+            </SettingRow>
+
+            <SettingRow
+              title="Product Analytics"
+              description={
+                isSignedIn
+                  ? "Opt in to share scrubbed usage, workflow, and time-spent analytics to help understand how people work and improve Bugle."
+                  : "Requires a connected account above before Product Analytics can be enabled."
+              }
+            >
+              <ToggleSwitch
+                checked={isSignedIn && traceSharing.productAnalytics}
+                disabled={!isSignedIn || configBusy}
+                tone="emerald"
+                ariaLabel="Opt in to Product Analytics"
+                onChange={(next) =>
+                  void updateTraceSharing({ productAnalytics: next })
+                }
+              />
+            </SettingRow>
+
+            <SettingRow
+              title="Model Training"
+              description={
+                isSignedIn
+                  ? "Opt in to contribute scrubbed, explicitly approved work traces to train & evaluate models."
+                  : "Requires a connected account above before Model Training can be enabled."
+              }
+            >
+              <ToggleSwitch
+                checked={isSignedIn && traceSharing.modelTraining}
+                disabled={!isSignedIn || configBusy}
+                tone="emerald"
+                ariaLabel="Opt in to Model Training"
+                onChange={(next) =>
+                  void updateTraceSharing({ modelTraining: next })
                 }
               />
             </SettingRow>
@@ -396,6 +472,53 @@ export function AccountOptInCard({
                 }
               />
             </SettingRow>
+          </div>
+
+          {/* Active versioned consent stamp summary */}
+          {effectiveOptIn && (
+            <div
+              data-testid="consent-stamp-summary"
+              className="flex flex-wrap items-center gap-1.5 rounded-lg border border-emerald-400/20 bg-emerald-500/[0.05] px-2.5 py-1.5 text-[9.5px] text-slate-300"
+            >
+              <span className="font-medium text-emerald-200">
+                Consent Stamp:
+              </span>
+              <code className="rounded border border-white/10 bg-black/30 px-1.5 py-0.5 font-mono text-[9px] text-slate-200">
+                policy {traceSharing.policyVersion ?? preview?.consent?.policyVersion ?? "2026-12-30"}
+              </code>
+              {activePurposes.map((purpose) => (
+                <span
+                  key={purpose}
+                  className="rounded border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-medium text-emerald-100"
+                >
+                  {PURPOSE_LABELS[purpose]}
+                </span>
+              ))}
+              {(traceSharing.consentedAt ?? preview?.consent?.consentedAt) && (
+                <span className="text-slate-400">
+                  · granted{" "}
+                  <code className="font-mono text-[9px] text-slate-300">
+                    {traceSharing.consentedAt ?? preview?.consent?.consentedAt}
+                  </code>
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Hard local-only biometric guarantee */}
+          <div
+            data-testid="biometric-local-only-badge"
+            className="flex items-start gap-2 rounded-lg border border-sky-400/20 bg-sky-500/[0.05] px-2.5 py-2 text-[9.5px] leading-relaxed text-slate-300"
+          >
+            <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-300" />
+            <div>
+              <span className="font-medium text-sky-200">
+                Voiceprints stay strictly on-device — even with Cloud Sync enabled.
+              </span>{" "}
+              Your Owner Voice Lock 192-D speaker embedding (
+              <code className="font-mono text-slate-200">voiceprints.json</code>) is permanently
+              excluded from trace exports and any cloud sync tier.
+            </div>
           </div>
 
           {error && (
@@ -452,10 +575,10 @@ export function AccountOptInCard({
                     !isSignedIn
                       ? "Connect an account first"
                       : !effectiveOptIn
-                        ? "Enable opt-in trace sharing first"
+                        ? "Enable at least one consent purpose (Cloud Sync, Product Analytics, or Model Training) first"
                         : approvedCount === 0
                           ? "Approve at least one episode in Work Traces below"
-                          : "Export scrubbed approved episodes as JSONL bundle"
+                          : "Export scrubbed approved episodes as a consent-stamped JSONL bundle"
                   }
                 >
                   {exportBusy ? (
@@ -536,7 +659,7 @@ export function AccountOptInCard({
                 {preview?.sampleJsonlLine && (
                   <div className="space-y-1">
                     <div className="text-[9.5px] font-medium text-slate-300">
-                      Sample Export Record (episodes.jsonl · schemaVersion 1)
+                      Sample Export Record (episodes.jsonl · schemaVersion 2)
                     </div>
                     <pre className="max-h-[150px] overflow-auto rounded-md border border-white/[0.06] bg-slate-950/90 p-2 font-mono text-[9px] leading-relaxed text-slate-300 select-text">
                       {preview.sampleJsonlLine}

@@ -12,8 +12,9 @@ pub use clips::{
     default_clips_dir, export_pinned_session_clip, export_retroactive_clip, ExportClipOptions,
 };
 pub use dev_telemetry::{
-    count_shortcut_keys, DevFlagRow, DevFrictionAnalyticsSummary, DevFrictionBucketStats,
-    DevFrictionSignalRow, DevUtteranceRow, McpClientUsageStats, McpDailyUsageBucket,
+    count_shortcut_keys, DevCrashAnalyticsSummary, DevCrashCommitBucket, DevCrashRow,
+    DevCrashSignatureBucket, DevFlagRow, DevFrictionAnalyticsSummary, DevFrictionBucketStats,
+    DevFrictionSignalRow, DevSessionRow, DevUtteranceRow, McpClientUsageStats, McpDailyUsageBucket,
     McpToolEventRow, McpToolUsageAnalyticsSummary, McpToolUsageBucketStats, MemoryDbTableCounts,
     ShortcutUsageAnalyticsSummary, ShortcutUsageBucketStats, ShortcutUsageEventRow,
     DEFAULT_DEV_TELEMETRY_RETENTION_DAYS, MCP_SLOW_CALL_ANALYTICS_THRESHOLD_MS,
@@ -28,8 +29,9 @@ pub use retriever::{
 };
 pub use store::{clean_screen_excerpt, sanitize_fts_query, ContextStore, PruneReport};
 pub use trace_export::{
-    scrub_trace_text, TraceExportManifest, TraceExportOptions, TraceExportPreview,
-    TraceExportResult, TraceRedactionSample, WorkEpisodeExportRecord,
+    is_cloud_sync_eligible_path, scrub_trace_text, TraceExportManifest, TraceExportOptions,
+    TraceExportPreview, TraceExportResult, TraceRedactionSample, WorkEpisodeExportRecord,
+    TRACE_EXPORT_SCHEMA_VERSION,
 };
 pub use transcript_sessions::{
     TranscriptSessionContext, TranscriptSessionIngestOutcome,

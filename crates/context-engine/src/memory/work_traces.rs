@@ -13,7 +13,9 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use shared_types::{ActiveWindowInfo, AttentionHistoryEntry, AttentionPriority};
+use shared_types::{
+    ActiveWindowInfo, AttentionHistoryEntry, AttentionItem, AttentionPriority, MAX_ATTENTION_ITEMS,
+};
 use uuid::Uuid;
 
 /// Idle gap (ms) after which a new interaction starts a fresh `work_episode` (5 minutes).
@@ -158,7 +160,17 @@ pub(crate) fn init_work_traces_schema(conn: &Connection) -> rusqlite::Result<()>
         CREATE INDEX IF NOT EXISTS idx_attention_events_ts
             ON attention_events(ts_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_attention_events_action
-            ON attention_events(action, ts_ms DESC);",
+            ON attention_events(action, ts_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS attention_queue_items (
+            id TEXT PRIMARY KEY,
+            dedupe_key TEXT NOT NULL UNIQUE,
+            updated_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER,
+            item_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_attention_queue_items_expires
+            ON attention_queue_items(expires_at_ms);",
     )?;
     // Idempotent migrations for existing `memory.db` files.
     let has_user_id: bool = conn
@@ -888,6 +900,73 @@ pub(crate) fn list_attention_events(
     Ok(rows.flatten().collect())
 }
 
+/// Replaces the persisted active/snoozed Attention Queue items with `items`.
+///
+/// Display fields (`title`, `subtitle`, `reason`, `preview`) are redacted before writing to
+/// SQLite while preserving structural routing fields (`id`, `dedupe_key`, `focus_target`,
+/// `auto_resolve`, timestamps) so restored items remain jumpable and auto-resolvable.
+pub(crate) fn replace_attention_queue_items(
+    conn: &Connection,
+    items: &[AttentionItem],
+) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM attention_queue_items", [])?;
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let mut stmt = conn.prepare(
+        "INSERT OR REPLACE INTO attention_queue_items (
+            id, dedupe_key, updated_at_ms, expires_at_ms, item_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut written = 0usize;
+    for raw in items.iter().take(MAX_ATTENTION_ITEMS) {
+        let mut item = raw.clone();
+        item.title = shared_types::redact::redact_secrets_and_pii(&item.title);
+        item.subtitle = item
+            .subtitle
+            .as_deref()
+            .map(shared_types::redact::redact_secrets_and_pii);
+        item.reason = shared_types::redact::redact_secrets_and_pii(&item.reason);
+        item.preview = shared_types::redact::redact_secrets_and_pii(&item.preview);
+        let Ok(item_json) = serde_json::to_string(&item) else {
+            continue;
+        };
+        stmt.execute(params![
+            item.id,
+            item.dedupe_key,
+            item.updated_at.timestamp_millis(),
+            item.expires_at.map(|ts| ts.timestamp_millis()),
+            item_json,
+        ])?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// Loads all non-expired persisted Attention Queue items (including snoozed ones).
+pub(crate) fn load_attention_queue_items(
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> rusqlite::Result<Vec<AttentionItem>> {
+    let now_ms = now.timestamp_millis();
+    let limit = MAX_ATTENTION_ITEMS as i64;
+    let mut stmt = conn.prepare(
+        "SELECT item_json
+         FROM attention_queue_items
+         WHERE expires_at_ms IS NULL OR expires_at_ms > ?1
+         ORDER BY updated_at_ms DESC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![now_ms, limit], |r| r.get::<_, String>(0))?;
+    let mut items = Vec::new();
+    for raw in rows.flatten() {
+        if let Ok(item) = serde_json::from_str::<AttentionItem>(&raw) {
+            items.push(item);
+        }
+    }
+    Ok(items)
+}
+
 /// Prunes aged `'local'` / `'excluded'` episodes, their events, and aged `attention_events`
 /// older than `cutoff_ts_ms`, preserving `'approved'` training/workflow episodes permanently.
 pub(crate) fn prune_work_traces(
@@ -910,6 +989,11 @@ pub(crate) fn prune_work_traces(
     let _ = conn.execute(
         "DELETE FROM attention_events WHERE ts_ms < ?1",
         params![cutoff_ts_ms],
+    )?;
+    let now_ms = Utc::now().timestamp_millis();
+    let _ = conn.execute(
+        "DELETE FROM attention_queue_items WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+        params![now_ms],
     )?;
     Ok((pruned_episodes, pruned_events))
 }
