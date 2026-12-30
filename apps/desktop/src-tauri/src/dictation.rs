@@ -6302,25 +6302,21 @@ fn hot_pivot_live_dictation_to_wake_word_ask(
     seeded_prompt: Option<String>,
     seed_is_final_polish: bool,
 ) -> bool {
-    let (took_session, stopping_in_flight) = {
+    let took_session = {
         let mut guard = st.live_dictation.lock();
-        if st.voice_stopping.load(Ordering::SeqCst) {
-            // `spawn_stop_voice_and_route` has already claimed `voice_stopping` and is about to
-            // take `live_dictation` — preserve the slot for it instead of racing or stealing PCM.
-            (false, true)
-        } else if guard
+        if guard
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, stop_clone))
         {
-            (guard.take().is_some(), false)
+            guard.take().is_some()
         } else {
-            (false, false)
+            false
         }
     };
     if !took_session {
-        if stopping_in_flight {
-            disarm_ask_hotkey.preserve_slot_for_handoff();
-        }
+        // Another stopper (`spawn_stop_voice_and_route`, which takes the slot synchronously) or a
+        // newer voice session already claimed `live_dictation` — do not steal audio or spawn a
+        // zombie Ask listener.
         stop_clone.store(true, Ordering::Relaxed);
         return false;
     }
@@ -8049,41 +8045,47 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
     {
         return;
     }
+    let stopping_guard = AtomicBoolResetGuard(state.voice_stopping.clone());
     let session_gen = state.voice_session_gen.load(Ordering::SeqCst);
     let stop_triggered_at = std::time::Instant::now();
+    // Take active voice session slots and signal their abort flags synchronously *before* spawning
+    // so concurrent self-handoffs (e.g. wake-word hot-pivot or `DisarmAskSendHotkeyGuard::drop`)
+    // cannot race in the async scheduling window and steal or strand the active session.
+    let live_session = state.live_dictation.lock().take();
+    let live_was_ask_mode = live_session
+        .as_ref()
+        .is_some_and(|s| s.ask_mode_active.load(Ordering::SeqCst));
+    let live_was_auto_armed = live_session.as_ref().is_some_and(|s| s.auto_armed);
+    if let Some(ref session) = live_session {
+        // Immediately triggers the whisper.cpp abort callback so stale passes stop in milliseconds.
+        session.stop_flag.store(true, Ordering::Relaxed);
+    }
+    let anchor_session = state.anchor_pill_dictation.lock().take();
+    let is_anchor_session = anchor_session.is_some();
+    if let Some(ref anchor) = anchor_session {
+        anchor.stop_flag.store(true, Ordering::Relaxed);
+    }
+    let prompt_bar_session = state.prompt_bar_dictation.lock().take();
+    let is_prompt_bar_session = prompt_bar_session.is_some();
+    if let Some(ref pb) = prompt_bar_session {
+        pb.stop_flag.store(true, Ordering::Relaxed);
+    }
+    let ask_listener = state.ask_keyword_listener.lock().take();
+    let was_ask_listener = ask_listener.is_some();
+    let was_wake_word_ask = ask_listener
+        .as_ref()
+        .is_some_and(|l| l.wake_word_triggered);
+    if let Some(ref listener) = ask_listener {
+        listener.stop_flag.store(true, Ordering::Relaxed);
+    }
     tauri::async_runtime::spawn(async move {
-        let _stopping_guard = AtomicBoolResetGuard(state.voice_stopping.clone());
-        let live_session = state.live_dictation.lock().take();
-        let live_was_ask_mode = live_session
-            .as_ref()
-            .is_some_and(|s| s.ask_mode_active.load(Ordering::SeqCst));
-        let live_was_auto_armed = live_session.as_ref().is_some_and(|s| s.auto_armed);
-        if let Some(ref session) = live_session {
-            // Immediately triggers the whisper.cpp abort callback so stale passes stop in milliseconds.
-            session.stop_flag.store(true, Ordering::Relaxed);
-        }
-        let anchor_session = state.anchor_pill_dictation.lock().take();
-        let is_anchor_session = anchor_session.is_some();
-        if let Some(ref anchor) = anchor_session {
-            anchor.stop_flag.store(true, Ordering::Relaxed);
-        }
-        let prompt_bar_session = state.prompt_bar_dictation.lock().take();
-        let is_prompt_bar_session = prompt_bar_session.is_some();
-        if let Some(ref pb) = prompt_bar_session {
-            pb.stop_flag.store(true, Ordering::Relaxed);
-        }
-        let ask_listener = state.ask_keyword_listener.lock().take();
-        let was_ask_listener = ask_listener.is_some();
-        let was_wake_word_ask = ask_listener
-            .as_ref()
-            .is_some_and(|l| l.wake_word_triggered);
+        let _stopping_guard = stopping_guard;
         set_ask_send_hotkey_armed(&state, false);
         let mut ask_preview_guard = DismissCardGuard::new(
             state.clone(),
             ask_listener.as_ref().map(|l| l.card_id.clone()),
         );
         if let Some(ref listener) = ask_listener {
-            listener.stop_flag.store(true, Ordering::Relaxed);
             let updated = {
                 let mut guard = state.cards.write();
                 if let Some(c) = guard.iter_mut().find(|c| c.id == listener.card_id) {
