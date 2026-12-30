@@ -86,17 +86,21 @@ function renderInline(text: string): React.ReactNode {
 function AutoSendRing({
   progress,
   remainingSecs,
+  done = false,
   size = 28,
 }: {
   progress: number;
   remainingSecs: number;
+  done?: boolean;
   size?: number;
 }) {
   const strokeWidth = 2.5;
   const radius = (size - strokeWidth * 2) / 2;
   const circumference = 2 * Math.PI * radius;
-  const dashOffset = circumference * (1 - Math.max(0, Math.min(1, progress)));
-  const urgent = remainingSecs <= 0.6;
+  const dashOffset = done
+    ? 0
+    : circumference * (1 - Math.max(0, Math.min(1, progress)));
+  const urgent = !done && remainingSecs <= 0.8;
 
   return (
     <span className="bshow-ring" style={{ width: size, height: size }}>
@@ -111,7 +115,7 @@ function AutoSendRing({
           cy={size / 2}
           r={radius}
           fill="none"
-          stroke="rgba(12, 74, 110, 0.9)"
+          stroke={done ? "rgba(6, 78, 59, 0.9)" : "rgba(12, 74, 110, 0.9)"}
           strokeWidth={strokeWidth}
         />
         <circle
@@ -119,19 +123,19 @@ function AutoSendRing({
           cy={size / 2}
           r={radius}
           fill="none"
-          stroke={urgent ? "#fcd34d" : "#38bdf8"}
+          stroke={done ? "#34d399" : urgent ? "#fcd34d" : "#38bdf8"}
           strokeWidth={strokeWidth}
           strokeLinecap="round"
           strokeDasharray={circumference}
           strokeDashoffset={dashOffset}
-          style={{ transition: "stroke-dashoffset 90ms linear" }}
+          style={{ transition: "stroke-dashoffset 60ms linear, stroke 180ms ease" }}
         />
       </svg>
       <span
         className="bshow-ring-num"
-        style={{ color: urgent ? "#fde68a" : "#e0f2fe" }}
+        style={{ color: done ? "#a7f3d0" : urgent ? "#fde68a" : "#e0f2fe" }}
       >
-        {remainingSecs.toFixed(1)}
+        {done ? <Check size={11} /> : remainingSecs.toFixed(1)}
       </span>
     </span>
   );
@@ -190,8 +194,9 @@ interface BeamBridge {
   y: number;
 }
 
-type SubmitBeat = "counting" | "entering" | "submitted";
+type SubmitBeat = "paused" | "counting" | "entering" | "submitted";
 type McpStage = 0 | 1 | 2;
+const AUTOSUBMIT_COUNTDOWN_MS = 2600;
 
 export default function InteractiveAppShowcase() {
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -212,10 +217,12 @@ export default function InteractiveAppShowcase() {
 
   // Per-step animated states
   const [wordCount, setWordCount] = useState(0);
-  const [submitBeat, setSubmitBeat] = useState<SubmitBeat>("counting");
+  const [submitBeat, setSubmitBeat] = useState<SubmitBeat>("paused");
+  const [submitRunKey, setSubmitRunKey] = useState(0);
   const [mcpStage, setMcpStage] = useState<McpStage>(0);
   const [mcpRunKey, setMcpRunKey] = useState(0);
-  const [ringMs, setRingMs] = useState(1600);
+  const [ringMs, setRingMs] = useState(AUTOSUBMIT_COUNTDOWN_MS);
+  const submitTimersRef = useRef<number[]>([]);
   const [sentBySwitch, setSentBySwitch] = useState(false);
   const [attentionIdx, setAttentionIdx] = useState(0);
   const [attentionResolved, setAttentionResolved] = useState(false);
@@ -241,8 +248,9 @@ export default function InteractiveAppShowcase() {
     }
     if (id === "autosubmit") {
       setWordCount(DICTATION_WORDS.length);
-      setSubmitBeat("counting");
-      setRingMs(1600);
+      setSubmitBeat("paused");
+      setRingMs(AUTOSUBMIT_COUNTDOWN_MS);
+      setSubmitRunKey((k) => k + 1);
       setSentBySwitch(false);
     }
     if (id === "mcp") {
@@ -369,54 +377,69 @@ export default function InteractiveAppShowcase() {
     return () => window.clearInterval(id);
   }, [step.id]);
 
-  // Step 3: 3-beat Auto-Submit choreography (countdown → ↵ Enter flash → submitted & running → loop)
+  const clearSubmitTimers = useCallback(() => {
+    for (const id of submitTimersRef.current) {
+      window.clearTimeout(id);
+      window.clearInterval(id);
+    }
+    submitTimersRef.current = [];
+  }, []);
+
+  const triggerManualEnter = useCallback(() => {
+    clearSubmitTimers();
+    setRingMs(0);
+    setSubmitBeat("entering");
+    const doneId = window.setTimeout(() => {
+      setSubmitBeat("submitted");
+    }, 1550);
+    submitTimersRef.current = [doneId];
+  }, [clearSubmitTimers]);
+
+  // Step 3: Deliberate 4-beat Auto-Submit choreography
+  // paused (0.85s settle) → counting (2.6s smooth ring) → entering (1.65s beam + Enter press) → submitted (settled + Replay)
   useEffect(() => {
     if (step.id !== "autosubmit") return;
+    clearSubmitTimers();
     let alive = true;
-    let t1: number | null = null;
-    let t2: number | null = null;
-    let t3: number | null = null;
-    let iv: number | null = null;
 
-    const runCycle = () => {
+    setSubmitBeat("paused");
+    setRingMs(AUTOSUBMIT_COUNTDOWN_MS);
+
+    const tStartCount = window.setTimeout(() => {
       if (!alive) return;
       setSubmitBeat("counting");
-      setRingMs(1600);
-      let left = 1600;
-      iv = window.setInterval(() => {
-        left = Math.max(0, left - 100);
-        setRingMs(left);
-        if (left === 0 && iv !== null) {
-          window.clearInterval(iv);
-          iv = null;
-        }
-      }, 100);
-
-      t1 = window.setTimeout(() => {
+      let left = AUTOSUBMIT_COUNTDOWN_MS;
+      const iv = window.setInterval(() => {
         if (!alive) return;
-        setSubmitBeat("entering");
-      }, 1650);
+        left = Math.max(0, left - 50);
+        setRingMs(left);
+        if (left === 0) {
+          window.clearInterval(iv);
+        }
+      }, 50);
+      submitTimersRef.current.push(iv);
 
-      t2 = window.setTimeout(() => {
+      const tEnter = window.setTimeout(() => {
+        if (!alive) return;
+        setRingMs(0);
+        setSubmitBeat("entering");
+      }, AUTOSUBMIT_COUNTDOWN_MS + 80);
+
+      const tSubmitted = window.setTimeout(() => {
         if (!alive) return;
         setSubmitBeat("submitted");
-      }, 2400);
+      }, AUTOSUBMIT_COUNTDOWN_MS + 1700);
 
-      t3 = window.setTimeout(() => {
-        if (!alive) return;
-        runCycle();
-      }, 5800);
-    };
+      submitTimersRef.current.push(tEnter, tSubmitted);
+    }, 850);
 
-    runCycle();
+    submitTimersRef.current.push(tStartCount);
+
     return () => {
       alive = false;
-      if (iv !== null) window.clearInterval(iv);
-      if (t1 !== null) window.clearTimeout(t1);
-      if (t2 !== null) window.clearTimeout(t2);
-      if (t3 !== null) window.clearTimeout(t3);
+      clearSubmitTimers();
     };
-  }, [step.id]);
+  }, [step.id, submitRunKey, clearSubmitTimers]);
 
   // Step 4: Smooth staggered MCP context handoff (0: beam + fetching → 1: call 1 ready → 2: call 2 + patch ready)
   useEffect(() => {
@@ -747,49 +770,113 @@ export default function InteractiveAppShowcase() {
                       ● Claude Code · acme-api (main)
                     </div>
 
-                    {/* Prompt / Auto-Submit Animation Container */}
+                    {/* Prompt / Auto-Submit Animation Container (constant height on Step 3 — zero spotlight jump) */}
                     <div
                       data-tour="prompt-box"
                       className="bshow-prompt-stage"
                       data-beat={step.id === "autosubmit" ? submitBeat : "idle"}
                     >
-                      {/* Beat 3: Once Enter fires, prompt moves up into committed history */}
-                      {step.id === "autosubmit" && submitBeat === "submitted" ? (
+                      {step.id === "autosubmit" ? (
                         <>
-                          <div className="bshow-submitted-entry">
-                            <span className="bshow-caret ok">❯</span>
-                            <span className="bshow-submitted-text">
+                          <div
+                            className={`bshow-prompt ${
+                              submitBeat === "submitted" ? "committed" : ""
+                            }`}
+                            data-entering={submitBeat === "entering"}
+                            data-counting={submitBeat === "counting"}
+                          >
+                            <span
+                              className={`bshow-caret ${
+                                submitBeat === "submitted" ? "ok" : ""
+                              }`}
+                            >
+                              ❯
+                            </span>
+                            <span className="bshow-prompt-val">
                               {DICTATION_WORDS.join(" ")}
+                              {(submitBeat === "paused" ||
+                                submitBeat === "counting") && (
+                                <span className="bshow-cursor" />
+                              )}
                             </span>
-                            <span className="bshow-sent-pill">
-                              <CornerDownLeft size={10} />
-                              <span>Auto-submitted</span>
-                            </span>
+
+                            {submitBeat === "paused" && (
+                              <span className="bshow-stage-pill muted">
+                                Pause detected
+                              </span>
+                            )}
+                            {submitBeat === "counting" && (
+                              <span
+                                className="bshow-stage-pill"
+                                data-urgent={ringMs <= 800}
+                              >
+                                Auto-submit {(ringMs / 1000).toFixed(1)}s
+                              </span>
+                            )}
+                            {submitBeat === "entering" && (
+                              <span className="bshow-enter-keycap">
+                                <CornerDownLeft size={11} />
+                                <span>Enter</span>
+                              </span>
+                            )}
+                            {submitBeat === "submitted" && (
+                              <span className="bshow-sent-pill">
+                                <CornerDownLeft size={10} />
+                                <span>Auto-submitted</span>
+                              </span>
+                            )}
                           </div>
-                          <div className="bshow-agent-boot">
-                            <Loader2
-                              size={12}
-                              color="#38bdf8"
-                              className="bshow-spin"
-                            />
-                            <span>
-                              Running <code>pnpm test src/parser.test.ts</code>…
-                            </span>
-                          </div>
-                          <div className="bshow-prompt cleared">
-                            <span className="bshow-caret">❯</span>
-                            <span className="bshow-placeholder">
-                              Input cleared — ready for next prompt
-                            </span>
+
+                          {/* Pre-allocated status line below prompt (zero height shift across all 4 beats) */}
+                          <div
+                            className="bshow-autosubmit-status"
+                            data-beat={submitBeat}
+                          >
+                            {submitBeat === "paused" && (
+                              <>
+                                <span className="bshow-status-dot" />
+                                <span>
+                                  End of thought detected — Smart Turn arming…
+                                </span>
+                              </>
+                            )}
+                            {submitBeat === "counting" && (
+                              <>
+                                <span className="bshow-status-dot sky" />
+                                <span>
+                                  Countdown winding down in Bugle HUD — keep
+                                  speaking or press <kbd>Esc</kbd> to cancel
+                                </span>
+                              </>
+                            )}
+                            {submitBeat === "entering" && (
+                              <>
+                                <CornerDownLeft size={12} color="#6ee7b7" />
+                                <span>
+                                  Bugle sends <strong>↵ Enter</strong> straight
+                                  into Orca
+                                </span>
+                              </>
+                            )}
+                            {submitBeat === "submitted" && (
+                              <>
+                                <Loader2
+                                  size={12}
+                                  color="#38bdf8"
+                                  className="bshow-spin"
+                                />
+                                <span>
+                                  Claude Code started · Running{" "}
+                                  <code>pnpm test src/parser.test.ts</code>…
+                                </span>
+                              </>
+                            )}
                           </div>
                         </>
                       ) : (
                         <div
                           className="bshow-prompt"
                           data-speaking={step.id === "speaking"}
-                          data-entering={
-                            step.id === "autosubmit" && submitBeat === "entering"
-                          }
                         >
                           <span className="bshow-caret">❯</span>
                           <span className="bshow-prompt-val">
@@ -800,21 +887,10 @@ export default function InteractiveAppShowcase() {
                             )}
                             {(step.id === "intro" ||
                               step.id === "armed" ||
-                              step.id === "speaking" ||
-                              (step.id === "autosubmit" &&
-                                submitBeat === "counting")) && (
+                              step.id === "speaking") && (
                               <span className="bshow-cursor" />
                             )}
                           </span>
-
-                          {/* Animated physical ↵ Enter keycap flash */}
-                          {step.id === "autosubmit" &&
-                            submitBeat === "entering" && (
-                              <span className="bshow-enter-keycap">
-                                <CornerDownLeft size={11} />
-                                <span>Enter</span>
-                              </span>
-                            )}
 
                           {(step.id === "mcp" || step.id === "sent") && (
                             <span className="bshow-sent-pill">
@@ -1443,30 +1519,76 @@ export default function InteractiveAppShowcase() {
                           {spokenText || "Listening…"}
                         </p>
 
-                        {step.id === "autosubmit" &&
-                          submitBeat === "counting" && (
-                            <div className="bshow-ring-row">
-                              <div className="bshow-ring-left">
-                                <AutoSendRing
-                                  progress={1 - ringMs / 1600}
-                                  remainingSecs={ringMs / 1000}
-                                />
+                        {step.id === "autosubmit" && (
+                          <div className="bshow-ring-row">
+                            <div className="bshow-ring-left">
+                              <AutoSendRing
+                                progress={
+                                  submitBeat === "paused"
+                                    ? 0
+                                    : 1 - ringMs / AUTOSUBMIT_COUNTDOWN_MS
+                                }
+                                remainingSecs={ringMs / 1000}
+                                done={
+                                  submitBeat === "entering" ||
+                                  submitBeat === "submitted"
+                                }
+                              />
+                              <div className="bshow-ring-stack">
                                 <span className="bshow-ring-label">
-                                  Pressing ↵ Enter…
+                                  {submitBeat === "paused"
+                                    ? "Smart Turn · Pause detected"
+                                    : submitBeat === "counting"
+                                      ? `Auto-submitting in ${(ringMs / 1000).toFixed(1)}s`
+                                      : submitBeat === "entering"
+                                        ? "Dispatching ↵ Enter → Orca"
+                                        : "Submitted hands-free"}
+                                </span>
+                                <span className="bshow-beat-trail">
+                                  <span data-on={true}>1 Pause</span>
+                                  <span>·</span>
+                                  <span data-on={submitBeat !== "paused"}>
+                                    2 Ring
+                                  </span>
+                                  <span>·</span>
+                                  <span
+                                    data-on={
+                                      submitBeat === "entering" ||
+                                      submitBeat === "submitted"
+                                    }
+                                  >
+                                    3 ↵ Enter
+                                  </span>
                                 </span>
                               </div>
-                              <div className="bshow-ring-actions">
+                            </div>
+                            <div className="bshow-ring-actions">
+                              {submitBeat === "paused" ||
+                              submitBeat === "counting" ? (
                                 <button
                                   type="button"
                                   className="bshow-sm-btn sky"
-                                  onClick={() => setSubmitBeat("entering")}
+                                  onClick={triggerManualEnter}
                                 >
                                   <Send size={10} />
-                                  <span>Now</span>
+                                  <span>Send now</span>
                                 </button>
-                              </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="bshow-sm-btn"
+                                  onClick={() =>
+                                    setSubmitRunKey((k) => k + 1)
+                                  }
+                                  title="Replay auto-submit animation"
+                                >
+                                  <RotateCcw size={10} />
+                                  <span>Replay</span>
+                                </button>
+                              )}
                             </div>
-                          )}
+                          </div>
+                        )}
                       </article>
                     </>
                   )}
@@ -1691,7 +1813,9 @@ export default function InteractiveAppShowcase() {
           (step.id === "mcp" && mcpStage < 2)) && (
           <div
             key={
-              step.id === "mcp" ? `mcp-${mcpRunKey}` : `enter-${submitBeat}`
+              step.id === "mcp"
+                ? `mcp-${mcpRunKey}`
+                : `enter-${submitRunKey}-${submitBeat}`
             }
             className="bshow-bridge"
             data-tone={step.id === "mcp" ? "indigo" : "sky"}
