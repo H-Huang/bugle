@@ -231,3 +231,18 @@
   content-visibility: auto;
   contain-intrinsic-size: auto 120px;
 }
+
+@keyframes audio-eq-bar {
+  0%,
+  100% {
+    transform: scaleY(0.28);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.audio-eq-bar {
+  transform-origin: bottom;
+  animation: audio-eq-bar 0.72s ease-in-out infinite;
+}

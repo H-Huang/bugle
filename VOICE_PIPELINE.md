@@ -27,16 +27,16 @@ flowchart TD
     Route -->|"Non-editable app / Ask mode"| Ask["Ask HUD Voice (LLM / VLM)"]
     Route -->|"Record / Call Mode"| Rec["Dual-Stream Call Transcript + Diarization"]
 
-    PB --> STT["5. Streaming STT & Diff<br/>Whisper (Local Metal GPU or Cloud)<br/>Dual-Model (fast stream + heavy polish) or Single-Model<br/>Unified DSP + Silero recent-speech detector"]
+    PB --> STT["5. Streaming STT & Diff<br/>Parakeet TDT ONNX (default EN) + Shallow-Fusion Hotword Trie<br/>or Whisper (Metal GPU / Multilingual / Cloud)<br/>Unified DSP + Silero recent-speech detector"]
     AP --> STT
     Ext --> STT
     Ask --> STT
 
-    STT --> Text["6. Text Post-Processing<br/>Filler removal · Custom Vocab + phonetic aliases<br/>Optional: Confidence-gated Smart Polish LLM<br/>Optional: Auto-learn rare terms"]
+    STT --> Text["6. Text Post-Processing<br/>Filler removal · Custom Vocab + Adaptive User Profile<br/>Optional: Confidence-gated Smart Polish LLM<br/>Optional: Auto-learn rare terms · Stage 2 Personal LoRA"]
 
-    Text --> Submit["7. End-of-Turn & Submission<br/>Spoken Submit Keyword (with quoting/grammar guard)<br/>Smart Turn prosody + syntactic closure countdown<br/>Switch-to-Submit ('Fire & Walk Away') · Manual Send Now"]
+    Text --> Submit["7. End-of-Turn & Submission<br/>Spoken Submit Keyword (with quoting/grammar guard)<br/>Smart Turn prosody + syntactic closure + cadence bias<br/>Switch-to-Submit ('Fire & Walk Away') · Attention Queue Auto-Next"]
 
-    Submit --> Post["Post-Session<br/>Continue-to-Amend (Ask HUD) · Idle return to VAD standby<br/>Optional: Spoken Agent Reply (TTS) · Local Voice Dataset"]
+    Submit --> Post["Post-Session<br/>Continue-to-Amend (Ask HUD) · Idle return to VAD standby<br/>Optional: Spoken Agent Reply (TTS) · Local Voice Dataset (default localOnly)"]
 ```
 
 ---
@@ -82,7 +82,7 @@ flowchart TD
   1. **Adaptive Standby VAD:** `MicLevelTracker::adaptive_vad_threshold` (down to `0.0020` RMS, ducked when system speakers play) accumulates `>= 300 ms` (`4,800` samples) while preserving pre-roll so leading syllables aren't clipped.
   2. **Pre-AGC Near-Field SNR & Distance Gate (`check_always_on_raw_near_field`):** Checks raw 32 ms peak RMS *before* AGC boosts distant voices — requires `>= 2.4×` floor (`3.5×` during system audio) and rejects far-field speech `< 0.16×` of learned close-mic speech (`< 0.28×` during speaker playback). Uses a cloned tracker so rejected probes never corrupt learned speech level.
   3. **Post-AGC Continuity + Silero VAD (`passes_always_on_wake_gate`):** Requires `>= 4` active 32 ms frames and 4 consecutive Silero VAD frames @ `0.45` (`6` frames @ `0.55` during speaker playback without Voice Lock).
-  4. **Optional Owner Voice Lock (`owner_voice.rs`):** Sub-2 ms Apple Neural Engine `CamPlusPlus` 192-D speaker verification (`>= 0.38` cosine similarity) + rival rejection against active YouTube/call speaker centroids.
+  4. **Optional Owner Voice Lock (`owner_voice.rs`, `crates/desktop-core/src/dictation_policy.rs`):** Sub-2 ms Apple Neural Engine `CamPlusPlus` 192-D speaker verification (`>= 0.38` cosine similarity) + rival rejection against active YouTube/call speaker centroids. When an opening pre-roll buffer hasn't yet accumulated `0.5 s` of voiced speech (`OWNER_VERIFY_UNVERIFIED_WAIT_MAX_SAMPLES = 1.5 s`), waits cleanly without dropping opening syllables and rejects unverifiable mic bleed while system audio is actively speaking.
 
 ### Stage 4 — Target Routing
 - **Code:** `apps/desktop/src-tauri/src/dictation.rs`, `apps/desktop/src-tauri/src/adapters_ext.rs`
@@ -91,11 +91,12 @@ flowchart TD
   - **External Editable App** -> Live Dictation via OS keystroke injection + app-specific submit adapter (Orca targeted pane via `send_enter_to_orca_pane`, or `CGEventPostToPid` / `Return` / `Cmd+Return`).
   - **Non-Editable Reading App** -> Ask HUD voice question (supports seamless mid-session transitions when switching apps).
 
-### Stage 5 — Streaming STT, Speech Activity & Live Diff Engine
-- **Code:** `crates/perception/src/whisper.rs`, `crates/perception/src/voice_prompt.rs`, `crates/dictation-core/src/engine.rs`, `apps/desktop/src-tauri/src/dictation.rs`
-- **Context-Biased `initial_prompt`:** Combines user `customVocabulary`, screen/window terms (`useScreenContextPrompt`), and auto-learned terms.
-- **Dual-Model vs Single-Model:** By default (`streamingModel: None`), streams fast greedy passes with `base.en`/`base` and upgrades on pause polish & finalization with the primary model (`large-v3-turbo-q8_0`, beam size 3). Setting `streamingModel: "same"` runs the primary model for everything.
-- **Prefix-Locked Live Diff (`LiveDictationEngine`):** Locks confirmed earlier words so Whisper jitter never triggers runaway backspaces, self-corrects misheard trailing words cleanly, and rolls forward seamlessly past Whisper's 30 s window (~25 s rollover with overlap merge).
+### Stage 5 — Streaming STT, Context Biasing & Live Diff Engine
+- **Code:** `crates/perception/src/parakeet.rs`, `crates/dictation-core/src/context_bias.rs`, `crates/perception/src/whisper.rs`, `crates/perception/src/voice_prompt.rs`, `crates/dictation-core/src/engine.rs`, `apps/desktop/src-tauri/src/dictation.rs`
+- **Default Engine — Parakeet TDT (`parakeet-tdt-0.6b-v2`, INT8 ONNX):** Default for English installs (`stt.model = "parakeet-tdt-0.6b-v2"`). Runs fast, single-model streaming and final passes with high accuracy and low CPU/RAM overhead, automatically hot-reloading a Stage 2 personalized `decoder_joint-personal.int8.onnx` overlay when present.
+- **Stage 1 Shallow-Fusion Hotword Biasing (`ContextBiasTrie`):** Compiles user `customVocabulary`, auto-learned terms, Adaptive User Profile terms, and active window/screen terms (`useScreenContextPrompt`) into a cached BPE Aho-Corasick trie that acoustically biases Parakeet TDT non-blank logits in nanoseconds (strictly honoring the `<blk>` non-override invariant so silence never hallucinates).
+- **Whisper Fallback / Multilingual Mode (`whisper.rs`):** Selected automatically for non-English languages (or manually in Settings). Supports **Dual-Model** (`streamingModel: None`, fast greedy `base.en`/`base` streaming + heavy primary model pause/final polish with beam size 3) or **Single-Model** (`streamingModel: "same"`), biased via `initial_prompt`.
+- **Prefix-Locked Live Diff (`LiveDictationEngine`):** Locks confirmed earlier words so partial jitter never triggers runaway backspaces, preserves held-back terminal punctuation cleanly across pause-boundary rollovers, and rolls forward seamlessly past long-window limits (~25 s rollover with overlap merge).
 - **Unified Recent-Speech Detection (`detect_recent_dictation_speech`):** Used across Standalone Ask HUD, PromptBar, and Anchor Pill (and `engine.has_speech_in_slice` in External Live Dictation). Combines 100 ms peak RMS, trailing 1 s DSP leveling (for quiet USB/XLR mics), and Silero VAD confirmation (so noisy-room hum doesn't stall silence timers).
 
 ### Stage 6 — Deterministic & Optional LLM Post-Processing
@@ -112,10 +113,11 @@ flowchart TD
   - `AutoSubmit`: Allowlisted AI/agent apps (`Orca`, `Claude`, `ChatGPT`, `Cursor`, `Antigravity`, `Windsurf`, `Perplexity`, `Raycast`, `Spotlight`, plus matching browser URLs).
   - `KeywordOnly`: Human chat & terminals (Slack, Discord, iMessage, Terminal/iTerm, GitHub) — never timed-submits, only explicit spoken keyword or shortcut.
   - `Disabled`: Code editors and general documents (except agent chat surfaces).
-- **Three Submission Triggers:**
+- **Three Submission Triggers + Post-Submit Auto-Next:**
   1. **Spoken Submit Keyword (`match_trailing_send_keyword`):** Comma-separated aliases (default `"submit, send, send it"`). Single-word keywords pass a grammar & quoting guard (`GRAMMAR_CONNECTORS` blocks `"to submit"`, `"auto-submit"`, `"click send"`, `"say submit"`, `"word submit"`, quoted `"submit"`, and question verbs like `"Did it submit?"`). Confirmed after a **250 ms** quiet tail, then backspaced and replaced with `Return`/`Cmd+Return`. The pre-submit HUD banner dynamically displays up to two configured options (`say "submit" or "send"`).
-  2. **Smart Turn Countdown:** Combines on-device Smart Turn ONNX acoustic prosody + English `syntactic_closure_score` + keyboard/mouse interaction cues. In `timed` mode, shows a calm cancellable circular ring (`2.5–3.8 s`); in `switchOnly` mode, stays armed with zero timer cutoffs.
+  2. **Smart Turn Countdown:** Combines on-device Smart Turn ONNX acoustic prosody + English `syntactic_closure_score` + local Adaptive User Profile cadence bias + keyboard/mouse interaction cues. In `timed` mode, shows a calm cancellable circular ring (`2.5–3.8 s`); in `switchOnly` mode, stays armed with zero timer cutoffs.
   3. **Switch-to-Submit ("Fire & Walk Away"):** When `autoSubmitAccelerateOnSwitch` is on, switching apps or Orca panes accelerates an armed/active turn and submits directly to the *previous* context in the background.
+  4. **Within-App Attention Queue Auto-Next (`attention.rs`):** After submitting in an app with other waiting coding-agent threads (Orca, Antigravity, Claude Code, Codex), automatically advances to the next eligible thread (`attentionAutoNextMode`: `needsInput` for approvals/errors/questions/follow-ups, or `allWaiting` to also include completed `Ready` turns).
 
 ---
 
@@ -147,8 +149,8 @@ All keys live under `settings.stt.*` in `crates/shared-types/src/lib.rs` (unless
 
 | Setting Key | Default | Values / Range | What It Controls & Trade-Off |
 | --- | --- | --- | --- |
-| `stt.model` | `large-v3-turbo-q8_0` | Whisper GGML model ID | Primary finalization model. Heavier = higher accuracy, slightly higher pause/final latency & VRAM. |
-| `stt.streamingModel` | `null` (Auto Dual-Model) | `null` (Auto `base.en`/`base`), `"same"` (Single-Model), or explicit model ID | Auto Dual-Model keeps live partials ultra-snappy while polishing with `model`. `"same"` trades partial speed for fewer mid-sentence revisions. |
+| `stt.model` | `parakeet-tdt-0.6b-v2` *(EN default)* | `parakeet-tdt-0.6b-v2` or Whisper GGML model ID (`large-v3-turbo-q8_0`, etc.) | Primary local STT model. Parakeet TDT ONNX is default for English; Whisper GGML is used for multilingual or manual override. |
+| `stt.streamingModel` | `null` (Auto) | `null` (Auto), `"same"` (Single-Model), or explicit Whisper model ID | For Whisper models, Auto Dual-Model streams `base.en`/`base` and polishes with `model`. Parakeet TDT runs single-model natively. |
 | `stt.language` | `"en"` | ISO code (`"en"`, `"es"`, …) or `"auto"` | Explicit language is faster & avoids multilingual drift; `"auto"` enables multilingual Whisper detection. |
 | `stt.finalPassBeamSize` | `3` | `1` (greedy) – `5` | Higher beam search improves finalization accuracy at a small latency cost; live streaming is always greedy (`1`). |
 | `stt.useScreenContextPrompt` | `true` | `bool` | Feeds high-signal terms from the active window into Whisper's `initial_prompt` (huge boost for code symbols/names). |
@@ -182,7 +184,7 @@ These sit cleanly outside the core capture -> Whisper -> inject path:
 | **Owner Voice Lock** | `stt.ownerVoiceLockEnabled` | `false` | Rejects coworkers & speaker bleed before waking Always-On | Requires 3-clip enrollment; ~1.7 ms on Apple Neural Engine (`CamPlusPlus` CoreML); acoustic fallback elsewhere |
 | **Smart Polish** | `stt.smartPolish` | `false` | LLM rewrite on low-confidence dictation passes using screen context + Fix history | Extra local/cloud LLM call on low-confidence utterances only |
 | **Spoken Agent Replies (TTS)** | `tts.speakAgentReplies` | `false` | Reads Ask HUD replies aloud (with 500 ms Always-On echo cooldown) | macOS native speech / configured TTS engine |
-| **Local Voice Dataset & Personal LoRA** | `stt.dataCollection.mode` | `off` (`localOnly` opt-in) | Archives private `0600` WAV + transcript + user edits (500 MB cap) for local Whisper LoRA personalization | Disk space only; 100% local |
+| **Local Voice Dataset & Personal LoRA** | `stt.dataCollection.mode` | `localOnly` *(private local-only default)* | Archives private `0600` WAV + transcript + user edits (500 MB cap; excludes flagged/heavily-backspaced unedited clips from clean replay) for Stage 2 Parakeet decoder LoRA or Whisper LoRA | Disk space only; 100% local |
 | **Dev Flight Recorder** | `devRecorder.enabled` | Debug: `true`, Prod: `false` | 5-min RAM ring + 30-min rolling clip pool + permanent `⌘⌥⇧F` / spoken flag repro bundles | RAM (~19 MB for 5-min ring) + rolling disk cap (120 MB) |
 | **Legacy Hands-Free VAD** | `stt.enableVad` | `false` | Older pre-Always-On continuous VAD capture | Superseded by `alwaysOnVoiceType` |
 

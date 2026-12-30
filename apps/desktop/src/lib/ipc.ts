@@ -99,6 +99,7 @@ import type {
   UpdateProgressEvent,
   UpdaterStatus,
   VoiceDatasetStats,
+  VoiceInspectorState,
   WhisperModelInfo,
 } from "../types";
 
@@ -134,6 +135,27 @@ async function ensureSharedHudListener(): Promise<void> {
       });
   }
   await sharedListenPromise;
+}
+
+// Scope window-targeted events to the current webview label (`EventTarget::AnyLabel`) so
+// backend `app.emit_to(label, ...)` calls only reach their intended window while global
+// `app.emit(...)` broadcasts still deliver once per subscribed window.
+function listenCurrentWindow<T>(
+  event: string,
+  cb: (payload: T) => void
+): Promise<UnlistenFn> {
+  let target: string | undefined;
+  try {
+    const label = getCurrentWindow().label;
+    if (typeof label === "string" && label.length > 0) {
+      target = label;
+    }
+  } catch {
+    // Non-Tauri preview/test fallback: subscribe without an explicit target.
+  }
+  return target
+    ? listen<T>(event, (e) => cb(e.payload), { target })
+    : listen<T>(event, (e) => cb(e.payload));
 }
 
 let defaultExpandedSize: { width: number; height: number } =
@@ -292,6 +314,40 @@ export const api = {
   ): Promise<UnlistenFn> =>
     listen<PersonalLoraStatus>("personal-lora-status", (e) => cb(e.payload)),
   openVoiceDatasetFolder: () => invoke<void>("open_voice_dataset_folder"),
+  openLocalDataExplorer: (section?: string) =>
+    invoke<void>("open_local_data_explorer", { section: section ?? null }),
+  onDataExplorerSection: (cb: (section: string) => void): Promise<UnlistenFn> =>
+    listen<string>("data-explorer-section", (e) => cb(e.payload)),
+  openVoiceDatasetInspector: () => invoke<void>("open_voice_dataset_inspector"),
+  getVoiceDatasetInspectorState: (includeDevRecorder?: boolean) =>
+    invoke<VoiceInspectorState>("get_voice_dataset_inspector_state", {
+      includeDevRecorder: includeDevRecorder ?? null,
+    }),
+  runVoiceDatasetAudit: (includeDevRecorder?: boolean) =>
+    invoke<VoiceInspectorState>("run_voice_dataset_audit", {
+      includeDevRecorder: includeDevRecorder ?? null,
+    }),
+  readVoiceInspectorWav: (audioPath: string) =>
+    invoke<string>("read_voice_inspector_wav", { audioPath }),
+  updateVoiceInspectorClip: (args: {
+    clipId: string;
+    source: string;
+    audioPath: string;
+    correctedText?: string | null;
+    excludedFromTraining?: boolean | null;
+    exclusionReason?: string | null;
+    includeDevRecorder?: boolean | null;
+  }) => invoke<VoiceInspectorState>("update_voice_inspector_clip", args),
+  deleteVoiceInspectorClip: (args: {
+    clipId: string;
+    source: string;
+    audioPath: string;
+    includeDevRecorder?: boolean | null;
+  }) => invoke<VoiceInspectorState>("delete_voice_inspector_clip", args),
+  bulkExcludeQuarantinedClips: (includeDevRecorder?: boolean) =>
+    invoke<VoiceInspectorState>("bulk_exclude_quarantined_clips", {
+      includeDevRecorder: includeDevRecorder ?? null,
+    }),
   clearVoiceDataset: () => invoke<VoiceDatasetStats>("clear_voice_dataset"),
   clearLearnedVocabulary: () =>
     invoke<VoiceDatasetStats>("clear_learned_vocabulary"),
@@ -1316,6 +1372,8 @@ export const api = {
       lens: args.lens ?? "custom",
     }),
   anchorPillDismiss: () => invoke<void>("anchor_pill_dismiss"),
+  anchorPillReopenCard: (cardId: string) =>
+    invoke<AnchorPillPayload | null>("anchor_pill_reopen_card", { cardId }),
   anchorPillSendToHud: (question: string) =>
     invoke<void>("anchor_pill_send_to_hud", { question }),
   executeFastActionClick: (args: {
@@ -1338,22 +1396,16 @@ export const api = {
     }),
   onAnchorPillState: (
     cb: (payload: AnchorPillPayload) => void
-  ): Promise<UnlistenFn> =>
-    listen<AnchorPillPayload>("anchor-pill-state", (e) => cb(e.payload)),
+  ): Promise<UnlistenFn> => listenCurrentWindow("anchor-pill-state", cb),
   onAnchorPillDelta: (
     cb: (evt: { id: string; delta: string }) => void
-  ): Promise<UnlistenFn> =>
-    listen<{ id: string; delta: string }>("anchor-pill-delta", (e) =>
-      cb(e.payload)
-    ),
+  ): Promise<UnlistenFn> => listenCurrentWindow("anchor-pill-delta", cb),
   onAnchorPillVoice: (
     cb: (evt: AnchorPillVoiceEvent) => void
-  ): Promise<UnlistenFn> =>
-    listen<AnchorPillVoiceEvent>("anchor-pill-voice", (e) => cb(e.payload)),
+  ): Promise<UnlistenFn> => listenCurrentWindow("anchor-pill-voice", cb),
   onPromptBarVoice: (
     cb: (evt: PromptBarVoiceEvent) => void
-  ): Promise<UnlistenFn> =>
-    listen<PromptBarVoiceEvent>("prompt-bar-voice", (e) => cb(e.payload)),
+  ): Promise<UnlistenFn> => listenCurrentWindow("prompt-bar-voice", cb),
   onOwnerVoiceLevel: (cb: (level: number) => void): Promise<UnlistenFn> =>
     listen<number>("owner-voice-level", (e) => cb(e.payload)),
   onHudEvent: async (cb: HudEventCallback): Promise<UnlistenFn> => {

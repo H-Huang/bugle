@@ -1,24 +1,22 @@
 ---
 title: 4. Speech, Diff & Polish
-description: Why Bugle uses Dual-Model Whisper streaming, prefix-locked live diffing, <1 ms deterministic cleanup, and confidence-gated Smart Polish.
+description: How Bugle runs local Parakeet TDT (default EN) and Dual-Model Whisper streaming, shallow-fusion hotword biasing, prefix-locked live diffing, and <1 ms deterministic cleanup.
 ---
 
 import PipelineMiniNav from "../../../components/PipelineMiniNav.astro";
 
 <PipelineMiniNav activeId="stt" />
 
-**TL;DR:** You get instant words while you talk via a fast streaming model, high-accuracy polish on pause via a heavier model, prefix-locked diffing so your cursor never jumps wildly, and `<1 ms` filler & vocabulary cleanup.
+**TL;DR:** English installs run **Parakeet TDT** (fast single-model INT8 ONNX with shallow-fusion hotword biasing and optional Stage 2 personal LoRA); multilingual installs run **Dual-Model Whisper** (`base` live stream + heavy pause polish). Both feed prefix-locked live diffing and `<1 ms` filler & vocabulary cleanup.
 
-## Why Dual-Model Streaming?
+## Parakeet TDT (Default English) vs. Dual-Model Whisper
 
-Single-model dictation forces a bad trade-off: a heavy model lags behind fast speakers, while a tiny model mishears technical jargon. Bugle pairs **two local Whisper models** automatically (`stt.streamingModel: null`):
-
-| Moment | Model | Decode | Why |
+| Engine | When Used | How It Works | Why |
 | --- | --- | --- | --- |
-| **While you are speaking** | Fast streaming model (`base.en` / `base`) | Greedy (`beam = 1`) | Keeps live partial words snappy so dictation feels responsive |
-| **When you pause or finish** | Primary model (`large-v3-turbo-q8_0`) | Beam search (`beam = 3`) | Quietly upgrades phrasing, punctuation, and code/domain jargon |
+| **Parakeet TDT (`parakeet-tdt-0.6b-v2`)** | Default for English installs | Fast single-model INT8 ONNX + **BPE shallow-fusion hotword trie** (`context_bias.rs`) + optional hot-reloaded Stage 2 personal decoder LoRA | Low latency, high accuracy, zero dual-model mid-sentence flicker, and nanosecond hotword biasing without silence hallucinations |
+| **Whisper Dual-Model (`stt.streamingModel: null`)** | Default for multilingual installs or manual Whisper selection | Streams greedy `base.en`/`base` while speaking, upgrades on pause/final with `large-v3-turbo-q8_0` (`beam = 3`) | Keeps live partial words snappy while polishing phrasing and multilingual jargon |
 
-*(Prefer zero mid-sentence revisions over partial speed? Set `stt.streamingModel` to `"same"` to run your primary model for both passes.)*
+*(On Whisper, set `stt.streamingModel` to `"same"` if you prefer zero mid-sentence revisions over partial speed.)*
 
 ## Prefix-Locked Live Diff & Window Rollover
 
@@ -44,6 +42,7 @@ Every finalized phrase passes through **`DictationTextPipeline`** (`<1 ms`, zero
   <summary>Under the hood (source files & architecture)</summary>
 
   - **Target routing & recent-speech detector:** `apps/desktop/src-tauri/src/dictation.rs` (`start_from_vad()` preserves pre-roll; PromptBar / Anchor Pill over Tauri IPC with `sessionGen` fencing; unified `detect_recent_dictation_speech` combines 100 ms peak RMS, trailing 1 s DSP leveling, and Silero confirmation)
-  - **Whisper & live diff:** `crates/perception/src/whisper.rs`, `crates/perception/src/voice_prompt.rs`, `crates/dictation-core/src/engine.rs` (`LiveDictationEngine` prefix-locked diffing, ~25 s rolling window rollover, `finalPassBeamSize = 3`, `useScreenContextPrompt`)
+  - **Parakeet TDT & shallow-fusion biasing:** `crates/perception/src/parakeet.rs`, `crates/dictation-core/src/context_bias.rs` (`ContextBiasTrie` BPE shallow fusion with `<blk>` non-override invariant, hot-reloaded `decoder_joint-personal.int8.onnx` Stage 2 LoRA overlay)
+  - **Whisper & live diff:** `crates/perception/src/whisper.rs`, `crates/perception/src/voice_prompt.rs`, `crates/dictation-core/src/engine.rs` (`LiveDictationEngine` prefix-locked diffing, pause-boundary punctuation preservation, ~25 s rolling window rollover, `finalPassBeamSize = 3`, `useScreenContextPrompt`)
   - **Text pipeline:** `crates/dictation-core/src/text_pipeline.rs` (`DictationTextPipeline`, phonetic near-miss guards, `autoLearnVocabulary`)
 </details>

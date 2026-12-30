@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "swm-bench"
+version = "0.1.0"
+description = "Personal causal replay benchmark for evaluating Symbolic World Models (SWMs) against raw history and expansive Markdown memory notes on Bugle work traces."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+swm-bench = "swm_bench.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["swm_bench"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

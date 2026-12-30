@@ -1502,6 +1502,49 @@ pub fn seconds_since_last_user_input() -> Option<f64> {
     }
 }
 
+/// Returns seconds elapsed since the most recent physical keyboard or scroll wheel HID event
+/// when supported by the OS (macOS via `CGEventSourceSecondsSinceLastEventType`).
+pub fn seconds_since_last_keyboard_or_scroll() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_ffi::macos_seconds_since_last_keyboard_or_scroll()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Returns the current global cursor coordinates `(x, y)` in top-left Accessibility screen space.
+pub fn cursor_ax_position() -> Option<(f64, f64)> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_ffi::macos_cursor_ax_position()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Lazily extracts the exact selected text from `target_pid` via transient Copy (snapshotting and
+/// immediately restoring the user's clipboard). Only called when the user explicitly clicks Explain
+/// on a canvas/GPU terminal selection that does not expose `AXSelectedText`.
+pub fn copy_selected_text_transient_from_pid(target_pid: u32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if target_pid == 0 || target_pid == std::process::id() {
+            return None;
+        }
+        crate::macos_ffi::macos_copy_selected_text_from_pid(target_pid as i32)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target_pid;
+        None
+    }
+}
+
 /// Copies UTF-8 text onto the OS clipboard via native platform APIs when available
 /// (~0.1ms via NSPasteboard on macOS, Win32/X11/Wayland via arboard + wl-copy/xclip fallback).
 /// Returns `false` if unavailable so callers can fall back to CLI tools.

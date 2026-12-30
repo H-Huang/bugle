@@ -126,8 +126,12 @@ describe("OwnerVoiceEnrollment", () => {
     );
     const playback = {
       playingKey: null,
+      currentTime: 0,
+      duration: 0,
+      progress: 0,
       play: vi.fn(),
       toggle: vi.fn(),
+      seek: vi.fn(),
       stop: vi.fn(),
     };
     const clips = [

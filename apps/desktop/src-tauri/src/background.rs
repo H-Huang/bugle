@@ -963,9 +963,21 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                             match ev.kind {
                                 InteractionKind::BackspaceOrUndo | InteractionKind::ManualReturn => {
                                     handle_dictation_friction_key_event(&state, ev);
+                                    crate::anchor_pill::on_user_input_activity(&state);
                                     if ev.kind == InteractionKind::ManualReturn {
                                         nav_ev = Some(ev);
                                     }
+                                }
+                                InteractionKind::Scroll => {
+                                    crate::anchor_pill::on_user_input_activity(&state);
+                                }
+                                InteractionKind::Shortcut => {
+                                    crate::anchor_pill::on_user_input_activity(&state);
+                                    nav_ev = Some(ev);
+                                }
+                                InteractionKind::Click => {
+                                    crate::anchor_pill::on_pointer_down(&state, ev.x, ev.y);
+                                    nav_ev = Some(ev);
                                 }
                                 InteractionKind::MouseUp | InteractionKind::RightClick => {
                                     pill_ev = Some(ev);
@@ -1079,7 +1091,8 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                 }
                                 InteractionKind::MouseUp
                                 | InteractionKind::RightClick
-                                | InteractionKind::BackspaceOrUndo => {}
+                                | InteractionKind::BackspaceOrUndo
+                                | InteractionKind::Scroll => {}
                             }
                         }
                     } else {

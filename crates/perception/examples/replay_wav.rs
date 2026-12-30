@@ -323,7 +323,9 @@ async fn main() {
                 )
             },
         };
+        let use_silero = !args.iter().any(|a| a == "--no-silero");
         let mut engine = dictation_core::engine::LiveDictationEngine::new(false)
+            .with_silero_vad(use_silero)
             .with_vad_backend(vad);
         let use_pipeline = !args.iter().any(|a| a == "--no-pipeline");
         let text_pipeline = dictation_core::DictationTextPipeline::new(use_pipeline, &[]);

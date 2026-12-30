@@ -192,6 +192,7 @@ const ANCHOR_LOCAL_MODEL_PRESETS = [
 const DEFAULT_ANCHOR_PILL_SETTINGS: AnchorPillSettings = {
   enabled: true,
   highlightToAsk: true,
+  rightClickToAsk: false,
   ambientPill: true,
   dwellMs: 1800,
   preAnswer: true,
@@ -2294,6 +2295,27 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                               ...DEFAULT_ANCHOR_PILL_SETTINGS,
                               ...(prev.anchorPill ?? {}),
                               highlightToAsk,
+                            },
+                          }))
+                        }
+                      />
+                    </SettingRow>
+
+                    <SettingRow
+                      title="Right-click to Explain"
+                      description="Also float the Explain pill above the native context menu when you right-click a word or element."
+                    >
+                      <ToggleSwitch
+                        tone="purple"
+                        ariaLabel="Right-click to Explain"
+                        checked={draft.anchorPill?.rightClickToAsk ?? false}
+                        onChange={(rightClickToAsk) =>
+                          commitDraft((prev) => ({
+                            ...prev,
+                            anchorPill: {
+                              ...DEFAULT_ANCHOR_PILL_SETTINGS,
+                              ...(prev.anchorPill ?? {}),
+                              rightClickToAsk,
                             },
                           }))
                         }
@@ -7713,8 +7735,18 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                     </button>
                     <button
                       type="button"
+                      onClick={() => void api.openLocalDataExplorer("database")}
+                      className="inline-flex items-center gap-1 rounded-md border border-sky-400/30 bg-sky-500/15 px-2 py-1 text-[10px] font-medium text-sky-200 transition hover:bg-sky-500/25"
+                      title="Browse Dev Flight Recorder tables and friction signals in Local Data Explorer"
+                    >
+                      <Search className="h-3 w-3" />
+                      Inspect Data
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => void api.openDevRecorderFolder()}
                       className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-200 transition hover:bg-white/10"
+                      title="Reveal raw dev-recorder folder in OS file manager"
                     >
                       <FolderOpen className="h-3 w-3" />
                       Folder
@@ -8296,6 +8328,15 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                       <option value="500">Cap: 500 MB</option>
                       <option value="1000">Cap: 1 GB</option>
                     </select>
+                    <button
+                      type="button"
+                      onClick={() => void api.openVoiceDatasetInspector()}
+                      data-testid="settings-open-voice-inspector"
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 text-[10px] font-medium text-amber-200 transition hover:bg-amber-500/25"
+                    >
+                      <Search className="h-3 w-3" />
+                      Inspect Samples
+                    </button>
                     <button
                       type="button"
                       onClick={() => void api.openVoiceDatasetFolder()}

@@ -3,11 +3,12 @@ name = "adapters"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
+authors.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+dirs = { workspace = true }
 hud-sdk = { path = "../hud-sdk" }
 parking_lot = { workspace = true }
 perception = { path = "../perception" }

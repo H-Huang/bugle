@@ -1905,6 +1905,10 @@ pub struct AnchorPillSettings {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub highlight_to_ask: bool,
+    /// Opt-in right-click / Control+Click Explain pill (off by default so native context menus
+    /// stay uncluttered unless the user explicitly enables it).
+    #[serde(default)]
+    pub right_click_to_ask: bool,
     #[serde(default = "default_true")]
     pub ambient_pill: bool,
     #[serde(default = "default_anchor_dwell_ms")]
@@ -1939,6 +1943,7 @@ impl Default for AnchorPillSettings {
         Self {
             enabled: true,
             highlight_to_ask: true,
+            right_click_to_ask: false,
             ambient_pill: true,
             dwell_ms: default_anchor_dwell_ms(),
             pre_answer: true,

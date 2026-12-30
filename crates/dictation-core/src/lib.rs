@@ -52,9 +52,9 @@ pub use session::{
 pub use text_pipeline::{
     collapse_spoken_disfluencies, extract_canonical_terms, extract_focused_correction_window,
     extract_safe_correction_aliases, format_send_keyword_options, is_common_english_word,
-    is_safe_learned_alias, match_trailing_send_keyword, parse_vocabulary_entry,
-    primary_send_keyword, remove_filler_words, DictationTextPipeline, TrailingKeywordMatch,
-    VocabEntry,
+    is_missing_space_edit_typo, is_safe_learned_alias, match_trailing_send_keyword,
+    parse_vocabulary_entry, primary_send_keyword, remove_filler_words, DictationTextPipeline,
+    TrailingKeywordMatch, VocabEntry,
 };
 pub use turn_detector::{
     ambient_idle_standby_discard_reason, apply_sustained_silence_override,

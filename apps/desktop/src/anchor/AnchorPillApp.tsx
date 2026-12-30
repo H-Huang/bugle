@@ -519,20 +519,31 @@ export default function AnchorPillApp({
         data-tauri-drag-region="deep"
         className="flex h-full w-full items-center justify-center p-1 select-none"
       >
-        <button
-          type="button"
-          data-testid="anchor-highlight-pill"
-          onClick={() => void handleExplainSelection()}
-          title={
-            snippetPreview
-              ? `Explain "${snippetPreview}"`
-              : "Explain selection"
-          }
-          className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-indigo-400/40 bg-[#0c0f16]/[0.96] px-3 py-1.5 text-[12px] font-medium text-slate-100 shadow-[0_6px_18px_rgba(2,6,23,0.58)] transition hover:border-indigo-400/70 hover:bg-indigo-950/90 hover:text-white active:scale-[0.98]"
-        >
-          <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-          <span>Explain</span>
-        </button>
+        <div className="inline-flex items-center rounded-full border border-indigo-400/40 bg-[#0c0f16]/[0.96] p-0.5 text-[12px] font-medium text-slate-100 shadow-[0_6px_18px_rgba(2,6,23,0.58)] transition hover:border-indigo-400/70">
+          <button
+            type="button"
+            data-testid="anchor-highlight-pill"
+            onClick={() => void handleExplainSelection()}
+            title={
+              snippetPreview
+                ? `Explain "${snippetPreview}"`
+                : "Explain selection"
+            }
+            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full py-1 pl-2.5 pr-2 text-slate-100 transition hover:bg-indigo-950/90 hover:text-white active:scale-[0.98]"
+          >
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+            <span>Explain</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleDismiss}
+            aria-label="Dismiss explain pill"
+            title="Dismiss"
+            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-800/80 hover:text-slate-100"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
       </div>
     );
   }

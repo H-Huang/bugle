@@ -30,14 +30,14 @@ description: Plain-English reference for every voice setting, opt-in module, and
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `model` | `large-v3-turbo-q8_0` | Main high-accuracy Whisper model |
-| `streamingModel` | `null` | `null` = Auto Dual-Model (`base.en` + `large-v3-turbo`); `"same"` = single model |
+| `model` | `parakeet-tdt-0.6b-v2` *(EN)* | Main local STT model (Parakeet TDT INT8 ONNX for English; Whisper GGML like `large-v3-turbo-q8_0` for multilingual) |
+| `streamingModel` | `null` | For Whisper: `null` = Auto Dual-Model (`base.en` + `large-v3-turbo`), `"same"` = single model. Parakeet runs single-model natively |
 | `language` | `"en"` | ISO code or `"auto"` for multilingual speech |
 | `removeFillerWords` | `true` | Removes `"um"`, `"uh"`, `"er"`, `"hmm"` in `<1 ms` |
-| `customVocabulary` | `[]` | List of `"Term"` or `"Term = alias1 \| alias2"` spelling rules |
-| `useScreenContextPrompt` | `true` | Hints Whisper with technical words visible on your screen |
+| `customVocabulary` | `[]` | List of `"Term"` or `"Term = alias1 \| alias2"` spelling rules (also feeds Parakeet shallow-fusion biasing) |
+| `useScreenContextPrompt` | `true` | Biases Parakeet / Whisper with technical words visible on your screen |
 | `autoLearnVocabulary` | `true` | Remembers rare technical terms you dictate |
-| `smartPolish` | `false` | **Opt-in:** LLM rewrite only when Whisper confidence is low |
+| `smartPolish` | `false` | **Opt-in:** LLM rewrite only when STT confidence is low |
 
 ### Hands-Free Sending
 
@@ -61,7 +61,7 @@ description: Plain-English reference for every voice setting, opt-in module, and
 | **Owner Voice Lock** | `stt.ownerVoiceLockEnabled` | Blocks coworkers & YouTube speakers in loud rooms |
 | **Smart Polish** | `stt.smartPolish` | Extra LLM grammar cleanup on low-confidence passages |
 | **Spoken Replies (TTS)** | `tts.speakAgentReplies` | Reads Ask HUD answers aloud (auto-pauses Always-On for 500 ms) |
-| **Personal Voice Dataset** | `stt.dataCollection.mode` | Saves local `0600` audio + edits (500 MB cap) for Personal LoRA |
+| **Personal Voice Dataset** | `stt.dataCollection.mode` | Saves local `0600` audio + edits (`localOnly` by default, 500 MB cap) for Stage 2 Parakeet / Whisper LoRA |
 | **Dev Flight Recorder** | `devRecorder.enabled` | Captures `⌘⌥⇧F` repro bundles (`raw.wav` vs `processed.wav`) |
 
 ---

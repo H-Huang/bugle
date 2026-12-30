@@ -5,6 +5,7 @@ import {
   Check,
   ClipboardPaste,
   Copy,
+  ExternalLink,
   FolderOpen,
   Loader2,
   Mic,
@@ -67,6 +68,7 @@ interface Props {
   isSpeaking?: boolean;
   onSpeak?: (cardId: string, text: string) => void;
   onStopSpeaking?: () => void;
+  onReopenExplain?: (cardId: string) => void;
   autoFlag?: boolean;
   onAutoFlagConsumed?: () => void;
 }
@@ -164,6 +166,7 @@ export const HudCardItem = memo(function HudCardItem({
   isSpeaking = false,
   onSpeak,
   onStopSpeaking,
+  onReopenExplain,
   autoFlag,
   onAutoFlagConsumed,
 }: Props) {
@@ -595,6 +598,22 @@ export const HudCardItem = memo(function HudCardItem({
               {timeLabel}
             </span>
           )}
+
+          {card.source === "anchor-pill" &&
+            card.status !== "streaming" &&
+            onReopenExplain &&
+            card.markdown.trim() && (
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onReopenExplain(card.id)}
+                aria-label="Open in Explain window"
+                title="Open in Explain window"
+                className="rounded-md p-1 text-slate-500 transition hover:bg-indigo-500/20 hover:text-indigo-200 group-hover:text-slate-300"
+              >
+                <ExternalLink className="h-3 w-3" />
+              </button>
+            )}
 
           {kind === "ai" &&
             !isAskListeningCard &&

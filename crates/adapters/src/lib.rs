@@ -4,6 +4,7 @@
 //! traits keeps core crates (`perception`, `dictation-core`, `context-engine`, `agent-bus`)
 //! completely free of app-specific CLI polling and routing logic.
 
+pub mod agent_sessions;
 pub mod antigravity;
 pub mod builtin_manifests;
 pub mod enricher;
@@ -22,11 +23,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use agent_sessions::{
+    advance_external_agent_phase, is_session_covered_by_orca, list_external_agent_sessions,
+    ExternalAgentKind, ExternalAgentPhase, ExternalAgentSession,
+};
 pub use antigravity::{dispatch_to_managed_antigravity, AntigravityAdapter};
 pub use builtin_manifests::builtin_adapter_manifests;
 pub use enricher::AdapterRegistryEnricher;
 pub use orca::{
-    activate_orca_worktree, classify_orca_terminal_tail, current_cached_orca_pane_target,
+    activate_orca_worktree, classify_orca_terminal_tail,
+    classify_orca_terminal_tail as classify_agent_output, current_cached_orca_pane_target,
     list_orca_agents, list_orca_terminals, parse_orca_agent_list, read_orca_terminal_tail,
     resolve_active_orca_terminal_info, resolve_orca_terminal_info, send_enter_to_orca_pane,
     switch_to_orca_terminal, text_asks_blocking_question, wait_for_orca_terminal_idle,

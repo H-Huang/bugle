@@ -252,6 +252,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pk_revert.add_argument("--model-dir", type=Path, default=None)
 
+    pk_audit = pk_sub.add_parser(
+        "audit",
+        help="Audit local training clips sample-by-sample for duplicates, truncation, silence, and label drift.",
+    )
+    _add_dataset_args(pk_audit)
+    pk_audit.add_argument("--model-dir", type=Path, default=None)
+    pk_audit.add_argument(
+        "--no-asr",
+        action="store_true",
+        help="Run fast audio/text hygiene + dedup checks only without running base Parakeet ASR.",
+    )
+    pk_audit.add_argument("--output-json", type=Path, default=None)
+    pk_audit.add_argument("--json", action="store_true", help="Emit full JSON audit report to stdout.")
+    pk_audit.add_argument("--all", action="store_true", help="Include clean/duplicate clips in text output.")
+
     return parser
 
 
@@ -478,6 +493,45 @@ def main(argv: list[str] | None = None) -> int:
         if args.pk_command == "revert":
             removed = revert_personal_decoder_onnx(model_dir=args.model_dir)
             print(json.dumps({"reverted": removed}, indent=2))
+            return 0
+
+        if args.pk_command == "audit":
+            from .audit import audit_dataset
+
+            report = audit_dataset(
+                hud_dir=args.hud_dir,
+                include_dev_recorder=args.include_dev_recorder,
+                include_system_audio=args.include_system_audio,
+                extra_manifests=args.extra_manifest,
+                min_pseudo_prob=args.min_pseudo_prob,
+                model_dir=args.model_dir,
+                run_asr=not args.no_asr,
+                output_json=args.output_json,
+            )
+            if args.json:
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+            else:
+                c = report["counts"]
+                print(
+                    f"Voice Dataset Audit ({report['model'] or 'hygiene-only'}): "
+                    f"{c['totalRaw']} raw -> {c['unique']} unique ({c['duplicates']} duplicates) | "
+                    f"{c['clean']} clean · {c['needsReview']} needs_review · {c['quarantined']} quarantined"
+                )
+                for item in report["samples"]:
+                    st = item["status"]
+                    if not args.all and st in ("clean", "duplicate"):
+                        continue
+                    wer_str = f"WER={item['wer']:.2f}" if item["wer"] is not None else "WER=n/a"
+                    h = item["hygiene"]
+                    tags = item["reasons"] + item["warnings"]
+                    print(
+                        f"  [{st.upper():12s}] {item['clipId']} ({item['quality']}, {item['source']}, "
+                        f"raw={h['raw_duration_secs']:.1f}s trim={h['trimmed_duration_secs']:.1f}s, {wer_str}) "
+                        f"tags={tags}"
+                    )
+                    print(f"      REF: {item['referenceText']!r}")
+                    if item["baseHypothesis"] is not None:
+                        print(f"      HYP: {item['baseHypothesis']!r}")
             return 0
 
     parser.error(f"Unknown command: {args.command}")
