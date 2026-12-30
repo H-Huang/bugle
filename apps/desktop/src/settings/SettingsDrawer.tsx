@@ -4507,64 +4507,27 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 <SettingRow
                   settingId="thread-reentry-catchup"
                   highlighted={highlightedSettingId === "thread-reentry-catchup"}
-                  title="Thread Re-Entry Catch-Up Card"
-                  description="When switching back to a parallel agent thread you've been away from, flashes a compact 2-line catch-up card that auto-dismisses when you speak or after 12s."
-                  vertical
-                  badge={
-                    <ToggleSwitch
-                      tone="emerald"
-                      ariaLabel="Thread Re-Entry Catch-Up Card"
-                      checked={
-                        draft.workContext?.threadReentryCardEnabled ??
-                        DEFAULT_WORK_CONTEXT_SETTINGS.threadReentryCardEnabled
-                      }
-                      onChange={(threadReentryCardEnabled) =>
-                        commitDraft((prev) => ({
-                          ...prev,
-                          workContext: {
-                            ...DEFAULT_WORK_CONTEXT_SETTINGS,
-                            ...(prev.workContext ?? {}),
-                            threadReentryCardEnabled,
-                          },
-                        }))
-                      }
-                    />
-                  }
+                  title="Return Recap Card"
+                  description="Works across all apps (AI & agent chats, Slack/messaging, and active PRs, docs, or code): when returning after switching to other work (~20s for chats, 2m for deep work) or jumping from the Attention Queue, flashes a compact recap of what you last asked/did and what changed. Auto-dismisses when you speak."
                 >
-                  {(draft.workContext?.threadReentryCardEnabled ?? true) && (
-                    <div className="flex items-center gap-1.5 pt-1">
-                      <span className="text-[10px] text-slate-400">
-                        Show after away for:
-                      </span>
-                      {[1, 3, 5, 10].map((mins) => {
-                        const active =
-                          (draft.workContext?.reentryAwayMins ?? 3) === mins;
-                        return (
-                          <button
-                            key={mins}
-                            type="button"
-                            onClick={() =>
-                              commitDraft((prev) => ({
-                                ...prev,
-                                workContext: {
-                                  ...DEFAULT_WORK_CONTEXT_SETTINGS,
-                                  ...(prev.workContext ?? {}),
-                                  reentryAwayMins: mins,
-                                },
-                              }))
-                            }
-                            className={`rounded border px-2 py-0.5 text-[10px] transition ${
-                              active
-                                ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100"
-                                : "border-white/10 bg-black/20 text-slate-300 hover:bg-white/[0.06]"
-                            }`}
-                          >
-                            {mins}m
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
+                  <ToggleSwitch
+                    tone="emerald"
+                    ariaLabel="Return Recap Card"
+                    checked={
+                      draft.workContext?.threadReentryCardEnabled ??
+                      DEFAULT_WORK_CONTEXT_SETTINGS.threadReentryCardEnabled
+                    }
+                    onChange={(threadReentryCardEnabled) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        workContext: {
+                          ...DEFAULT_WORK_CONTEXT_SETTINGS,
+                          ...(prev.workContext ?? {}),
+                          threadReentryCardEnabled,
+                        },
+                      }))
+                    }
+                  />
                 </SettingRow>
 
                 <SettingRow
@@ -4694,6 +4657,11 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                                   </button>
                                 )}
                               </div>
+                              {card.lastUserMessage && (
+                                <p className="mt-1 line-clamp-1 text-[9.5px] text-sky-200/85">
+                                  You: &ldquo;{card.lastUserMessage}&rdquo;
+                                </p>
+                              )}
                               <p className="mt-1 line-clamp-2 text-[10px] text-slate-300">
                                 {card.whatHappened}
                               </p>

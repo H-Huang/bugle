@@ -409,4 +409,61 @@ describe("settingsAssistant", () => {
     expect(restoredVocab.stt.customVocabulary).toContain("GraphQL");
     expect(restoredVocab.stt.customVocabulary).not.toContain("graphql");
   });
+
+  it("routes general Bugle settings queries without saying 'Bugle' while guarding code/config-file and external-app prompts", () => {
+    const settings = makeSettings();
+
+    const generalSettingsPrompts = [
+      "What settings can I change?",
+      "What settings changes are supported?",
+      "Show me the settings",
+      "Tell me about my settings",
+      "Open settings",
+      "Can I change settings from chat?",
+    ];
+    for (const p of generalSettingsPrompts) {
+      expect(
+        classifySettingsAssistantPrompt(p, settings, "Orca"),
+        `Should route general settings ask "${p}" to Settings Assistant`
+      ).toMatchObject({ shouldHandle: true, strategy: "llm_assisted" });
+    }
+
+    const codeAndExternalGuards = [
+      "What settings are in settings.json?",
+      "Edit my config.yaml settings",
+      "Check the environment variables in .env",
+      "What settings does Orca have?",
+      "Open settings in Chrome",
+      "Show settings in this file",
+    ];
+    for (const p of codeAndExternalGuards) {
+      expect(
+        classifySettingsAssistantPrompt(p, settings, "Orca").shouldHandle,
+        `Must NOT hijack code/external prompt "${p}"`
+      ).toBe(false);
+    }
+  });
+
+  it("compacts buildSettingsCatalogForLlm for a query so local LLMs receive relevant settings instead of a giant full dump", () => {
+    const settings = makeSettings();
+    const fullJson = buildSettingsCatalogForLlm(settings);
+    const targetedJson = buildSettingsCatalogForLlm(
+      settings,
+      "Turn on stealth mode and hide the floating pill"
+    );
+    const overviewJson = buildSettingsCatalogForLlm(
+      settings,
+      "What settings can I change?"
+    );
+
+    expect(targetedJson.length).toBeLessThan(fullJson.length * 0.6);
+    expect(overviewJson.length).toBeLessThan(fullJson.length * 0.6);
+
+    const targeted = JSON.parse(targetedJson);
+    expect(targeted.capabilities.length).toBeLessThanOrEqual(20);
+    const ids = targeted.capabilities.map((c: { id: string }) => c.id);
+    expect(ids).toContain("privacy-stealth");
+    expect(ids).toContain("anchor-pill-enabled");
+    expect(targeted.otherSettingsByTab).toBeDefined();
+  });
 });

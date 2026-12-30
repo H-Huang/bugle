@@ -86,6 +86,8 @@ pub struct ExternalAgentSession {
     pub explicit_block_reason: Option<String>,
     /// Latest assistant response text for turn classification and HUD preview.
     pub last_assistant_message: Option<String>,
+    /// Latest human prompt text for "You asked:" Return Recap & Attention Queue context.
+    pub last_user_message: Option<String>,
     /// Last modification time of the backing session state (UNIX epoch seconds).
     pub updated_at_secs: i64,
     /// Preferred app family hint for window focus fallback.
@@ -335,6 +337,32 @@ fn is_stale_working(mtime: SystemTime, now: SystemTime) -> bool {
 // Claude Code (`~/.claude/projects/<encoded-cwd>/<session-id>.jsonl`)
 // ---------------------------------------------------------------------------
 
+fn clean_user_prompt_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    // Skip synthetic harness/system frames so "You asked:" always reflects genuine user prompts.
+    if low.starts_with("<system_message>")
+        || low.starts_with("<context_summary>")
+        || low.starts_with("<environment_context>")
+        || low.starts_with("<permissions instructions>")
+        || low.starts_with("<command-message>")
+        || low.starts_with("<local-command-stdout>")
+        || low.starts_with("<system-reminder>")
+        || low.starts_with("# agents.md instructions")
+    {
+        return None;
+    }
+    let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&collapsed, MAX_MESSAGE_CHARS))
+    }
+}
+
 fn extract_claude_content_text(content: &Value) -> Option<String> {
     if let Some(s) = content.as_str() {
         let trimmed = s.trim();
@@ -411,6 +439,7 @@ pub fn parse_claude_code_session(
     let mut custom_title: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut last_assistant_message: Option<String> = None;
+    let mut last_user_message: Option<String> = None;
     let mut phase: Option<ExternalAgentPhase> = None;
     let mut explicit_block_reason: Option<String> = None;
     let mut saw_real_event = false;
@@ -462,6 +491,16 @@ pub fn parse_claude_code_session(
                 saw_real_event = true;
                 phase = Some(ExternalAgentPhase::Working);
                 explicit_block_reason = None;
+                let is_meta = val.get("isMeta").and_then(Value::as_bool).unwrap_or(false);
+                if kind == "user" && !is_meta {
+                    if let Some(content) = val.get("message").and_then(|m| m.get("content")) {
+                        if let Some(text) =
+                            extract_claude_content_text(content).and_then(|t| clean_user_prompt_text(&t))
+                        {
+                            last_user_message = Some(text);
+                        }
+                    }
+                }
             }
             "assistant" => {
                 saw_real_event = true;
@@ -544,6 +583,7 @@ pub fn parse_claude_code_session(
         last_turn_aborted: false,
         explicit_block_reason,
         last_assistant_message,
+        last_user_message,
         updated_at_secs: system_time_to_epoch_secs(mtime),
         focus_app_hint: "Claude".to_string(),
     })
@@ -643,6 +683,7 @@ pub fn parse_codex_session(
     let mut session_id = file_stem.to_string();
     let mut cwd: Option<String> = None;
     let mut last_assistant_message: Option<String> = None;
+    let mut last_user_message: Option<String> = None;
     let mut phase: Option<ExternalAgentPhase> = None;
     let mut last_turn_aborted = false;
     let mut explicit_block_reason: Option<String> = None;
@@ -730,6 +771,16 @@ pub fn parse_codex_session(
                         last_turn_aborted = false;
                         explicit_block_reason = Some("Asking a question".to_string());
                     }
+                    "user_message" => {
+                        saw_real_event = true;
+                        if let Some(msg) = payload
+                            .and_then(|p| p.get("message"))
+                            .and_then(Value::as_str)
+                            .and_then(clean_user_prompt_text)
+                        {
+                            last_user_message = Some(msg);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -746,6 +797,14 @@ pub fn parse_codex_session(
                     saw_real_event = true;
                     if let Some(msg) = payload.and_then(extract_codex_message_text) {
                         last_assistant_message = Some(truncate_chars(&msg, MAX_MESSAGE_CHARS));
+                    }
+                } else if p_type == "message" && role == "user" {
+                    saw_real_event = true;
+                    if let Some(msg) = payload
+                        .and_then(extract_codex_message_text)
+                        .and_then(|t| clean_user_prompt_text(&t))
+                    {
+                        last_user_message = Some(msg);
                     }
                 } else if matches!(p_type, "function_call" | "custom_tool_call") {
                     saw_real_event = true;
@@ -793,6 +852,7 @@ pub fn parse_codex_session(
         last_turn_aborted,
         explicit_block_reason,
         last_assistant_message,
+        last_user_message,
         updated_at_secs: system_time_to_epoch_secs(mtime),
         focus_app_hint: "Codex".to_string(),
     })
@@ -838,6 +898,18 @@ pub fn discover_codex_sessions_in(
 // ---------------------------------------------------------------------------
 // Antigravity (local `transcript.jsonl` + optional `ConversationService`)
 // ---------------------------------------------------------------------------
+
+fn extract_antigravity_user_request_text(raw: &str) -> Option<String> {
+    let body = if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after = &raw[start + "<USER_REQUEST>".len()..];
+        after.split("</USER_REQUEST>").next().unwrap_or(after)
+    } else if raw.contains("<SYSTEM_MESSAGE>") || raw.contains("<CONTEXT_SUMMARY>") {
+        return None;
+    } else {
+        raw
+    };
+    clean_user_prompt_text(body)
+}
 
 fn extract_antigravity_user_request_title(raw: &str) -> Option<String> {
     let body = if let Some(start) = raw.find("<USER_REQUEST>") {
@@ -887,6 +959,7 @@ pub fn parse_antigravity_transcript(
     }
 
     let mut last_assistant_message: Option<String> = None;
+    let mut last_user_message: Option<String> = None;
     let mut last_step_type: Option<String> = None;
     let mut last_step_status: Option<String> = None;
     let mut last_step_has_text = false;
@@ -914,6 +987,10 @@ pub fn parse_antigravity_transcript(
         if step_type == "PLANNER_RESPONSE" {
             if let Some(text) = content_text {
                 last_assistant_message = Some(truncate_chars(text, MAX_MESSAGE_CHARS));
+            }
+        } else if step_type == "USER_INPUT" {
+            if let Some(text) = content_text.and_then(extract_antigravity_user_request_text) {
+                last_user_message = Some(text);
             }
         }
         last_step_type = Some(step_type.to_string());
@@ -953,6 +1030,7 @@ pub fn parse_antigravity_transcript(
         last_turn_aborted: false,
         explicit_block_reason: None,
         last_assistant_message,
+        last_user_message,
         updated_at_secs: system_time_to_epoch_secs(mtime),
         focus_app_hint: "Antigravity".to_string(),
     })
@@ -1345,6 +1423,7 @@ pub async fn list_external_agent_sessions(orca_worktrees: &[String]) -> Vec<Exte
                     last_turn_aborted: api_aborted,
                     explicit_block_reason: None,
                     last_assistant_message: None,
+                    last_user_message: None,
                     updated_at_secs: system_time_to_epoch_secs(now),
                     focus_app_hint: "Antigravity".to_string(),
                 });
@@ -1721,6 +1800,67 @@ mod tests {
         assert_eq!(s.title, "Antigravity · Parser Edge Case");
         assert_eq!(s.cwd.as_deref(), Some("/Users/dev/mycode/standalone app"));
         assert_eq!(s.workspace_name().as_deref(), Some("standalone app"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extracts_last_user_message_across_claude_codex_and_antigravity_while_skipping_harness_noise() {
+        let root = temp_test_dir("last-user-msg");
+        let now = SystemTime::now();
+
+        // 1. Claude Code: skips tool_result and isMeta, keeps real human prompt.
+        let claude_file = root.join("claude-session.jsonl");
+        std::fs::write(
+            &claude_file,
+            concat!(
+                r#"{"type":"user","sessionId":"c1","cwd":"/Users/dev/demo","message":{"content":"Fix the auth token refresh race"}}"#, "\n",
+                r#"{"type":"user","isMeta":true,"message":{"content":"synthetic meta"}}"#, "\n",
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#, "\n",
+                r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Fixed and verified."}]}}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let claude = parse_claude_code_session(&claude_file, now, now).unwrap();
+        assert_eq!(
+            claude.last_user_message.as_deref(),
+            Some("Fix the auth token refresh race")
+        );
+
+        // 2. Codex: skips <environment_context>, keeps real user message.
+        let codex_file = root.join("codex-session.jsonl");
+        std::fs::write(
+            &codex_file,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"x1","cwd":"/Users/dev/demo"}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"<environment_context>macOS</environment_context>"}]}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"text":"Add retry jitter to the webhook worker"}]}}"#, "\n",
+                r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Added exponential backoff with jitter."}}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let codex = parse_codex_session(&codex_file, now, now).unwrap();
+        assert_eq!(
+            codex.last_user_message.as_deref(),
+            Some("Add retry jitter to the webhook worker")
+        );
+
+        // 3. Antigravity: unwraps <USER_REQUEST>, skips <SYSTEM_MESSAGE>.
+        let agy_file = root.join("transcript.jsonl");
+        std::fs::write(
+            &agy_file,
+            concat!(
+                r#"{"type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nAdd Return Recap to the HUD\n</USER_REQUEST>"}"#, "\n",
+                r#"{"type":"USER_INPUT","status":"DONE","content":"<SYSTEM_MESSAGE>Task finished</SYSTEM_MESSAGE>"}"#, "\n",
+                r#"{"type":"PLANNER_RESPONSE","status":"DONE","content":"Implemented Return Recap."}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let agy = parse_antigravity_transcript("conv-1", &agy_file, now, now).unwrap();
+        assert_eq!(
+            agy.last_user_message.as_deref(),
+            Some("Add Return Recap to the HUD")
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

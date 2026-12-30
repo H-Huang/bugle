@@ -794,6 +794,7 @@ export interface ThreadCatchupCard {
   liveTitle: string;
   whatHappened: string;
   nextStep: string;
+  lastUserMessage?: string | null;
   lastTurnHash: string;
   isLlmRefined: boolean;
   lastAutoRenamedTitle?: string | null;

@@ -769,6 +769,7 @@ impl AppState {
                 && !card.markdown.trim().is_empty()
             {
                 let cached_win = self.focused_window.read().clone();
+                crate::work_context::record_user_prompt_activity(self, &card, cached_win.as_ref());
                 let _ = self.activity_log_tx.send((card.clone(), cached_win));
             }
             let _ = self.events_tx.send(HudEvent::CardUpserted(Box::new(card)));
@@ -1256,17 +1257,10 @@ pub fn run() {
             // Bridge broadcast HudEvents into Tauri frontend events
             let mut rx = setup_state.events_tx.subscribe();
             let emit_handle = handle.clone();
-            let bridge_state = setup_state.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     match rx.recv().await {
                         Ok(evt) => {
-                            if matches!(evt, HudEvent::AttentionQueueUpdated(_)) {
-                                // Flushes MCP/HTTP mutations from `agent-bus` (no-op if already flushed).
-                                crate::attention::flush_pending_attention_persistence(
-                                    &bridge_state,
-                                );
-                            }
                             let _ = emit_handle.emit("hud-event", &evt);
                         }
                         Err(broadcast::error::RecvError::Lagged(missed)) => {

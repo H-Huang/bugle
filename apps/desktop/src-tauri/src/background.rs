@@ -394,8 +394,9 @@ pub(crate) fn spawn_background_watcher(state: AppState) {
             }
 
             // Yield Dashcam screen capture + Vision GPU/ANE OCR while foreground live dictation
-            // holds Whisper/Metal priority so background captures never contend with active speech.
-            if state.is_dictation_priority_active() {
+            // or foreground embedded LLM generation holds Metal/GPU priority so background
+            // captures never contend with active speech or Ask HUD replies.
+            if state.is_dictation_priority_active() || embedded_llm::is_embedded_llm_generating() {
                 context_engine::global_pipeline_perf().record_dictation_yield();
                 continue;
             }

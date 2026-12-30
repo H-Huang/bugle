@@ -184,7 +184,7 @@ const DEFAULT_VOICE_ROUTING = {
 const DEFAULT_WORK_CONTEXT = {
   workBriefEnabled: true,
   threadReentryCardEnabled: true,
-  reentryAwayMins: 3,
+  reentryAwayMins: 2,
   autoRenameAgentThreads: true,
   projectAliases: [],
 };
@@ -1134,12 +1134,20 @@ export const SETTINGS_CAPABILITIES: SettingsCapability[] = [
     settingsPath: "workContext.threadReentryCardEnabled",
     tab: "agents",
     tabLabel: "Agents & MCP",
-    title: "Agent Thread Re-Entry Catch-Up Cards",
+    title: "Return Recap Cards",
     kind: "boolean",
     risk: "safe_apply",
     summary:
-      "Show a brief catch-up card when returning to an agent thread you stepped away from.",
-    symptoms: ["re-entry card", "catch up card", "thread catchup"],
+      "Flash a compact Return Recap card in the HUD across all apps (AI & agent chats, Slack/messaging, and active PRs, docs, or code) when returning after switching to other work (~20s for chats, 2m for deep work) or jumping from the Attention Queue.",
+    symptoms: [
+      "return recap",
+      "re-entry card",
+      "catch up card",
+      "thread catchup",
+      "what did I ask",
+      "last message",
+      "where did I leave off",
+    ],
     getValue: (s) => s.workContext?.threadReentryCardEnabled ?? true,
     formatValue: (s) =>
       formatOnOff(s.workContext?.threadReentryCardEnabled ?? true),
@@ -2139,47 +2147,246 @@ export function revertSettingsPatch(
   return working;
 }
 
+const COMPACT_CATALOG_CAPABILITY_LIMIT = 20;
+
+const CATALOG_STOP_WORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "that",
+  "this",
+  "from",
+  "have",
+  "what",
+  "which",
+  "where",
+  "when",
+  "about",
+  "your",
+  "can",
+  "does",
+  "how",
+  "are",
+  "you",
+  "bugle",
+  "hud",
+  "setting",
+  "settings",
+  "option",
+  "options",
+  "preference",
+  "preferences",
+  "change",
+  "changes",
+  "supported",
+  "support",
+]);
+
+function serializeCapabilityForLlm(
+  cap: SettingsCapability,
+  settings: AppSettings | null,
+  compact: boolean
+): Record<string, unknown> {
+  const summary =
+    compact && cap.summary.length > 130
+      ? `${cap.summary.slice(0, 127).trimEnd()}…`
+      : cap.summary;
+  const base: Record<string, unknown> = {
+    id: cap.id,
+    settingId: cap.settingId,
+    tab: cap.tabLabel,
+    title: cap.title,
+    kind: cap.kind,
+    editable: cap.risk !== "never_via_chat",
+    current: settings ? cap.formatValue(settings) : "unknown",
+    summary,
+  };
+  if (cap.enumOptions) {
+    base.options = cap.enumOptions.map((o) => `${o.value} (${o.label})`);
+  }
+  if (typeof cap.min === "number" || typeof cap.max === "number") {
+    base.range = `${cap.min ?? ""}..${cap.max ?? ""}${cap.unit ?? ""}`;
+  }
+  return base;
+}
+
+function scoreCapabilityForCatalog(
+  cap: SettingsCapability,
+  normQuery: string,
+  queryTokens: string[],
+  recentSettingIds: Set<string>
+): number {
+  let score = 0;
+  if (recentSettingIds.has(cap.settingId) || recentSettingIds.has(cap.id)) {
+    score += 45;
+  }
+  for (const sym of cap.symptoms) {
+    if (sym.length >= 4 && normQuery.includes(sym)) {
+      score += 24;
+    }
+  }
+  const haystack = normalizeText(
+    `${cap.title} ${cap.tabLabel} ${cap.summary} ${cap.symptoms.join(" ")}`
+  );
+  const titleNorm = normalizeText(cap.title);
+  for (const tok of queryTokens) {
+    if (titleNorm.includes(tok)) {
+      score += 12;
+    } else if (haystack.includes(tok)) {
+      score += 5;
+    }
+  }
+  return score;
+}
+
 /**
  * Builds a compact, secret-free JSON manifest of Bugle's settings, live values,
  * allowed operations, and known unsupported capabilities for grounded LLM reasoning.
+ *
+ * When `prompt` is provided, selects the most relevant capabilities (plus a compact
+ * tab-level overview of the rest) so on-device local LLMs stay fast and accurate instead
+ * of prefilling 5,000+ tokens of unrelated settings JSON.
  */
-export function buildSettingsCatalogForLlm(settings: AppSettings | null): string {
-  const capabilities = getAllSettingsCapabilities().map((cap) => {
-    const base: Record<string, unknown> = {
-      id: cap.id,
-      settingId: cap.settingId,
-      tab: cap.tabLabel,
-      title: cap.title,
-      kind: cap.kind,
-      editable: cap.risk !== "never_via_chat",
-      current: settings ? cap.formatValue(settings) : "unknown",
-      summary: cap.summary,
+export function buildSettingsCatalogForLlm(
+  settings: AppSettings | null,
+  prompt?: string,
+  history: SettingsAssistantTurn[] = []
+): string {
+  const allCaps = getAllSettingsCapabilities();
+  const trimmedPrompt = prompt?.trim() ?? "";
+
+  if (!trimmedPrompt) {
+    const capabilities = allCaps.map((cap) =>
+      serializeCapabilityForLlm(cap, settings, false)
+    );
+    const unsupported = UNSUPPORTED_CAPABILITIES.map((u) => ({
+      topic: u.topic,
+      note: u.answer,
+      closestSettingIds: u.closestSettingIds,
+    }));
+    const additionalDetectedSettings = collectUncoveredSettingsSnapshot(settings);
+    const payload: Record<string, unknown> = {
+      appName: BRAND.name,
+      capabilities,
+      unsupported,
     };
-    if (cap.enumOptions) {
-      base.options = cap.enumOptions.map((o) => `${o.value} (${o.label})`);
+    if (Object.keys(additionalDetectedSettings).length > 0) {
+      payload.additionalDetectedSettings = additionalDetectedSettings;
     }
-    if (typeof cap.min === "number" || typeof cap.max === "number") {
-      base.range = `${cap.min ?? ""}..${cap.max ?? ""}${cap.unit ?? ""}`;
+    return JSON.stringify(payload);
+  }
+
+  const combinedText = [
+    trimmedPrompt,
+    ...history.slice(-2).map((t) => `${t.prompt} ${t.answer}`),
+  ].join(" ");
+  const normQuery = normalizeText(combinedText);
+  const queryTokens = Array.from(
+    new Set(
+      normQuery
+        .split(/\s+/)
+        .filter((t) => t.length >= 3 && !CATALOG_STOP_WORDS.has(t))
+    )
+  );
+  const recentSettingIds = new Set<string>();
+  for (const turn of history.slice(-2)) {
+    for (const sid of turn.relatedSettingIds ?? []) {
+      recentSettingIds.add(sid);
     }
-    return base;
+  }
+
+  const ranked = allCaps.map((cap, idx) => ({
+    cap,
+    idx,
+    score: scoreCapabilityForCatalog(
+      cap,
+      normQuery,
+      queryTokens,
+      recentSettingIds
+    ),
+  }));
+  ranked.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    // Prefer chat-editable capabilities first on broad overview queries so the user sees
+    // actionable settings across tabs.
+    const aEdit = a.cap.risk !== "never_via_chat" ? 1 : 0;
+    const bEdit = b.cap.risk !== "never_via_chat" ? 1 : 0;
+    if (bEdit !== aEdit) return bEdit - aEdit;
+    return a.idx - b.idx;
   });
 
-  const unsupported = UNSUPPORTED_CAPABILITIES.map((u) => ({
+  const selected: SettingsCapability[] = [];
+  const selectedIds = new Set<string>();
+
+  // Always keep strong query matches first.
+  for (const item of ranked) {
+    if (selected.length >= COMPACT_CATALOG_CAPABILITY_LIMIT) break;
+    if (item.score > 0) {
+      selected.push(item.cap);
+      selectedIds.add(item.cap.id);
+    }
+  }
+
+  // Fill remaining slots evenly across tabs (editable first) for broad overview questions.
+  if (selected.length < COMPACT_CATALOG_CAPABILITY_LIMIT) {
+    const byTab = new Map<string, SettingsCapability[]>();
+    for (const item of ranked) {
+      if (selectedIds.has(item.cap.id)) continue;
+      const list = byTab.get(item.cap.tabLabel) ?? [];
+      list.push(item.cap);
+      byTab.set(item.cap.tabLabel, list);
+    }
+    const tabLists = Array.from(byTab.values());
+    let round = 0;
+    while (selected.length < COMPACT_CATALOG_CAPABILITY_LIMIT) {
+      let addedAny = false;
+      for (const list of tabLists) {
+        const cap = list[round];
+        if (!cap) continue;
+        selected.push(cap);
+        selectedIds.add(cap.id);
+        addedAny = true;
+        if (selected.length >= COMPACT_CATALOG_CAPABILITY_LIMIT) break;
+      }
+      if (!addedAny) break;
+      round += 1;
+    }
+  }
+
+  const otherSettingsByTab: Record<string, string[]> = {};
+  for (const cap of allCaps) {
+    if (selectedIds.has(cap.id)) continue;
+    const list = otherSettingsByTab[cap.tabLabel] ?? [];
+    list.push(cap.title);
+    otherSettingsByTab[cap.tabLabel] = list;
+  }
+
+  const matchedUnsupported = UNSUPPORTED_CAPABILITIES.filter(
+    (u) =>
+      u.keywords.some((kw) => normQuery.includes(kw)) ||
+      queryTokens.some((tok) => normalizeText(u.topic).includes(tok))
+  );
+  const unsupportedSource =
+    matchedUnsupported.length > 0
+      ? matchedUnsupported
+      : UNSUPPORTED_CAPABILITIES.slice(0, 4);
+  const unsupported = unsupportedSource.map((u) => ({
     topic: u.topic,
     note: u.answer,
     closestSettingIds: u.closestSettingIds,
   }));
 
-  const additionalDetectedSettings = collectUncoveredSettingsSnapshot(settings);
   const payload: Record<string, unknown> = {
     appName: BRAND.name,
-    capabilities,
+    capabilities: selected.map((cap) =>
+      serializeCapabilityForLlm(cap, settings, true)
+    ),
     unsupported,
   };
-  if (Object.keys(additionalDetectedSettings).length > 0) {
-    payload.additionalDetectedSettings = additionalDetectedSettings;
+  if (Object.keys(otherSettingsByTab).length > 0) {
+    payload.otherSettingsByTab = otherSettingsByTab;
   }
-
   return JSON.stringify(payload);
 }
 
@@ -2203,6 +2410,12 @@ const DIRECT_ACTION_RE =
 
 const FOLLOW_UP_RE =
   /^(actually|okay|ok|yes|yeah|yep|sure|go ahead|do it|apply|undo|revert|never mind|turn it|switch it|make it|set it|change it|disable it|enable it|add |remove |what about|and also|also |instead)\b/i;
+
+const CODE_CONFIG_FILE_RE =
+  /\b(settings\.json|config\.(json|ya?ml|toml|ts|js)|tsconfig|package\.json|cargo\.toml|\.env\b|config(uration)? file|env(ironment)? var(iable)?s?)\b/i;
+
+const GENERIC_SETTINGS_META_RE =
+  /\b(what settings|which settings|supported settings|settings? (changes?|options?)|show (me )?(the |my )?(settings?|preferences?)|open (the |my )?(settings?|preferences?)|list (the |my )?(settings?|preferences?)|tell me about (the |my )?(settings?|preferences?)|about (the |my )?(settings?|preferences?)|can i (change|edit|update|configure|customize|see|view) (the |my )?(settings?|preferences?)|how do i (change|edit|update|configure|open|find) (the |my )?(settings?|preferences?))\b/i;
 
 /**
  * Matches known unsupported feature questions locally so offline users still get
@@ -2350,6 +2563,19 @@ export function classifySettingsAssistantPrompt(
     return {
       shouldHandle: true,
       strategy: isComplex ? "llm_assisted" : "local_fast",
+      isFollowUp: false,
+      unsupportedMatch: null,
+    };
+  }
+
+  // General Bugle settings/preferences meta-question without explicitly naming "Bugle"
+  // (e.g. "What settings can I change?", "What settings changes are supported?",
+  // "Show me the settings"). External-screen, focused-app, and code/config-file guards above
+  // prevent hijacking questions about another app or code files like settings.json.
+  if (!CODE_CONFIG_FILE_RE.test(prompt) && GENERIC_SETTINGS_META_RE.test(prompt)) {
+    return {
+      shouldHandle: true,
+      strategy: "llm_assisted",
       isFollowUp: false,
       unsupportedMatch: null,
     };

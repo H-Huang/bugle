@@ -2128,7 +2128,7 @@ pub struct ProjectAlias {
 }
 
 fn default_reentry_away_mins() -> u32 {
-    3
+    2
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

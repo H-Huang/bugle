@@ -1498,6 +1498,7 @@ pub struct OrcaAgentSession {
     pub terminal_handle: Option<String>,
     pub title: Option<String>,
     pub last_assistant_message: Option<String>,
+    pub last_user_message: Option<String>,
     pub updated_at: Option<u64>,
 }
 
@@ -1723,6 +1724,7 @@ pub fn parse_orca_agent_list(raw: &str) -> Result<Vec<OrcaAgentSession>> {
             terminal_handle: opt_str("terminalHandle"),
             title: opt_str("title"),
             last_assistant_message: opt_str("lastAssistantMessage"),
+            last_user_message: opt_str("lastUserMessage").or_else(|| opt_str("lastPrompt")),
             updated_at: item.get("updatedAt").and_then(|v| v.as_u64()),
         });
     }
@@ -4094,6 +4096,7 @@ mod tests {
             terminal_handle: None,
             title: Some("Custom title".to_string()),
             last_assistant_message: None,
+            last_user_message: None,
             updated_at: None,
         };
         assert_eq!(match_orca_bot_name(&session, &bots), Some("PR Reviewer"));

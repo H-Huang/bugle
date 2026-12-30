@@ -190,11 +190,30 @@ const QueueItemCard: React.FC<{
             {item.subtitle}
           </p>
         )}
-        {item.preview && (
-          <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-zinc-300/95">
-            {item.preview}
-          </p>
-        )}
+        {item.preview && (() => {
+          const lines = item.preview.split("\n");
+          const hasYouLine = lines[0]?.startsWith("You: ");
+          if (!hasYouLine) {
+            return (
+              <p className="mt-1.5 line-clamp-3 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-zinc-300/95">
+                {item.preview}
+              </p>
+            );
+          }
+          const rest = lines.slice(1).join("\n").trim();
+          return (
+            <div className="mt-1.5 space-y-1">
+              <p className="line-clamp-1 break-words rounded border border-sky-400/20 bg-sky-500/[0.08] px-1.5 py-0.5 text-[10.5px] leading-snug text-sky-100/95">
+                {lines[0]}
+              </p>
+              {rest && (
+                <p className="line-clamp-2 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-zinc-300/95">
+                  {rest}
+                </p>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {feedback && (

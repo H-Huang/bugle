@@ -2463,8 +2463,11 @@ export default function App() {
               if (typeof api.askSettingsAssistant === "function") {
                 llmRes = await api.askSettingsAssistant({
                   prompt: text.trim(),
-                  catalogJson:
-                    settingsAssistMod.buildSettingsCatalogForLlm(curSettings),
+                  catalogJson: settingsAssistMod.buildSettingsCatalogForLlm(
+                    curSettings,
+                    text.trim(),
+                    recentTurns
+                  ),
                   history: recentTurns,
                 });
               }

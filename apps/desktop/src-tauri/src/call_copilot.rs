@@ -2512,6 +2512,20 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
             state.thread_watches.active_count_arc(),
             state.thread_watches.flow_auto_advance_arc(),
         )
+        .with_attention_callbacks(
+            {
+                let st = state.clone();
+                Arc::new(move || crate::attention::current_snapshot(&st))
+            },
+            {
+                let st = state.clone();
+                Arc::new(move |req| crate::attention::upsert_item(&st, req))
+            },
+            {
+                let st = state.clone();
+                Arc::new(move |id_or_key| crate::attention::resolve_item(&st, id_or_key))
+            },
+        )
         .with_tool_runtime(
             state.tool_registry.clone(),
             state.tool_tokens.clone(),

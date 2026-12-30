@@ -24,7 +24,7 @@ export const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
 export const DEFAULT_WORK_CONTEXT_SETTINGS: WorkContextSettings = {
   workBriefEnabled: true,
   threadReentryCardEnabled: true,
-  reentryAwayMins: 3,
+  reentryAwayMins: 2,
   autoRenameAgentThreads: true,
   projectAliases: [],
 };

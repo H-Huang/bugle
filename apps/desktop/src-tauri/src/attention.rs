@@ -731,6 +731,10 @@ pub(crate) fn dismiss_item(state: &AppState, id_or_key: &str) -> bool {
     dismiss_item_with_action(state, id_or_key, "dismissed", None)
 }
 
+pub(crate) fn resolve_item(state: &AppState, id_or_key: &str) -> bool {
+    dismiss_item_with_action(state, id_or_key, "resolved", None)
+}
+
 fn dismiss_item_with_action(
     state: &AppState,
     id_or_key: &str,
@@ -1155,6 +1159,65 @@ async fn prune_stale_working_orca_items_live(state: &AppState) {
     }
 }
 
+struct AgentTurnAttentionNotice<'a> {
+    thread_key: &'a str,
+    context_key: Option<String>,
+    source_kind: &'a str,
+    display_source: &'a str,
+    observed_title: &'a str,
+    last_user_message: Option<&'a str>,
+    raw_message: &'a str,
+    reason: &'a str,
+    rename_target: crate::work_context::ThreadRenameTarget,
+    session_log_id: &'a str,
+    is_focused: bool,
+}
+
+/// Shared turn-completion pipeline for both the Orca poller and the standalone external-agent
+/// poller: records/refines the thread catch-up card, skips notification when the thread is already
+/// focused, and otherwise overlays the live title/preview before upserting into the Attention Queue.
+async fn observe_and_enqueue_agent_turn<F, Fut>(
+    state: &AppState,
+    notice: AgentTurnAttentionNotice<'_>,
+    build_req: F,
+) where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = PushAttentionItemRequest>,
+{
+    let (live_title, enriched_preview) = crate::work_context::observe_agent_thread_turn(
+        state,
+        notice.thread_key,
+        notice.context_key,
+        notice.source_kind,
+        notice.display_source,
+        notice.observed_title,
+        notice.last_user_message,
+        notice.raw_message,
+        notice.reason,
+        notice.rename_target,
+    );
+    if notice.is_focused {
+        tracing::debug!(
+            source = notice.source_kind,
+            session_id = notice.session_log_id,
+            "Agent finished while already focused; updated catch-up card, skipping notification"
+        );
+        return;
+    }
+    let mut req = build_req(enriched_preview).await;
+    if !live_title.trim().is_empty() {
+        req.title = live_title;
+    }
+    if let Err(err) = upsert_item(state, req) {
+        tracing::warn!(
+            %err,
+            source = notice.source_kind,
+            session_id = notice.session_log_id,
+            "failed to enqueue agent attention item"
+        );
+    }
+}
+
 /// Spawns the lightweight background poller that watches ALL live Orca `chat` and `terminal`
 /// agents via `orca agent list --json`, prunes stale queued items whenever an agent resumes
 /// working, and enqueues an attention item whenever a working agent finishes its turn or blocks
@@ -1266,57 +1329,49 @@ pub(crate) fn spawn_orca_agent_poller(state: AppState) {
                                 .display_subtitle()
                                 .map(|s| format!("Orca · {s}"))
                                 .unwrap_or_else(|| "Orca".to_string());
-                            let (live_title, enriched_preview) =
-                                crate::work_context::observe_agent_thread_turn(
-                                    &poller_state,
-                                    &thread_key,
-                                    Some(ctx_key.clone()),
-                                    "orca",
-                                    &display_src,
-                                    &agent.display_title(),
-                                    &preview,
-                                    reason,
-                                    crate::work_context::ThreadRenameTarget::Orca(Box::new(
-                                        agent.clone(),
-                                    )),
-                                );
-
+                            let observed_title = agent.display_title();
                             let resolve_prefix = orca_agent_auto_resolve_prefix(agent);
-                            if is_currently_focused_on_context_key(&poller_state, &resolve_prefix) {
-                                tracing::debug!(
-                                    session_id = %agent.orca_session_id,
-                                    "Orca agent finished while already focused; updated catch-up card, skipping notification"
-                                );
-                                continue;
-                            }
-
-                            let bot_name = if !agent.can_cli_focus()
-                                && agent.kind.eq_ignore_ascii_case("chat")
-                            {
-                                let bot_names = adapters::list_orca_bot_names().await;
-                                adapters::match_orca_bot_name(agent, &bot_names)
-                                    .map(str::to_string)
-                            } else {
-                                None
-                            };
-
-                            let mut req = build_orca_agent_attention_request(
-                                agent,
-                                priority,
-                                reason,
-                                enriched_preview,
-                                bot_name.as_deref(),
+                            let is_focused = is_currently_focused_on_context_key(
+                                &poller_state,
+                                &resolve_prefix,
                             );
-                            if !live_title.trim().is_empty() {
-                                req.title = live_title;
-                            }
-                            if let Err(err) = upsert_item(&poller_state, req) {
-                                tracing::warn!(
-                                    %err,
-                                    session_id = %agent.orca_session_id,
-                                    "failed to enqueue Orca agent attention item"
-                                );
-                            }
+                            observe_and_enqueue_agent_turn(
+                                &poller_state,
+                                AgentTurnAttentionNotice {
+                                    thread_key: &thread_key,
+                                    context_key: Some(ctx_key),
+                                    source_kind: "orca",
+                                    display_source: &display_src,
+                                    observed_title: &observed_title,
+                                    last_user_message: agent.last_user_message.as_deref(),
+                                    raw_message: &preview,
+                                    reason,
+                                    rename_target: crate::work_context::ThreadRenameTarget::Orca(
+                                        Box::new(agent.clone()),
+                                    ),
+                                    session_log_id: &agent.orca_session_id,
+                                    is_focused,
+                                },
+                                |enriched_preview| async move {
+                                    let bot_name = if !agent.can_cli_focus()
+                                        && agent.kind.eq_ignore_ascii_case("chat")
+                                    {
+                                        let bot_names = adapters::list_orca_bot_names().await;
+                                        adapters::match_orca_bot_name(agent, &bot_names)
+                                            .map(str::to_string)
+                                    } else {
+                                        None
+                                    };
+                                    build_orca_agent_attention_request(
+                                        agent,
+                                        priority,
+                                        reason,
+                                        enriched_preview,
+                                        bot_name.as_deref(),
+                                    )
+                                },
+                            )
+                            .await;
                         }
                     }
 
@@ -1451,19 +1506,20 @@ fn is_currently_focused_on_external_session(
     true
 }
 
-fn build_external_agent_attention_request(
+fn build_external_agent_attention_request_with_target(
     session: &adapters::ExternalAgentSession,
-    visible_windows: &[shared_types::VisibleWindowSummary],
-) -> Option<PushAttentionItemRequest> {
-    let (app_name, pid, title_filter) =
-        resolve_external_agent_focus_target(visible_windows, session)?;
-    let (priority, reason, preview) = session.classify_attention();
+    focus_target: (String, Option<u32>, Option<String>),
+    priority: AttentionPriority,
+    reason: String,
+    preview: String,
+) -> PushAttentionItemRequest {
+    let (app_name, pid, title_filter) = focus_target;
     let subtitle = session
         .workspace_name()
         .map(|ws| format!("{} · {ws}", session.kind.display_name()))
         .or_else(|| Some(session.kind.display_name().to_string()));
 
-    Some(PushAttentionItemRequest {
+    PushAttentionItemRequest {
         dedupe_key: Some(session.dedup_key()),
         source_id: Some(session.kind.source_id().to_string()),
         source_label: Some(session.kind.display_name().to_string()),
@@ -1483,7 +1539,23 @@ fn build_external_agent_attention_request(
             ..Default::default()
         }),
         ttl_secs: Some(3600),
-    })
+    }
+}
+
+#[cfg(test)]
+fn build_external_agent_attention_request(
+    session: &adapters::ExternalAgentSession,
+    visible_windows: &[shared_types::VisibleWindowSummary],
+) -> Option<PushAttentionItemRequest> {
+    let focus_target = resolve_external_agent_focus_target(visible_windows, session)?;
+    let (priority, reason, preview) = session.classify_attention();
+    Some(build_external_agent_attention_request_with_target(
+        session,
+        focus_target,
+        priority,
+        reason,
+        preview,
+    ))
 }
 
 fn prune_working_external_agent_items_in_queue(
@@ -1576,7 +1648,7 @@ pub(crate) fn spawn_external_agent_poller(state: AppState) {
                         );
                         continue;
                     };
-                    let (_prio, ext_reason, ext_preview) = session.classify_attention();
+                    let (ext_priority, ext_reason, ext_preview) = session.classify_attention();
                     let display_src = session
                         .workspace_name()
                         .map(|ws| format!("{} · {ws}", session.kind.display_name()))
@@ -1595,48 +1667,40 @@ pub(crate) fn spawn_external_agent_poller(state: AppState) {
                         .as_deref()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or(&ext_preview);
-                    let (live_title, enriched_preview) =
-                        crate::work_context::observe_agent_thread_turn(
-                            &poller_state,
-                            &session.dedup_key(),
-                            None,
-                            session.kind.source_id(),
-                            &display_src,
-                            &session.title,
-                            raw_msg,
-                            &ext_reason,
-                            rename_target,
-                        );
-
-                    if is_currently_focused_on_external_session(
+                    let dedup_key = session.dedup_key();
+                    let is_focused = is_currently_focused_on_external_session(
                         &poller_state,
                         &resolved_app,
                         resolved_pid,
                         title_filter.as_deref(),
-                    ) {
-                        tracing::debug!(
-                            session_id = %session.session_id,
-                            app = %resolved_app,
-                            "External agent finished while already focused; updated catch-up card, skipping notification"
-                        );
-                        continue;
-                    }
-                    let Some(mut req) =
-                        build_external_agent_attention_request(session, &visible_windows)
-                    else {
-                        continue;
-                    };
-                    if !live_title.trim().is_empty() {
-                        req.title = live_title;
-                    }
-                    req.preview = enriched_preview;
-                    if let Err(err) = upsert_item(&poller_state, req) {
-                        tracing::warn!(
-                            %err,
-                            session_id = %session.session_id,
-                            "failed to enqueue external agent attention item"
-                        );
-                    }
+                    );
+                    observe_and_enqueue_agent_turn(
+                        &poller_state,
+                        AgentTurnAttentionNotice {
+                            thread_key: &dedup_key,
+                            context_key: None,
+                            source_kind: session.kind.source_id(),
+                            display_source: &display_src,
+                            observed_title: &session.title,
+                            last_user_message: session.last_user_message.as_deref(),
+                            raw_message: raw_msg,
+                            reason: &ext_reason,
+                            rename_target,
+                            session_log_id: &session.session_id,
+                            is_focused,
+                        },
+                        |enriched_preview| {
+                            let req = build_external_agent_attention_request_with_target(
+                                session,
+                                (resolved_app, resolved_pid, title_filter),
+                                ext_priority,
+                                ext_reason.clone(),
+                                enriched_preview,
+                            );
+                            async move { req }
+                        },
+                    )
+                    .await;
                 }
             }
 
@@ -2892,6 +2956,7 @@ async fn focus_attention_item_with_trigger(
             "jumped_manual"
         };
         dismiss_item_with_action(state, &item.id, action, episode_id);
+        crate::work_context::show_reentry_card_for_attention_jump(state, &item.dedupe_key);
     }
     Ok(focused)
 }
@@ -3012,6 +3077,7 @@ mod tests {
                 terminal_handle: None,
                 title: Some("Folder chat".into()),
                 last_assistant_message: Some("Done".into()),
+                last_user_message: None,
                 updated_at: None,
             },
             AttentionPriority::Blocked,
@@ -3029,6 +3095,7 @@ mod tests {
                 terminal_handle: Some("term-1".into()),
                 title: Some("Current thread".into()),
                 last_assistant_message: None,
+                last_user_message: None,
                 updated_at: None,
             },
             AttentionPriority::Blocked,
@@ -3046,6 +3113,7 @@ mod tests {
                 terminal_handle: None,
                 title: Some("Concluded chat".into()),
                 last_assistant_message: Some("All tests green. Want me to push?".into()),
+                last_user_message: None,
                 updated_at: None,
             },
             AttentionPriority::Ready,
@@ -3065,6 +3133,7 @@ mod tests {
                 last_assistant_message: Some(
                     "Which cache eviction policy do you prefer: LRU or TTL?".into(),
                 ),
+                last_user_message: None,
                 updated_at: None,
             },
             AttentionPriority::Blocked,
@@ -3457,6 +3526,7 @@ mod tests {
             terminal_handle: None,
             title: Some("PR Reviewer".into()),
             last_assistant_message: Some("Review complete.".into()),
+            last_user_message: None,
             updated_at: None,
         };
         let req = build_orca_agent_attention_request(
@@ -3507,6 +3577,7 @@ mod tests {
             terminal_handle: Some("term_a".into()),
             title: Some("Terminal A".into()),
             last_assistant_message: None,
+            last_user_message: None,
             updated_at: None,
         };
         let term_req = build_orca_agent_attention_request(
@@ -3587,6 +3658,7 @@ mod tests {
             terminal_handle: Some("term_widget".into()),
             title: Some("Screen-Aware Floating Agent Widget".into()),
             last_assistant_message: None,
+            last_user_message: None,
             updated_at: None,
         };
         let idle_sibling_pane = adapters::OrcaAgentSession {
@@ -3601,6 +3673,7 @@ mod tests {
             terminal_handle: Some("term_sibling".into()),
             title: Some("Sibling idle pane".into()),
             last_assistant_message: None,
+            last_user_message: None,
             updated_at: None,
         };
         let resumed_chat_agent = adapters::OrcaAgentSession {
@@ -3615,6 +3688,7 @@ mod tests {
             terminal_handle: None,
             title: Some("PR shepherd".into()),
             last_assistant_message: None,
+            last_user_message: None,
             updated_at: None,
         };
 
@@ -4043,6 +4117,7 @@ mod tests {
             last_assistant_message: Some(
                 "Should we gate on 1.5s pre-roll or 2.0s before falling back?".into(),
             ),
+            last_user_message: None,
             updated_at_secs: 1_700_000_000,
             focus_app_hint: "Claude".into(),
         };
@@ -4069,6 +4144,7 @@ mod tests {
             last_turn_aborted: false,
             explicit_block_reason: None,
             last_assistant_message: Some("All docs updated and build passed.".into()),
+            last_user_message: None,
             updated_at_secs: 1_700_000_000,
             focus_app_hint: "Antigravity".into(),
         };

@@ -244,6 +244,12 @@ pub type RuntimeStatusCallback = Arc<dyn Fn() -> serde_json::Value + Send + Sync
 /// interrupt live speech or an in-flight Ask reply.
 pub type ForegroundBusyCallback = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+pub type AttentionSnapshotCallback = Arc<dyn Fn() -> AttentionQueueSnapshot + Send + Sync>;
+pub type AttentionUpsertCallback = Arc<
+    dyn Fn(PushAttentionItemRequest) -> std::result::Result<AttentionItem, String> + Send + Sync,
+>;
+pub type AttentionResolveCallback = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub type CaptureWindowCallback = Arc<
     dyn Fn(WindowCaptureSelector) -> Result<(TargetedWindowCaptureResult, Option<CapturedFrame>)>
         + Send
@@ -375,6 +381,9 @@ pub struct BusServerState {
     pub attention_queue: Arc<RwLock<AttentionQueueState>>,
     pub attention_active_watches: Arc<AtomicUsize>,
     pub attention_flow_auto_advance: Arc<AtomicBool>,
+    pub on_attention_snapshot: Option<AttentionSnapshotCallback>,
+    pub on_attention_upsert: Option<AttentionUpsertCallback>,
+    pub on_attention_resolve: Option<AttentionResolveCallback>,
     pub events_tx: broadcast::Sender<HudEvent>,
     pub on_capture: CaptureCallback,
     pub on_capture_with_ocr: Option<CaptureActiveOptionsCallback>,
@@ -454,6 +463,9 @@ impl BusServerState {
             attention_queue: Arc::new(RwLock::new(AttentionQueueState::new())),
             attention_active_watches: Arc::new(AtomicUsize::new(0)),
             attention_flow_auto_advance: Arc::new(AtomicBool::new(false)),
+            on_attention_snapshot: None,
+            on_attention_upsert: None,
+            on_attention_resolve: None,
             events_tx,
             on_capture: capture_cb,
             on_capture_with_ocr: None,
@@ -520,7 +532,24 @@ impl BusServerState {
         self
     }
 
+    /// Routes Attention Queue reads and mutations through the host app's single write/enrich/persist
+    /// pipeline instead of the standalone in-memory fallback.
+    pub fn with_attention_callbacks(
+        mut self,
+        on_snapshot: AttentionSnapshotCallback,
+        on_upsert: AttentionUpsertCallback,
+        on_resolve: AttentionResolveCallback,
+    ) -> Self {
+        self.on_attention_snapshot = Some(on_snapshot);
+        self.on_attention_upsert = Some(on_upsert);
+        self.on_attention_resolve = Some(on_resolve);
+        self
+    }
+
     pub fn attention_snapshot(&self) -> AttentionQueueSnapshot {
+        if let Some(ref cb) = self.on_attention_snapshot {
+            return cb();
+        }
         let active_watches = self.attention_active_watches.load(Ordering::Relaxed);
         let mut snap = self
             .attention_queue
@@ -534,6 +563,9 @@ impl BusServerState {
         &self,
         req: PushAttentionItemRequest,
     ) -> std::result::Result<AttentionItem, String> {
+        if let Some(ref cb) = self.on_attention_upsert {
+            return cb(req);
+        }
         let now = Utc::now();
         let item = sanitize_attention_request(req, now)?;
         let active_watches = self.attention_active_watches.load(Ordering::Relaxed);
@@ -552,6 +584,9 @@ impl BusServerState {
     }
 
     pub fn resolve_attention_item(&self, id_or_dedupe_key: &str) -> bool {
+        if let Some(ref cb) = self.on_attention_resolve {
+            return cb(id_or_dedupe_key);
+        }
         let active_watches = self.attention_active_watches.load(Ordering::Relaxed);
         let flow_auto_advance = self.attention_flow_auto_advance.load(Ordering::Relaxed);
         let (removed, snapshot) = {
@@ -5419,5 +5454,72 @@ mod tests {
         assert!(rt_analytics_body["mcpAnalytics"]["totalCalls"].as_u64().unwrap() >= 8);
 
         handle.abort();
+    }
+
+    #[test]
+    fn attention_callbacks_override_standalone_queue_mutations_and_snapshots() {
+        let store = Arc::new(ContextStore::default());
+        let cards = Arc::new(RwLock::new(Vec::new()));
+        let (events_tx, _) = broadcast::channel(8);
+
+        let snap_calls = Arc::new(AtomicUsize::new(0));
+        let upsert_calls = Arc::new(AtomicUsize::new(0));
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+
+        let sc = snap_calls.clone();
+        let uc = upsert_calls.clone();
+        let rc = resolve_calls.clone();
+
+        let state = BusServerState::new("tok".into(), store, cards, events_tx, None)
+            .with_attention_callbacks(
+                Arc::new(move || {
+                    sc.fetch_add(1, Ordering::Relaxed);
+                    AttentionQueueSnapshot {
+                        flow_auto_advance: true,
+                        flow_auto_advance_app: Some("Orca".into()),
+                        ..Default::default()
+                    }
+                }),
+                Arc::new(move |req| {
+                    uc.fetch_add(1, Ordering::Relaxed);
+                    sanitize_attention_request(req, Utc::now())
+                }),
+                Arc::new(move |key| {
+                    rc.fetch_add(1, Ordering::Relaxed);
+                    key == "orca:test"
+                }),
+            );
+
+        let snap = state.attention_snapshot();
+        assert_eq!(snap.flow_auto_advance_app.as_deref(), Some("Orca"));
+        assert_eq!(snap_calls.load(Ordering::Relaxed), 1);
+
+        let saved = state
+            .upsert_attention_item(PushAttentionItemRequest {
+                dedupe_key: Some("orca:test".into()),
+                source_id: Some("orca".into()),
+                source_label: Some("Orca".into()),
+                title: "Delegated item".into(),
+                subtitle: None,
+                reason: Some("Ready".into()),
+                preview: "Done".into(),
+                priority: shared_types::AttentionPriority::Ready,
+                focus_target: shared_types::AttentionFocusTarget::FocusWindow {
+                    app_name: "Orca".into(),
+                    pid: None,
+                    window_title_contains: None,
+                },
+                auto_resolve: None,
+                ttl_secs: Some(300),
+            })
+            .expect("delegated upsert should succeed");
+        assert_eq!(saved.dedupe_key, "orca:test");
+        assert_eq!(upsert_calls.load(Ordering::Relaxed), 1);
+        // Standalone queue was NOT touched because the host callback owned the write path.
+        assert_eq!(state.attention_queue.write().snapshot(Utc::now(), 0).total_count, 0);
+
+        assert!(state.resolve_attention_item("orca:test"));
+        assert!(!state.resolve_attention_item("orca:missing"));
+        assert_eq!(resolve_calls.load(Ordering::Relaxed), 2);
     }
 }

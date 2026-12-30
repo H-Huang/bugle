@@ -55,6 +55,9 @@ pub struct ThreadCatchupCard {
     pub what_happened: String,
     /// 1-line summary of what it's waiting on / next user decision.
     pub next_step: String,
+    /// Redacted snippet of the user's most recent prompt in this thread ("You asked:").
+    #[serde(default)]
+    pub last_user_message: Option<String>,
     /// Deterministic hash of the latest turn payload so identical turns are never re-summarized.
     pub last_turn_hash: String,
     /// True once upgraded by an LLM pass (deterministic cards start false and can be upgraded).
@@ -121,6 +124,7 @@ pub(crate) fn init_work_brief_schema(conn: &Connection) -> rusqlite::Result<()> 
             live_title TEXT NOT NULL,
             what_happened TEXT NOT NULL,
             next_step TEXT NOT NULL,
+            last_user_message TEXT,
             last_turn_hash TEXT NOT NULL,
             is_llm_refined INTEGER NOT NULL DEFAULT 0,
             last_auto_renamed_title TEXT,
@@ -141,6 +145,10 @@ pub(crate) fn init_work_brief_schema(conn: &Connection) -> rusqlite::Result<()> 
     );
     let _ = conn.execute(
         "ALTER TABLE thread_catchup_cards ADD COLUMN previous_title_before_rename TEXT",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE thread_catchup_cards ADD COLUMN last_user_message TEXT",
         [],
     );
     Ok(())
@@ -930,11 +938,16 @@ pub fn build_deterministic_thread_card(
     source_kind: &str,
     display_source: &str,
     observed_title: &str,
+    last_user_message: Option<&str>,
     last_assistant_message: &str,
     reason: &str,
     now_ms: i64,
 ) -> ThreadCatchupCard {
     let observed_title = shared_types::redact::redact_secrets_and_pii(observed_title);
+    let last_user_message = last_user_message
+        .map(shared_types::redact::redact_secrets_and_pii)
+        .map(|s| truncate_clean(&s, MAX_LINE_CHARS))
+        .filter(|s| !s.is_empty());
     let last_assistant_message =
         shared_types::redact::redact_secrets_and_pii(last_assistant_message);
     let reason = shared_types::redact::redact_secrets_and_pii(reason);
@@ -1005,6 +1018,7 @@ pub fn build_deterministic_thread_card(
         live_title,
         what_happened,
         next_step,
+        last_user_message,
         last_turn_hash: turn_hash,
         is_llm_refined: false,
         last_auto_renamed_title: None,
@@ -1107,6 +1121,12 @@ pub(crate) fn upsert_thread_catchup_card(
     card.live_title = shared_types::redact::redact_secrets_and_pii(&card.live_title);
     card.what_happened = shared_types::redact::redact_secrets_and_pii(&card.what_happened);
     card.next_step = shared_types::redact::redact_secrets_and_pii(&card.next_step);
+    card.last_user_message = card
+        .last_user_message
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii)
+        .map(|s| truncate_clean(&s, MAX_LINE_CHARS))
+        .filter(|s| !s.is_empty());
     card.last_auto_renamed_title = card
         .last_auto_renamed_title
         .as_deref()
@@ -1125,6 +1145,9 @@ pub(crate) fn upsert_thread_catchup_card(
         }
         if card.previous_title_before_rename.is_none() {
             card.previous_title_before_rename = existing.previous_title_before_rename.clone();
+        }
+        if card.last_user_message.is_none() {
+            card.last_user_message = existing.last_user_message.clone();
         }
         let obs = card.observed_title.trim();
         let user_edited = !obs.is_empty()
@@ -1152,10 +1175,10 @@ pub(crate) fn upsert_thread_catchup_card(
         "INSERT INTO thread_catchup_cards (
             thread_key, context_key, source_kind, display_source,
             initial_title, observed_title, live_title, what_happened, next_step,
-            last_turn_hash, is_llm_refined, last_auto_renamed_title,
+            last_user_message, last_turn_hash, is_llm_refined, last_auto_renamed_title,
             last_auto_renamed_at_ms, previous_title_before_rename,
             user_title_locked, updated_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT(thread_key) DO UPDATE SET
             context_key = COALESCE(excluded.context_key, thread_catchup_cards.context_key),
             source_kind = excluded.source_kind,
@@ -1165,6 +1188,7 @@ pub(crate) fn upsert_thread_catchup_card(
             live_title = excluded.live_title,
             what_happened = excluded.what_happened,
             next_step = excluded.next_step,
+            last_user_message = COALESCE(excluded.last_user_message, thread_catchup_cards.last_user_message),
             last_turn_hash = excluded.last_turn_hash,
             is_llm_refined = excluded.is_llm_refined,
             last_auto_renamed_title = excluded.last_auto_renamed_title,
@@ -1182,6 +1206,7 @@ pub(crate) fn upsert_thread_catchup_card(
             card.live_title,
             card.what_happened,
             card.next_step,
+            card.last_user_message,
             card.last_turn_hash,
             i64::from(card.is_llm_refined),
             card.last_auto_renamed_title,
@@ -1264,6 +1289,28 @@ pub(crate) fn revert_thread_auto_rename(
     get_thread_catchup_card(conn, thread_key)
 }
 
+pub(crate) fn record_thread_user_prompt_by_context_key(
+    conn: &Connection,
+    context_key: &str,
+    prompt: &str,
+) -> Result<()> {
+    let ctx = shared_types::redact::redact_secrets_and_pii(context_key.trim());
+    let clean_prompt = truncate_clean(
+        &shared_types::redact::redact_secrets_and_pii(prompt),
+        MAX_LINE_CHARS,
+    );
+    if ctx.is_empty() || clean_prompt.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE thread_catchup_cards
+         SET last_user_message = ?2
+         WHERE lower(context_key) = lower(?1)",
+        params![ctx, clean_prompt],
+    )?;
+    Ok(())
+}
+
 fn row_to_thread_card(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadCatchupCard> {
     Ok(ThreadCatchupCard {
         thread_key: r.get(0)?,
@@ -1275,13 +1322,14 @@ fn row_to_thread_card(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadCatchupCa
         live_title: r.get(6)?,
         what_happened: r.get(7)?,
         next_step: r.get(8)?,
-        last_turn_hash: r.get(9)?,
-        is_llm_refined: r.get::<_, i64>(10).unwrap_or(0) != 0,
-        last_auto_renamed_title: r.get(11)?,
-        last_auto_renamed_at_ms: r.get(12)?,
-        previous_title_before_rename: r.get(13)?,
-        user_title_locked: r.get::<_, i64>(14).unwrap_or(0) != 0,
-        updated_at_ms: r.get(15)?,
+        last_user_message: r.get(9)?,
+        last_turn_hash: r.get(10)?,
+        is_llm_refined: r.get::<_, i64>(11).unwrap_or(0) != 0,
+        last_auto_renamed_title: r.get(12)?,
+        last_auto_renamed_at_ms: r.get(13)?,
+        previous_title_before_rename: r.get(14)?,
+        user_title_locked: r.get::<_, i64>(15).unwrap_or(0) != 0,
+        updated_at_ms: r.get(16)?,
     })
 }
 
@@ -1292,7 +1340,7 @@ pub(crate) fn get_thread_catchup_card(
     conn.query_row(
         "SELECT thread_key, context_key, source_kind, display_source,
                 initial_title, observed_title, live_title, what_happened, next_step,
-                last_turn_hash, is_llm_refined, last_auto_renamed_title,
+                last_user_message, last_turn_hash, is_llm_refined, last_auto_renamed_title,
                 last_auto_renamed_at_ms, previous_title_before_rename,
                 user_title_locked, updated_at_ms
          FROM thread_catchup_cards
@@ -1316,7 +1364,7 @@ pub(crate) fn find_thread_catchup_by_context_key(
     conn.query_row(
         "SELECT thread_key, context_key, source_kind, display_source,
                 initial_title, observed_title, live_title, what_happened, next_step,
-                last_turn_hash, is_llm_refined, last_auto_renamed_title,
+                last_user_message, last_turn_hash, is_llm_refined, last_auto_renamed_title,
                 last_auto_renamed_at_ms, previous_title_before_rename,
                 user_title_locked, updated_at_ms
          FROM thread_catchup_cards
@@ -1337,7 +1385,7 @@ pub(crate) fn list_thread_catchup_cards(
     let mut stmt = conn.prepare(
         "SELECT thread_key, context_key, source_kind, display_source,
                 initial_title, observed_title, live_title, what_happened, next_step,
-                last_turn_hash, is_llm_refined, last_auto_renamed_title,
+                last_user_message, last_turn_hash, is_llm_refined, last_auto_renamed_title,
                 last_auto_renamed_at_ms, previous_title_before_rename,
                 user_title_locked, updated_at_ms
          FROM thread_catchup_cards
@@ -1486,6 +1534,7 @@ mod tests {
             "antigravity",
             "Antigravity · my-repo",
             "Old Stale Title From Monday",
+            Some("Build the Work Brief cache and wire it up"),
             "Finished building the Work Brief cache and verified 12 unit tests pass.\nWhich surface should we wire first?",
             "Asking a question",
             1_000,
@@ -1519,6 +1568,7 @@ mod tests {
             "antigravity",
             "Antigravity · my-repo",
             "My Custom Pin",
+            None,
             "Added Settings UI controls and ran typecheck.",
             "Finished turn",
             2_000 + AUTO_RENAME_COOLDOWN_MS,
@@ -1542,6 +1592,7 @@ mod tests {
             "orca",
             "Orca · bugle",
             "New Chat",
+            Some("Calibrate the VAD threshold"),
             "Implemented VAD threshold calibration and verified DSP tests.",
             "Finished turn",
             t0,
@@ -1622,6 +1673,7 @@ mod tests {
             "orca",
             "Orca · demo",
             &format!("Rotate {dummy_key}"),
+            Some(&format!("Please rotate {dummy_key} for SSN {dummy_ssn}")),
             &format!("Updated config for SSN {dummy_ssn} with {dummy_key}.\nShould I deploy {dummy_key}?"),
             &format!("Waiting on {dummy_key}"),
             1_770_000_000_000,
@@ -1630,16 +1682,32 @@ mod tests {
         let loaded = get_thread_catchup_card(&conn, "orca:term_99")
             .unwrap()
             .unwrap();
+        assert!(loaded.last_user_message.is_some());
         for field in [
             loaded.observed_title.as_str(),
             loaded.live_title.as_str(),
             loaded.what_happened.as_str(),
             loaded.next_step.as_str(),
+            loaded.last_user_message.as_deref().unwrap_or(""),
             loaded.context_key.as_deref().unwrap_or(""),
             saved.what_happened.as_str(),
         ] {
             assert!(!field.contains(dummy_key), "secret leaked into: {field}");
             assert!(!field.contains(dummy_ssn), "SSN leaked into: {field}");
         }
+
+        // Recording a dictated user prompt updates `last_user_message` by context_key (redacted).
+        record_thread_user_prompt_by_context_key(
+            &conn,
+            loaded.context_key.as_deref().unwrap(),
+            &format!("Ship the fix without exposing {dummy_key}"),
+        )
+        .unwrap();
+        let updated = get_thread_catchup_card(&conn, "orca:term_99")
+            .unwrap()
+            .unwrap();
+        let updated_prompt = updated.last_user_message.as_deref().unwrap_or("");
+        assert!(updated_prompt.contains("Ship the fix"));
+        assert!(!updated_prompt.contains(dummy_key));
     }
 }

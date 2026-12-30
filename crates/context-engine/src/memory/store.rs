@@ -2325,6 +2325,15 @@ impl ContextStore {
         super::work_brief::list_thread_catchup_cards(&conn, limit)
     }
 
+    pub fn record_thread_user_prompt_by_context_key(
+        &self,
+        context_key: &str,
+        prompt: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.db.lock();
+        super::work_brief::record_thread_user_prompt_by_context_key(&conn, context_key, prompt)
+    }
+
     pub fn record_thread_auto_rename(
         &self,
         thread_key: &str,

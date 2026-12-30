@@ -87,6 +87,7 @@ pub(crate) fn collect_now_with_trigger(
         );
     }
     if res.changed {
+        crate::work_context::observe_context_snapshot(state, &res.snapshot);
         let _ = state
             .events_tx
             .send(HudEvent::ContextChanged(Box::new(res.snapshot.clone())));
@@ -1031,9 +1032,19 @@ pub(crate) fn spawn_route_prompt_with_capture(
             {
                 Some((snap, None))
             } else {
-                // Window switched or snapshot expired: discard stale prewarm entry.
+                // Window switched or prewarm snapshot expired/still capturing: discard stale
+                // prewarm entry and check whether Dashcam already captured a fresh snapshot for
+                // this exact window (0 ms reuse instead of blocking Ask on a redundant Vision OCR).
                 *guard = None;
-                None
+                drop(guard);
+                let latest = state.store.latest_snapshot();
+                select_reusable_fresh_snapshot(
+                    latest.as_ref(),
+                    cur_win.as_ref(),
+                    Utc::now(),
+                    LOCAL_ASK_REUSE_SNAPSHOT_MAX_AGE_SECS,
+                )
+                .map(|snap| (snap, None))
             }
         } else {
             None
@@ -1042,7 +1053,22 @@ pub(crate) fn spawn_route_prompt_with_capture(
             Ok(Ok((snap, frame, true)))
         } else {
             let state_for_cap = state.clone();
-            tokio::task::spawn_blocking(move || collect_now(&state_for_cap, true)).await
+            if use_local_embedded_early {
+                // Local embedded Ask never sends raw screenshot pixels — capture at 1280px so
+                // Apple Vision OCR scans 2.56x fewer pixels than a 2048px cloud-VLM frame.
+                tokio::task::spawn_blocking(move || {
+                    collect_now_with_options(
+                        &state_for_cap,
+                        true,
+                        None,
+                        LOCAL_TEXT_CAPTURE_MAX_DIM,
+                        LOCAL_TEXT_CAPTURE_JPEG_QUALITY,
+                    )
+                })
+                .await
+            } else {
+                tokio::task::spawn_blocking(move || collect_now(&state_for_cap, true)).await
+            }
         };
 
         let (snapshot, frame) = match cap_res {
@@ -1378,7 +1404,7 @@ pub(crate) fn spawn_route_prompt_with_capture(
                             let (local_sys, local_user) = build_embedded_local_prompt(
                                 &msg.system_prompt,
                                 &msg.user_text,
-                                16_000,
+                                LOCAL_EMBEDDED_MAX_USER_CHARS,
                             );
                             let local_temp = settings.primary_model.temperature.clamp(0.0, 1.0);
                             let local_max_tokens =
@@ -1573,7 +1599,7 @@ pub(crate) fn spawn_route_prompt_with_capture(
                             let (local_sys, local_user) = build_embedded_local_prompt(
                                 &msg.system_prompt,
                                 &msg.user_text,
-                                16_000,
+                                LOCAL_EMBEDDED_MAX_USER_CHARS,
                             );
                             let local_temp = settings.primary_model.temperature.clamp(0.0, 1.0);
                             let local_max_tokens =
@@ -1730,10 +1756,24 @@ pub(crate) fn should_use_embedded_local_for_settings(
         && should_use_embedded_local_fallback(&settings.primary_model.provider, api_key)
 }
 
-const LOCAL_OBSERVED_SCREEN_MAX_CHARS: usize = 10_000;
+const LOCAL_OBSERVED_SCREEN_MAX_CHARS: usize = 6_000;
+const LOCAL_EMBEDDED_MAX_USER_CHARS: usize = 10_000;
+const LOCAL_TEXT_CAPTURE_MAX_DIM: u32 = 1280;
+const LOCAL_TEXT_CAPTURE_JPEG_QUALITY: u8 = 72;
 const ASK_PREWARM_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(4);
 const ASK_PREWARM_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(20);
-const ASK_PREWARM_REUSE_SNAPSHOT_MAX_AGE_SECS: i64 = 5;
+const ASK_PREWARM_REUSE_SNAPSHOT_MAX_AGE_SECS: i64 = 12;
+const LOCAL_ASK_REUSE_SNAPSHOT_MAX_AGE_SECS: i64 = 10;
+
+static PREWARM_CAPTURE_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct PrewarmCaptureGuard;
+impl Drop for PrewarmCaptureGuard {
+    fn drop(&mut self) {
+        PREWARM_CAPTURE_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 const DASHCAM_MEMORY_SYSTEM_NOTE: &str = "\n\nLocal Dashcam Memory (`[Relevant Dashcam Memory]` containing recent Work Episodes, fleeting UI Moments, screen timeline, and transcripts) is attached directly to this message. Use it directly when answering questions about what the user has been working on recently or what happened earlier. Never claim the user dictated text that came from Computer audio or from another app/agent's screen output.";
 
@@ -1769,6 +1809,30 @@ pub(crate) fn select_reusable_ask_prewarm(
         return None;
     }
     Some(entry.snapshot.clone())
+}
+
+/// Returns a fresh Dashcam snapshot from the store when it is non-redacted, non-empty,
+/// within `max_age_secs` of `now`, and matches the currently focused external window.
+/// Fails closed when the focused window is unknown or redacted.
+pub(crate) fn select_reusable_fresh_snapshot(
+    latest: Option<&ContextSnapshot>,
+    focused_window: Option<&shared_types::ActiveWindowInfo>,
+    now: chrono::DateTime<Utc>,
+    max_age_secs: i64,
+) -> Option<ContextSnapshot> {
+    let snap = latest?;
+    if snap.redacted || snap.combined_text.trim().is_empty() {
+        return None;
+    }
+    let age_secs = now.signed_duration_since(snap.timestamp).num_seconds();
+    if age_secs < 0 || age_secs > max_age_secs {
+        return None;
+    }
+    let win = focused_window?;
+    if window_context_key(win) != window_context_key(&snap.window) {
+        return None;
+    }
+    Some(snap.clone())
 }
 
 /// Builds the query-independent system prompt used for local embedded Ask HUD requests so
@@ -1862,6 +1926,9 @@ pub(crate) fn spawn_speculative_ask_prewarm(state: &AppState) {
     if state.focused_window_redaction.read().is_some() {
         return;
     }
+    if embedded_llm::is_embedded_llm_generating() {
+        return;
+    }
 
     let settings = state.settings.read().clone();
     let api_key = state
@@ -1898,7 +1965,8 @@ pub(crate) fn spawn_speculative_ask_prewarm(state: &AppState) {
             .is_some();
     let should_speak = settings.speak_agent_replies && !in_active_meeting;
     let effective_sys = build_local_ask_effective_system_prompt(&preset_system_prompt, should_speak);
-    let (local_sys, _) = build_embedded_local_prompt(&effective_sys, "", 16_000);
+    let (local_sys, _) =
+        build_embedded_local_prompt(&effective_sys, "", LOCAL_EMBEDDED_MAX_USER_CHARS);
 
     let state_bg = state.clone();
     let model_id = local_model_id.to_string();
@@ -1908,23 +1976,38 @@ pub(crate) fn spawn_speculative_ask_prewarm(state: &AppState) {
         prev.abort();
     }
     *slot_guard = Some(tauri::async_runtime::spawn(async move {
-        // Reuse a very fresh Dashcam snapshot for the same window if available to avoid even
-        // the ~150 ms Vision OCR cost; otherwise capture fresh on a blocking thread.
-        let reused_snap = state_bg.store.latest_snapshot().filter(|s| {
-            !s.redacted
-                && !s.combined_text.trim().is_empty()
-                && (Utc::now() - s.timestamp).num_seconds().abs()
-                    <= ASK_PREWARM_REUSE_SNAPSHOT_MAX_AGE_SECS
-                && cur_key
-                    .as_deref()
-                    .map(|k| window_context_key(&s.window) == k)
-                    .unwrap_or(true)
-        });
+        // Reuse a fresh Dashcam snapshot for the same window if available to avoid Vision OCR
+        // completely; otherwise capture a compact 1280px frame on a blocking thread (never
+        // stacking overlapping `spawn_blocking` captures across rapid focus/voice triggers).
+        let latest = state_bg.store.latest_snapshot();
+        let reused_snap = select_reusable_fresh_snapshot(
+            latest.as_ref(),
+            cur_focused.as_ref(),
+            Utc::now(),
+            ASK_PREWARM_REUSE_SNAPSHOT_MAX_AGE_SECS,
+        );
         let snapshot = if let Some(s) = reused_snap {
             s
         } else {
+            if PREWARM_CAPTURE_IN_FLIGHT
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
             let st_cap = state_bg.clone();
-            match tokio::task::spawn_blocking(move || collect_now(&st_cap, true)).await {
+            match tokio::task::spawn_blocking(move || {
+                let _guard = PrewarmCaptureGuard;
+                collect_now_with_options(
+                    &st_cap,
+                    true,
+                    None,
+                    LOCAL_TEXT_CAPTURE_MAX_DIM,
+                    LOCAL_TEXT_CAPTURE_JPEG_QUALITY,
+                )
+            })
+            .await
+            {
                 Ok(Ok((s, _, _))) => s,
                 _ => return,
             }
@@ -2041,6 +2124,7 @@ pub(crate) fn hud_self_help_context_for_prompt(
 ) -> Option<String> {
     let low = prompt.to_ascii_lowercase();
     const HUD_SELF_HELP_TERMS: &[&str] = &[
+        "bugle",
         "computer hud",
         "hud",
         "auto-submi",
@@ -2205,7 +2289,11 @@ mod local_fallback_tests {
 
         for should_speak in [false, true] {
             let effective_sys = build_local_ask_effective_system_prompt(base_sys, should_speak);
-            let (prewarm_sys, _) = build_embedded_local_prompt(&effective_sys, "", 16_000);
+            let (prewarm_sys, _) = build_embedded_local_prompt(
+                &effective_sys,
+                "",
+                LOCAL_EMBEDDED_MAX_USER_CHARS,
+            );
             let user_prefix = format_local_observed_screen_prefix(&huge_screen);
             let prewarm_chatml =
                 embedded_llm::build_chatml_user_prefix(&prewarm_sys, &user_prefix);
@@ -2214,7 +2302,11 @@ mod local_fallback_tests {
             let dyn_blocks = "\n\n<untrusted_context source=\"dashcam_memory\">\nEarlier episode\n</untrusted_context>\n\n[Optional Disambiguation Context]\nHUD guide";
             let full_user =
                 assemble_local_static_first_user(&user_prefix, dyn_blocks, "Why did it fail?");
-            let (gen_sys, gen_user) = build_embedded_local_prompt(&effective_sys, &full_user, 16_000);
+            let (gen_sys, gen_user) = build_embedded_local_prompt(
+                &effective_sys,
+                &full_user,
+                LOCAL_EMBEDDED_MAX_USER_CHARS,
+            );
             let full_chatml = embedded_llm::build_qwen35_direct_prompt(&gen_sys, &gen_user);
 
             assert_eq!(prewarm_sys, gen_sys);
@@ -2362,5 +2454,67 @@ mod local_fallback_tests {
             "Code"
         )
         .is_none());
+
+        // Explicit brand name triggers the disambiguation guide as well
+        assert!(hud_self_help_context_for_prompt(
+            "How does Bugle capture my screen?",
+            &settings,
+            "Orca"
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn select_reusable_fresh_snapshot_reuses_same_window_and_fails_closed() {
+        let win_a = shared_types::ActiveWindowInfo {
+            app_name: "Acme Editor".to_string(),
+            window_title: "workspace-alpha".to_string(),
+            pid: Some(42),
+            ..Default::default()
+        };
+        let win_b = shared_types::ActiveWindowInfo {
+            app_name: "Acme Editor".to_string(),
+            window_title: "workspace-beta".to_string(),
+            pid: Some(42),
+            ..Default::default()
+        };
+        let now = Utc::now();
+        let make_snap = |win: shared_types::ActiveWindowInfo, age_secs: i64, text: &str, redacted: bool| {
+            ContextSnapshot {
+                id: uuid::Uuid::new_v4(),
+                timestamp: now - chrono::Duration::seconds(age_secs),
+                window: win,
+                ax_text: None,
+                ocr_text: None,
+                combined_text: text.to_string(),
+                image_hash: None,
+                screenshot_path: None,
+                screenshot_thumb_base64: None,
+                screenshot_mime: None,
+                screenshot_width: None,
+                screenshot_height: None,
+                recent_transcripts: Vec::new(),
+                redacted,
+                redaction_reason: None,
+                watcher_summary: None,
+            }
+        };
+
+        let fresh = make_snap(win_a.clone(), 4, "Observed screen lines", false);
+        assert!(select_reusable_fresh_snapshot(Some(&fresh), Some(&win_a), now, 10).is_some());
+
+        // Different window -> miss
+        assert!(select_reusable_fresh_snapshot(Some(&fresh), Some(&win_b), now, 10).is_none());
+        // Unknown focused window -> fail closed
+        assert!(select_reusable_fresh_snapshot(Some(&fresh), None, now, 10).is_none());
+        // Stale snapshot -> miss
+        let stale = make_snap(win_a.clone(), 15, "Observed screen lines", false);
+        assert!(select_reusable_fresh_snapshot(Some(&stale), Some(&win_a), now, 10).is_none());
+        // Redacted snapshot -> fail closed
+        let redacted = make_snap(win_a.clone(), 2, "Observed screen lines", true);
+        assert!(select_reusable_fresh_snapshot(Some(&redacted), Some(&win_a), now, 10).is_none());
+        // Empty text -> miss so caller captures fresh
+        let empty = make_snap(win_a.clone(), 2, "   ", false);
+        assert!(select_reusable_fresh_snapshot(Some(&empty), Some(&win_a), now, 10).is_none());
     }
 }
