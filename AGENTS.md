@@ -121,10 +121,16 @@ Use `./scripts/test-cold-onboarding.sh` to run or reset a true cold first-run te
   - `pnpm onboarding:cold:clean` (or `./scripts/test-cold-onboarding.sh --clean`)
 - Note: The active sandbox marker keeps `Bugle Debug.app` attached to `/tmp/bugle-cold-first-run` across macOS System Settings **"Quit & Reopen"** (after granting Screen Recording) and **Restart HUD**, so the Setup Checklist stays visible until completed or cleared with `--clean`.
 
-## Test Audio Fixtures, OSS Licensing & Release Binary Isolation
+## Open-Source Hygiene: Synthetic Test Data, Audio Fixtures & Licensing
 
-This repository is open source. Agents MUST follow these rules automatically whenever adding test audio, datasets, models, or OS permissions:
+This repository is public and open source. Agents MUST follow these rules automatically whenever writing tests, comments, docs, audio fixtures, or commits:
 
+- **Synthetic test data ONLY — NEVER commit real personal, coworker, or workplace data (even in unit tests, comments, or repro regressions):**
+  - When turning a real Dev Flight Recorder flag, Zoom/Meet accessibility dump, browser title, or agent terminal snippet into a unit test or doc comment, **always anonymize every real identifier first**.
+  - **NEVER commit to git (in code, tests, comments, fixtures, or commit messages):**
+    - Real people's names (coworkers, meeting participants, personal handles/profiles like `- Google Chrome - <real name>` or `@<real name>`). Use clearly fictional names (`Alice Chen`, `Bob Smith`, `Sam Taylor`, `Alex Rivera`, `Jordan Marie Taylor`, `@alex`).
+    - Real employer/company names, internal tools/portals, internal repo paths, office/conference room codes (e.g. real floor/city rooms), or real Jira/Linear ticket IDs. Use synthetic placeholders (`Acme Learning`, `HQ-12-Cedar`, `ENG-335`, `scripts/ci_runner.py`).
+    - Real local home paths (`/Users/<real-username>`), personal emails, private URLs, Slack/workspace IDs, or real API keys/tokens (use `/Users/dev`, `/Users/test`, `user@example.com`, and obvious dummy redaction strings like `sk-proj-abcdefghijklmnopqrstuvwxyz123456`).
 - **Dev/test only — NEVER ship test fixtures in the app binary or installer:**
   - Test audio fixtures live strictly in test-only directories (`apps/desktop/src-tauri/tests/fixtures/` or `crates/*/tests/fixtures/`) and are loaded only inside `#[cfg(test)]` modules or integration tests (`tests/*.rs`).
   - **NEVER** add test fixtures to `apps/desktop/src-tauri/tauri.conf.json` (`bundle.resources`), **NEVER** embed them with `include_bytes!` / `include_str!` in production targets, and **NEVER** add test-only TTS/audio crates to `[dependencies]` (use `[dev-dependencies]` only).
