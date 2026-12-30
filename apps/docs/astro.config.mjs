@@ -7,9 +7,53 @@ const brand = JSON.parse(
   fs.readFileSync(new URL("../../brand.json", import.meta.url), "utf8")
 );
 
+/**
+ * Wrap every Markdown `<table>` in a horizontal-scroll container so wide tables
+ * never overflow the reading column while narrow tables still span 100% width.
+ */
+function rehypeWrapTables() {
+  const wrapChildren = (node) => {
+    if (!node || !Array.isArray(node.children)) return;
+    node.children = node.children.map((child) => {
+      if (child && child.type === "element" && child.tagName === "table") {
+        return {
+          type: "element",
+          tagName: "div",
+          properties: { className: ["hud-table-wrap"] },
+          children: [child],
+        };
+      }
+      wrapChildren(child);
+      return child;
+    });
+  };
+  return (tree) => wrapChildren(tree);
+}
+
 export default defineConfig({
   site: brand.docsSite,
   base: brand.docsBasePath,
+  markdown: {
+    rehypePlugins: [rehypeWrapTables],
+  },
+  vite: {
+    plugins: [
+      {
+        name: "bugle-isolate-vite-cache",
+        config(_cfg, { command, mode }) {
+          // `astro sync` / `astro check` run Vite with command="serve" + mode="production".
+          // Keep dev's prebundled deps strictly isolated so `guide:check` / `guide:build`
+          // never overwrite `react/jsx-dev-runtime` with a production stub while `docs:dev` runs.
+          const isDevServer = command === "serve" && mode === "development";
+          return {
+            cacheDir: isDevServer
+              ? "node_modules/.vite-dev"
+              : "node_modules/.vite-prod",
+          };
+        },
+      },
+    ],
+  },
   redirects: {
     "/guides/quick-start": `${brand.docsBasePath}/`,
   },

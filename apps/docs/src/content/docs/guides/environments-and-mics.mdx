@@ -7,14 +7,16 @@ import PresetConfigurator from "../../../components/PresetConfigurator";
 
 **TL;DR:** Pick the setup closest to your desk below and copy the snippet straight into Settings.
 
+## Desk & Mic Presets
+
 <PresetConfigurator client:load />
 
 ## Quick Fix Cheat Sheet
 
 | Symptom | Fix |
 | --- | --- |
-| **Quiet USB / XLR mic** *(Fifine, SM7B)* drops soft words | Keep `vadThreshold` at **`0.025`** (`<= 0.035`). Adaptive leveling + `+20 dB` boost run automatically. |
-| **Plugged in a new mic** and nothing changed | Leave `inputDevice` on **System Default** — it auto-switches within 2 seconds while idle. |
-| **Coworkers or YouTube** wake Always-On | Turn on **Owner Voice Lock** in Settings → Voice (10 s setup, ~1.7 ms on Apple Neural Engine). |
-| **AirPods audio sounds muffled** | Pin `inputDevice` to your MacBook/USB mic while keeping macOS output on AirPods — or tap `⌥Space` to mute. |
-| **Submits while I’m still thinking** | Switch `dictationAutoSubmitMode` to **`switchOnly`** — zero timers, keep Switch-to-Submit & `"submit"`. |
+| **Quiet USB / XLR mic** *(Fifine, SM7B)* drops soft words | Keep `vadThreshold` at **`0.025`** (`<= 0.035`). Adaptive leveling and automatic gain boost handle quiet mics out of the box. |
+| **Plugged in a new mic** and nothing changed | Leave `inputDevice` on **System Default** — Bugle auto-switches within 2 seconds while idle. |
+| **Coworkers or YouTube** wake Always-On | Turn on **Owner Voice Lock** in Settings → Voice (10-second enrollment so only your voice wakes dictation). |
+| **AirPods audio sounds muffled** | Pin `inputDevice` to your laptop or USB mic while keeping system output on AirPods — or tap `⌥Space` to mute. |
+| **Submits while I’m still thinking** | Switch `dictationAutoSubmitMode` to **`switchOnly`** — zero timers, while keeping Switch-to-Submit and `"submit"`. |

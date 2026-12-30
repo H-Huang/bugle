@@ -9,10 +9,23 @@
   --sl-font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --sl-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
+  /* Crisp, modern documentation type scale (overrides Starlight's oversized defaults) */
+  --sl-text-body: 0.9375rem; /* 15px */
+  --sl-text-body-sm: 0.8125rem; /* 13px */
+  --sl-text-code: 0.8125rem; /* 13px */
+  --sl-text-code-sm: 0.78rem; /* 12.5px */
+  --sl-text-h1: 1.65rem;
+  --sl-text-h2: 1.22rem;
+  --sl-text-h3: 1.02rem;
+  --sl-text-h4: 0.94rem;
+  --sl-text-h5: 0.88rem;
+  --sl-line-height: 1.65;
+  --sl-line-height-headings: 1.24;
+
   /* Generous reading & interactive diagram width */
   --sl-content-width: 56rem;
-  --sl-sidebar-width: 17.25rem;
-  --sl-nav-height: 4rem;
+  --sl-sidebar-width: 17.5rem;
+  --sl-nav-height: 3.75rem;
 
   /* Accent scale — sky / cyan */
   --sl-color-accent-low: #0b2236;
@@ -83,6 +96,17 @@
 html {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+@media (min-width: 50em) {
+  :root {
+    --sl-nav-height: 3.75rem;
+    --sl-text-h1: 1.9rem; /* ~30px instead of Starlight's 42px */
+    --sl-text-h2: 1.32rem; /* ~21px instead of 35px */
+    --sl-text-h3: 1.06rem; /* ~17px instead of 29px */
+    --sl-text-h4: 0.95rem; /* ~15px instead of 24px */
+    --sl-text-h5: 0.88rem;
+  }
 }
 
 /* Subtle HUD Grid + Ambient Aurora Backdrop (dark mode) */
@@ -163,7 +187,7 @@ site-search button[data-open-modal]:hover {
 }
 
 .sidebar-content summary .large {
-  font-size: 0.7rem;
+  font-size: 0.67rem;
   font-weight: 700;
   letter-spacing: 0.085em;
   text-transform: uppercase;
@@ -179,9 +203,10 @@ site-search button[data-open-modal]:hover {
 
 .sidebar-content a {
   position: relative;
-  border-radius: 8px;
-  padding: 0.36rem 0.66rem;
-  font-size: 0.845rem;
+  border-radius: 7px;
+  padding: 0.3rem 0.58rem;
+  font-size: 0.8125rem;
+  line-height: 1.35;
   font-weight: 500;
   border: 1px solid transparent;
   transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
@@ -222,6 +247,11 @@ site-search button[data-open-modal]:hover {
 }
 
 /* Right Table of Contents */
+starlight-toc a {
+  font-size: 0.79rem;
+  line-height: 1.4;
+}
+
 starlight-toc a[aria-current="true"] {
   color: var(--hud-sky);
   font-weight: 600;
@@ -231,34 +261,49 @@ starlight-toc a[aria-current="true"] {
    Prose Typography, Code, Tables, Asides & Pagination
    ========================================================================== */
 
+.sl-markdown-content {
+  font-size: var(--sl-text-body);
+}
+
 .sl-markdown-content h1,
 .content-panel h1 {
-  letter-spacing: -0.03em;
+  letter-spacing: -0.025em;
   font-weight: 800;
 }
 
 .sl-markdown-content h2 {
   letter-spacing: -0.02em;
   font-weight: 700;
-  padding-top: 0.4rem;
+  padding-top: 0.3rem;
 }
 
-.sl-markdown-content p,
-.sl-markdown-content li {
+.sl-markdown-content h3 {
+  letter-spacing: -0.015em;
+  font-weight: 650;
+}
+
+.sl-markdown-content :is(h1, h2, h3, h4) code:not(pre code) {
+  font-size: 0.84em;
+  font-weight: 600;
+  vertical-align: 0.03em;
+}
+
+.sl-markdown-content p:not(:where(.not-content *)),
+.sl-markdown-content li:not(:where(.not-content *)) {
   color: var(--sl-color-gray-2);
-  line-height: 1.7;
+  line-height: 1.65;
 }
 
-.sl-markdown-content strong {
+.sl-markdown-content strong:not(:where(.not-content *)) {
   color: var(--sl-color-white);
   font-weight: 600;
 }
 
 /* Crisp inline code pill */
 .sl-markdown-content code:not(pre code) {
-  border-radius: 6px;
-  padding: 0.14rem 0.4rem;
-  font-size: 0.84em;
+  border-radius: 5px;
+  padding: 0.12rem 0.36rem;
+  font-size: 0.83em;
   color: #bae6fd;
   background: rgba(56, 189, 248, 0.1);
   border: 1px solid rgba(56, 189, 248, 0.2);
@@ -270,28 +315,54 @@ starlight-toc a[aria-current="true"] {
   border-color: rgba(2, 132, 199, 0.2);
 }
 
-/* Polished Markdown Tables */
-.sl-markdown-content table {
-  display: table;
+/* Polished Responsive Markdown Tables (horizontal scroll containment, no overflow) */
+.sl-markdown-content .hud-table-wrap {
   width: 100%;
-  border-collapse: separate;
-  border-spacing: 0;
-  border-radius: 14px;
-  overflow: hidden;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border-radius: 12px;
   border: 1px solid var(--hud-border);
   background: var(--hud-card-bg);
-  font-size: 0.88rem;
+  margin: 1rem 0 1.25rem;
+}
+
+.sl-markdown-content table {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border-collapse: separate;
+  border-spacing: 0;
+  border-radius: 12px;
+  border: 1px solid var(--hud-border);
+  background: var(--hud-card-bg);
+  font-size: 0.825rem;
+  line-height: 1.5;
+}
+
+.sl-markdown-content .hud-table-wrap > table {
+  display: table;
+  width: 100%;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
 }
 
 .sl-markdown-content thead th {
   background: rgba(15, 23, 42, 0.7);
   color: var(--sl-color-gray-3);
-  font-size: 0.72rem;
+  font-size: 0.69rem;
   font-weight: 700;
-  letter-spacing: 0.07em;
+  letter-spacing: 0.055em;
+  line-height: 1.35;
   text-transform: uppercase;
-  padding: 0.75rem 0.95rem;
+  padding: 0.6rem 0.78rem;
   border-bottom: 1px solid var(--hud-border);
+  vertical-align: bottom;
 }
 
 :root[data-theme="light"] .sl-markdown-content thead th {
@@ -299,9 +370,26 @@ starlight-toc a[aria-current="true"] {
 }
 
 .sl-markdown-content tbody td {
-  padding: 0.72rem 0.95rem;
+  padding: 0.58rem 0.78rem;
   border-bottom: 1px solid var(--hud-border);
   vertical-align: top;
+  overflow-wrap: break-word;
+}
+
+.sl-markdown-content :is(th:first-child, td:first-child) {
+  padding-inline-start: 0.78rem;
+}
+
+.sl-markdown-content :is(th:last-child, td:last-child) {
+  padding-inline-end: 0.78rem;
+}
+
+.sl-markdown-content table code:not(pre code) {
+  font-size: 0.76rem;
+  padding: 0.1rem 0.36rem;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 .sl-markdown-content tbody tr:last-child td {
@@ -704,6 +792,47 @@ starlight-toc a[aria-current="true"] {
   line-height: 1.55;
   color: #bae6fd;
   overflow-x: auto;
+}
+
+/* Desk & Mic Preset Configurator */
+.hud-preset-inspector {
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+}
+
+@media (max-width: 780px) {
+  .hud-preset-inspector {
+    grid-template-columns: 1fr;
+  }
+}
+
+.hud-preset-title {
+  margin: 0 0 0.35rem;
+  font-size: 1.02rem;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.hud-preset-tagline {
+  margin: 0 0 0.85rem;
+  font-size: 0.84rem;
+  color: #94a3b8;
+  line-height: 1.55;
+}
+
+.hud-preset-list {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.48rem;
+  font-size: 0.82rem;
+  color: #cbd5e1;
+  line-height: 1.55;
+}
+
+.hud-preset-copy {
+  padding: 0.2rem 0.58rem;
+  font-size: 0.7rem;
 }
 
 /* ==========================================================================

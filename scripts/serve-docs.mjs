@@ -159,7 +159,11 @@ function spawnAstro() {
       cwd: ROOT_DIR,
       stdio: "inherit",
       detached: process.platform !== "win32",
-      env: { ...process.env, ASTRO_TELEMETRY_DISABLED: "1" },
+      env: {
+        ...process.env,
+        NODE_ENV: "development",
+        ASTRO_TELEMETRY_DISABLED: "1",
+      },
     }
   );
   astroChild = child;
