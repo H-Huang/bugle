@@ -1312,6 +1312,7 @@ pub(crate) fn find_thread_catchup_by_context_key(
     if trimmed.is_empty() {
         return Ok(None);
     }
+    let clean = shared_types::redact::redact_secrets_and_pii(trimmed);
     conn.query_row(
         "SELECT thread_key, context_key, source_kind, display_source,
                 initial_title, observed_title, live_title, what_happened, next_step,
@@ -1322,7 +1323,7 @@ pub(crate) fn find_thread_catchup_by_context_key(
          WHERE lower(context_key) = lower(?1)
          ORDER BY updated_at_ms DESC
          LIMIT 1",
-        params![trimmed],
+        params![clean],
         row_to_thread_card,
     )
     .optional()

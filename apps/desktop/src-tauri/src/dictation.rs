@@ -6302,21 +6302,25 @@ fn hot_pivot_live_dictation_to_wake_word_ask(
     seeded_prompt: Option<String>,
     seed_is_final_polish: bool,
 ) -> bool {
-    let took_session = {
+    let (took_session, stopping_in_flight) = {
         let mut guard = st.live_dictation.lock();
-        if guard
+        if st.voice_stopping.load(Ordering::SeqCst) {
+            // `spawn_stop_voice_and_route` has already claimed `voice_stopping` and is about to
+            // take `live_dictation` — preserve the slot for it instead of racing or stealing PCM.
+            (false, true)
+        } else if guard
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, stop_clone))
         {
-            guard.take().is_some()
+            (guard.take().is_some(), false)
         } else {
-            false
+            (false, false)
         }
     };
     if !took_session {
-        // Another stopper (`spawn_stop_voice_and_route`) or a newer voice session already claimed
-        // `live_dictation` while we were awaiting — do NOT steal its audio or spawn a zombie Ask
-        // listener.
+        if stopping_in_flight {
+            disarm_ask_hotkey.preserve_slot_for_handoff();
+        }
         stop_clone.store(true, Ordering::Relaxed);
         return false;
     }

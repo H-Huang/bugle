@@ -798,12 +798,13 @@ impl ContextStore {
     /// Retroactively updates `speaker_label` on all stored transcripts belonging to `speaker_id`.
     /// Returns the number of segments updated.
     pub fn rename_transcript_speaker(&self, speaker_id: &str, new_label: &str) -> usize {
+        let clean_label = shared_types::redact::redact_secrets_and_pii(new_label);
         let mut hot_count = 0usize;
         {
             let mut guard = self.transcripts.write();
             for seg in guard.iter_mut() {
                 if seg.speaker_id.as_deref() == Some(speaker_id) {
-                    seg.speaker_label = Some(new_label.to_string());
+                    seg.speaker_label = Some(clean_label.clone());
                     hot_count += 1;
                 }
             }
@@ -827,13 +828,13 @@ impl ContextStore {
             let _ = with_immediate_tx(&conn, |tx| {
                 for (id_str, payload) in rows {
                     if let Ok(mut seg) = serde_json::from_str::<TranscriptSegment>(&payload) {
-                        seg.speaker_label = Some(new_label.to_string());
+                        seg.speaker_label = Some(clean_label.clone());
                         if let Ok(updated_json) = serde_json::to_string(&seg) {
                             tx.execute(
                                 "UPDATE transcripts SET speaker_label = ?1, payload_json = ?2 WHERE id = ?3",
-                                params![new_label, updated_json, id_str],
+                                params![clean_label, updated_json, id_str],
                             )?;
-                            fts_update_speaker_label(tx, &id_str, new_label)?;
+                            fts_update_speaker_label(tx, &id_str, &clean_label)?;
                             db_count += 1;
                         }
                     }
@@ -842,7 +843,11 @@ impl ContextStore {
             });
         }
 
-        super::transcript_sessions::rename_speaker_in_active_session(&conn, speaker_id, new_label);
+        super::transcript_sessions::rename_speaker_in_active_session(
+            &conn,
+            speaker_id,
+            &clean_label,
+        );
 
         db_count.max(hot_count)
     }
@@ -856,13 +861,14 @@ impl ContextStore {
         target_label: &str,
         target_color: Option<u8>,
     ) -> usize {
+        let clean_label = shared_types::redact::redact_secrets_and_pii(target_label);
         let mut hot_count = 0usize;
         {
             let mut guard = self.transcripts.write();
             for seg in guard.iter_mut() {
                 if seg.speaker_id.as_deref() == Some(source_id) {
                     seg.speaker_id = Some(target_id.to_string());
-                    seg.speaker_label = Some(target_label.to_string());
+                    seg.speaker_label = Some(clean_label.clone());
                     seg.speaker_color = target_color;
                     hot_count += 1;
                 }
@@ -888,20 +894,20 @@ impl ContextStore {
                 for (id_str, payload) in rows {
                     if let Ok(mut seg) = serde_json::from_str::<TranscriptSegment>(&payload) {
                         seg.speaker_id = Some(target_id.to_string());
-                        seg.speaker_label = Some(target_label.to_string());
+                        seg.speaker_label = Some(clean_label.clone());
                         seg.speaker_color = target_color;
                         if let Ok(updated_json) = serde_json::to_string(&seg) {
                             tx.execute(
                                 "UPDATE transcripts SET speaker_id = ?1, speaker_label = ?2, speaker_color = ?3, payload_json = ?4 WHERE id = ?5",
                                 params![
                                     target_id,
-                                    target_label,
+                                    clean_label,
                                     target_color.map(i64::from),
                                     updated_json,
                                     id_str
                                 ],
                             )?;
-                            fts_update_speaker_label(tx, &id_str, target_label)?;
+                            fts_update_speaker_label(tx, &id_str, &clean_label)?;
                             db_count += 1;
                         }
                     }
@@ -914,7 +920,7 @@ impl ContextStore {
             &conn,
             source_id,
             target_id,
-            target_label,
+            &clean_label,
             target_color,
         );
 
