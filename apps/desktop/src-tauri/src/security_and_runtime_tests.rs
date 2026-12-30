@@ -756,6 +756,89 @@ async fn tool_process_supervisor_spawns_reconciles_and_revokes_tokens_and_leases
     state.tool_supervisor.stop_all(&state);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn tier2_tool_supervisor_auto_reaps_crashed_child_captures_stderr_and_releases_leases() {
+    let tmp = TempTestDir::new("hud-tool-supervisor-crash-reap");
+    let state = make_isolated_test_app_state(tmp.path());
+    state.settings.write().mcp_enabled = true;
+
+    let tool_dir = tmp.path().join("tools").join("crasher");
+    std::fs::create_dir_all(&tool_dir).unwrap();
+    let manifest = serde_json::json!({
+        "schemaVersion": 1,
+        "id": "test.crasher",
+        "name": "Crasher",
+        "version": "1.0.0",
+        "capabilities": ["transcription_lease"],
+        "runtime": {
+            "type": "process",
+            "command": "/bin/sh",
+            "args": ["-c", "sleep 0.15; echo 'fatal boom from tool stderr' >&2; exit 2"],
+            "env": {}
+        }
+    });
+    std::fs::write(
+        tool_dir.join("tool.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let enabled: HashSet<String> = ["test.crasher".to_string()].into_iter().collect();
+    state
+        .tool_registry
+        .reload_from_disk(&enabled)
+        .expect("reload tool registry");
+
+    state.tool_supervisor.sync_with_registry(&state);
+    assert!(state.tool_tokens.is_active("test.crasher"));
+
+    let (_lease, _transition) = state.transcription_leases.acquire(
+        "test.crasher",
+        hud_sdk::TranscriptionLeaseRequest {
+            sources: hud_sdk::AudioStreamKind::Microphone,
+            diarize: false,
+            vocab_hints: vec![],
+            ttl_secs: Some(60),
+        },
+    );
+    assert_eq!(state.transcription_leases.list_active().len(), 1);
+
+    // Without calling `sync_with_registry` again, the background watcher must automatically
+    // reap the crashed child, capture its stderr in `last_error`, revoke its token, and drop leases.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        let exited = state
+            .tool_registry
+            .get("test.crasher")
+            .is_some_and(|t| !t.running && t.last_error.is_some());
+        if exited {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let tool = state
+        .tool_registry
+        .get("test.crasher")
+        .expect("tool still listed");
+    assert!(!tool.running, "crashed tool must automatically flip to running=false");
+    let err = tool.last_error.as_deref().unwrap_or_default();
+    assert!(
+        err.contains("fatal boom from tool stderr"),
+        "last_error should include captured stderr tail, got: {err:?}"
+    );
+    assert!(
+        !state.tool_tokens.is_active("test.crasher"),
+        "crashed tool token must be revoked automatically"
+    );
+    assert_eq!(
+        state.transcription_leases.list_active().len(),
+        0,
+        "crashed tool transcription leases must be released automatically"
+    );
+}
+
 #[tokio::test]
 async fn wake_word_hot_pivot_atomic_handoff_respects_voice_stopping_and_cleans_up_cards() {
     let tmp = TempTestDir::new("hud-wake-pivot-atomic");

@@ -2448,7 +2448,6 @@ name = "hud-sdk"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "chrono",
  "parking_lot",
  "rand 0.9.5",
@@ -2457,7 +2456,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "shared-types",
- "tokio",
  "tracing",
  "uuid",
 ]

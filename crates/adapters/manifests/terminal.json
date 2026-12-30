@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "id": "terminal",
+  "name": "Shell Terminals & tmux",
+  "version": "1.0.0",
+  "description": "Raw shell terminals (Ghostty, iTerm2, Warp, Terminal, Alacritty, Kitty, WezTerm). Uses Command Translate mode (asks HUD instead of typing raw English into bash/zsh) and keeps auto-submit off. Tabs running Claude/Codex/Aider automatically switch to Terminal Coding Agent.",
+  "category": "terminal",
+  "capabilities": [
+    "session_discover",
+    "prompt_dispatch"
+  ],
+  "runtime": {
+    "type": "builtin"
+  },
+  "match": {
+    "bundleIds": [
+      "com.mitchellh.ghostty",
+      "com.googlecode.iterm2",
+      "dev.warp.Warp-Stable",
+      "com.apple.Terminal",
+      "org.alacritty",
+      "net.kovidgoyal.kitty",
+      "com.github.wez.wezterm"
+    ],
+    "appNames": [
+      "Ghostty",
+      "iTerm2",
+      "iTerm",
+      "Warp",
+      "Terminal",
+      "Alacritty",
+      "kitty",
+      "WezTerm",
+      "Hyper",
+      "Rio",
+      "Tabby"
+    ],
+    "urlPatterns": [],
+    "titleRegex": null,
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": 15
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": false,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "ask",
+    "speechMode": "commandTranslate",
+    "alwaysOnEligible": false,
+    "promptStyle": "codeTechnical"
+  },
+  "submit": {
+    "autoSubmitAllowed": false,
+    "submitMode": "disabled",
+    "submitKey": "enter",
+    "accelerateOnSwitch": false
+  },
+  "hud": {
+    "ambientSuggestions": false,
+    "preferCollapsed": false,
+    "briefFormat": "pointerSlim",
+    "preferTranscriptDrawer": false
+  },
+  "actions": [
+    {
+      "id": "explain-error",
+      "label": "Explain error",
+      "prompt": "Explain the terminal error or stack trace currently on screen and suggest the exact shell command to fix it.",
+      "icon": "terminal"
+    }
+  ]
+}

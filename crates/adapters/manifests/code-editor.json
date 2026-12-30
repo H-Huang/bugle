@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "id": "code-editor",
+  "name": "Code Editors & IDEs",
+  "version": "1.0.0",
+  "description": "VS Code, Xcode, Zed, JetBrains IDEs, and Sublime Text. Allows natural-language voice in chat/prompt boxes while disabling auto-submit in code buffers.",
+  "category": "codingAgent",
+  "capabilities": [],
+  "runtime": {
+    "type": "declarative"
+  },
+  "match": {
+    "bundleIds": [
+      "com.microsoft.VSCode",
+      "com.microsoft.VSCodeInsiders",
+      "dev.zed.Zed",
+      "com.apple.dt.Xcode"
+    ],
+    "appNames": [
+      "Visual Studio Code",
+      "Code",
+      "Code - Insiders",
+      "Zed",
+      "Xcode",
+      "IntelliJ IDEA",
+      "WebStorm",
+      "PyCharm",
+      "CLion",
+      "RustRover",
+      "GoLand",
+      "Android Studio",
+      "Sublime Text"
+    ],
+    "urlPatterns": [],
+    "titleRegex": null,
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": 18
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": false,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "auto",
+    "speechMode": "naturalLanguage",
+    "alwaysOnEligible": true,
+    "promptStyle": "codeTechnical"
+  },
+  "submit": {
+    "autoSubmitAllowed": false,
+    "submitMode": "disabled",
+    "submitKey": "enter",
+    "accelerateOnSwitch": false
+  },
+  "hud": {
+    "ambientSuggestions": false,
+    "preferCollapsed": false,
+    "briefFormat": "pointerSlim",
+    "preferTranscriptDrawer": false
+  },
+  "actions": [
+    {
+      "id": "explain-code",
+      "label": "Explain code",
+      "prompt": "Explain what this code does and flag any edge cases or bugs.",
+      "icon": "code"
+    }
+  ]
+}

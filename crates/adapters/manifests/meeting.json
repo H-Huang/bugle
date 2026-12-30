@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "id": "meeting",
+  "name": "Meetings & Calls",
+  "version": "1.0.0",
+  "description": "Video calls and huddles (Zoom, Google Meet, Teams, Webex, FaceTime, Tuple, Gather). Routes voice to Meeting Mic and disables dictation.",
+  "category": "meeting",
+  "capabilities": [],
+  "runtime": {
+    "type": "declarative"
+  },
+  "match": {
+    "bundleIds": [
+      "us.zoom.xos",
+      "com.apple.FaceTime",
+      "com.microsoft.teams2"
+    ],
+    "appNames": [
+      "zoom.us",
+      "Zoom",
+      "Microsoft Teams",
+      "Webex",
+      "FaceTime",
+      "Around",
+      "Tuple",
+      "Whereby",
+      "Chime",
+      "BlueJeans",
+      "GoToMeeting"
+    ],
+    "urlPatterns": [
+      "meet.google.com/*",
+      "*.zoom.us/*",
+      "teams.microsoft.com/*",
+      "teams.live.com/*",
+      "*.webex.com/*",
+      "whereby.com/*",
+      "app.gather.town/*"
+    ],
+    "titleRegex": "(?i)\\b(zoom meeting|google meet|slack huddle)\\b",
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": 30
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": false,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "meetingMic",
+    "speechMode": "disabled",
+    "alwaysOnEligible": false,
+    "promptStyle": "casualChat"
+  },
+  "submit": {
+    "autoSubmitAllowed": false,
+    "submitMode": "disabled",
+    "submitKey": "enter",
+    "accelerateOnSwitch": false
+  },
+  "hud": {
+    "ambientSuggestions": false,
+    "preferCollapsed": false,
+    "briefFormat": "richText",
+    "preferTranscriptDrawer": false
+  },
+  "actions": [
+    {
+      "id": "meeting-recap",
+      "label": "Recap last 2m",
+      "prompt": "Summarize the key points, decisions, and action items from the last 2 minutes of this meeting.",
+      "icon": "sparkles"
+    }
+  ]
+}

@@ -21,11 +21,8 @@ pub use registry::{
 pub use tokens::{ToolPrincipal, ToolTokenStore};
 
 use anyhow::Result;
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use shared_types::{ContextSnapshot, HudCard, HudEvent, TranscriptSegment};
 use std::collections::HashMap;
-use tokio::sync::broadcast;
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -128,7 +125,6 @@ pub enum ToolCapability {
     MemorySearch,
     LlmStream,
     InputType,
-    AgentDispatch,
     UiCards,
 }
 
@@ -136,22 +132,19 @@ impl ToolCapability {
     pub fn is_sensitive(self) -> bool {
         matches!(
             self,
-            Self::ScreenCapture | Self::InputType | Self::TranscriptionLease | Self::AgentDispatch
+            Self::ScreenCapture | Self::InputType | Self::TranscriptionLease
         )
     }
 }
 
 /// Declarative UI surfaces where an installed tool can appear in the HUD shell.
+///
+/// Unknown/legacy slot types (such as reserved `"rail"`, `"hotkey"`, or `"contextRule"` entries
+/// in older `tool.json` manifests) deserialize safely to [`UiSlot::Unsupported`] so existing
+/// user manifests continue loading cleanly.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum UiSlot {
-    /// Pinned button in the HUD rail / top action bar.
-    Rail {
-        id: String,
-        label: String,
-        #[serde(default)]
-        icon: Option<String>,
-    },
     /// Button in the inline action tray when clicking a transcript section.
     TranscriptAction {
         id: String,
@@ -161,19 +154,9 @@ pub enum UiSlot {
         #[serde(default)]
         hint: Option<String>,
     },
-    /// Global shortcut trigger (reserved for future shortcut binding).
-    Hotkey {
-        id: String,
-        #[serde(alias = "default_shortcut")]
-        default_shortcut: String,
-    },
-    /// Auto-surfaces when focused app or URL matches.
-    ContextRule {
-        #[serde(default)]
-        apps: Vec<String>,
-        #[serde(default, alias = "url_patterns")]
-        url_patterns: Vec<String>,
-    },
+    /// Forward/backward-compatible fallback for unrecognized or retired slot types.
+    #[serde(other)]
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -405,39 +388,6 @@ pub struct ToolLlmRequest {
     pub max_tokens: Option<u32>,
 }
 
-/// Stable host capability contract exposed to native `HudTool` implementations.
-#[async_trait]
-pub trait HudHostApi: Send + Sync {
-    async fn acquire_transcription(&self, req: TranscriptionLeaseRequest) -> Result<String>;
-    async fn release_transcription(&self, lease_id: &str) -> Result<()>;
-    fn subscribe_events(&self) -> broadcast::Receiver<HudEvent>;
-    async fn get_current_context(&self) -> Result<Option<ContextSnapshot>>;
-    async fn capture_screen(&self) -> Result<ContextSnapshot>;
-    async fn get_transcript_window(&self, seconds: u64) -> Result<Vec<TranscriptSegment>>;
-    async fn complete_llm(&self, req: ToolLlmRequest) -> Result<String>;
-    async fn type_text(&self, text: &str) -> Result<()>;
-    async fn upsert_card(&self, card: HudCard) -> Result<HudCard>;
-    async fn dismiss_card(&self, card_id: &str) -> Result<bool>;
-}
-
-/// Trait implemented by native in-process Rust tools (both built-in MIT tools and
-/// optional private crates linked into commercial builds).
-#[async_trait]
-pub trait HudTool: Send + Sync {
-    fn manifest(&self) -> &ToolManifest;
-
-    async fn on_event(&self, _event: &HudEvent, _host: &dyn HudHostApi) -> Result<()> {
-        Ok(())
-    }
-
-    async fn on_action(
-        &self,
-        action_id: &str,
-        payload: ToolActionPayload,
-        host: &dyn HudHostApi,
-    ) -> Result<()>;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,46 +422,31 @@ mod tests {
     }
 
     #[test]
-    fn ui_slot_serializes_camel_case_and_accepts_legacy_snake_case_aliases() {
-        let hotkey = UiSlot::Hotkey {
-            id: "hk".into(),
-            default_shortcut: "Alt+Shift+K".into(),
+    fn ui_slot_serializes_transcript_action_and_ignores_retired_slot_types() {
+        let action = UiSlot::TranscriptAction {
+            id: "extract".into(),
+            label: "Action items".into(),
+            icon: Some("check-square".into()),
+            hint: Some("Extract tasks".into()),
         };
-        let json_hk = serde_json::to_value(&hotkey).unwrap();
-        assert_eq!(json_hk["defaultShortcut"], "Alt+Shift+K");
-        assert!(json_hk.get("default_shortcut").is_none());
-
-        let legacy_hk: UiSlot = serde_json::from_str(
-            r#"{"type":"hotkey","id":"hk","default_shortcut":"Alt+K"}"#,
-        )
-        .unwrap();
+        let json_action = serde_json::to_value(&action).unwrap();
+        assert_eq!(json_action["type"], "transcriptAction");
+        assert_eq!(json_action["id"], "extract");
         assert_eq!(
-            legacy_hk,
-            UiSlot::Hotkey {
-                id: "hk".into(),
-                default_shortcut: "Alt+K".into(),
-            }
+            serde_json::from_value::<UiSlot>(json_action).unwrap(),
+            action
         );
 
-        let ctx_rule = UiSlot::ContextRule {
-            apps: vec!["Chrome".into()],
-            url_patterns: vec!["linear.app/*".into()],
-        };
-        let json_ctx = serde_json::to_value(&ctx_rule).unwrap();
-        assert_eq!(json_ctx["urlPatterns"][0], "linear.app/*");
-        assert!(json_ctx.get("url_patterns").is_none());
-
-        let legacy_ctx: UiSlot = serde_json::from_str(
-            r#"{"type":"contextRule","apps":["Chrome"],"url_patterns":["github.com/*"]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            legacy_ctx,
-            UiSlot::ContextRule {
-                apps: vec!["Chrome".into()],
-                url_patterns: vec!["github.com/*".into()],
-            }
-        );
+        // Older manifests on disk may still contain retired/unwired slot types — they must
+        // deserialize cleanly to `UiSlot::Unsupported` instead of breaking tool loading.
+        for legacy in [
+            r#"{"type":"rail","id":"extract-recent","label":"Actions","icon":"check-square"}"#,
+            r#"{"type":"hotkey","id":"hk","defaultShortcut":"Alt+Shift+K"}"#,
+            r#"{"type":"contextRule","apps":["Chrome"],"urlPatterns":["linear.app/*"]}"#,
+        ] {
+            let parsed: UiSlot = serde_json::from_str(legacy).unwrap();
+            assert_eq!(parsed, UiSlot::Unsupported, "legacy slot {legacy}");
+        }
     }
 
     #[test]

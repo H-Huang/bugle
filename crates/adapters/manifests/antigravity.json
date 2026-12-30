@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "id": "antigravity",
+  "name": "Antigravity",
+  "version": "1.0.0",
+  "description": "Antigravity coding agent IDE and CLI with natural-language voice, auto-submit, and slim coding briefs.",
+  "category": "codingAgent",
+  "capabilities": [
+    "session_discover",
+    "prompt_dispatch"
+  ],
+  "runtime": {
+    "type": "builtin"
+  },
+  "match": {
+    "bundleIds": [
+      "com.google.antigravity",
+      "com.antigravity.app"
+    ],
+    "appNames": [
+      "Antigravity"
+    ],
+    "urlPatterns": [],
+    "titleRegex": null,
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": 35
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": false,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "type",
+    "speechMode": "naturalLanguage",
+    "alwaysOnEligible": true,
+    "promptStyle": "codeTechnical"
+  },
+  "submit": {
+    "autoSubmitAllowed": true,
+    "submitMode": "autoSubmit",
+    "submitKey": "enter",
+    "accelerateOnSwitch": true
+  },
+  "hud": {
+    "ambientSuggestions": false,
+    "preferCollapsed": false,
+    "briefFormat": "pointerSlim",
+    "preferTranscriptDrawer": false
+  },
+  "actions": []
+}

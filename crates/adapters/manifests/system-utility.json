@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "id": "system-utility",
+  "name": "System Utilities & Media",
+  "version": "1.0.0",
+  "description": "Finder, System Settings, Spotlight, media players (Spotify, Music), and password managers (1Password, Keychain). Suppresses ambient pills, auto-submit, and always-on dictation.",
+  "category": "general",
+  "capabilities": [],
+  "runtime": {
+    "type": "declarative"
+  },
+  "match": {
+    "bundleIds": [
+      "com.apple.finder",
+      "com.apple.systempreferences",
+      "com.spotify.client",
+      "com.apple.Music",
+      "com.1password.1password",
+      "com.bitwarden.desktop"
+    ],
+    "appNames": [
+      "Finder",
+      "Dock",
+      "WindowManager",
+      "Window Server",
+      "Control Center",
+      "Notification Center",
+      "Spotlight",
+      "System Settings",
+      "System Preferences",
+      "Activity Monitor",
+      "Music",
+      "Apple Music",
+      "Spotify",
+      "Tidal",
+      "Podcasts",
+      "Photos",
+      "Clock",
+      "Calculator",
+      "Voice Memos",
+      "Screenshot",
+      "Bugle",
+      "1Password",
+      "Keychain Access",
+      "Bitwarden",
+      "KeePassXC",
+      "Passwords",
+      "Dashlane",
+      "LastPass",
+      "NordPass",
+      "Keeper",
+      "Proton Pass",
+      "Enpass",
+      "Strongbox",
+      "Authy",
+      "Yubico Authenticator",
+      "Ente Auth",
+      "Ledger Live",
+      "Trezor Suite",
+      "SecurityAgent"
+    ],
+    "urlPatterns": [],
+    "titleRegex": null,
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": 15
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": false,
+    "ignoreAudioCapture": true
+  },
+  "voice": {
+    "defaultRoute": "ask",
+    "speechMode": "disabled",
+    "alwaysOnEligible": false,
+    "promptStyle": "default"
+  },
+  "submit": {
+    "autoSubmitAllowed": false,
+    "submitMode": "disabled",
+    "submitKey": "enter",
+    "accelerateOnSwitch": false
+  },
+  "hud": {
+    "ambientSuggestions": false,
+    "preferCollapsed": true,
+    "briefFormat": "richText",
+    "preferTranscriptDrawer": false
+  },
+  "actions": []
+}

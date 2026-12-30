@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "id": "code-review",
+  "name": "GitHub, Linear & Jira",
+  "version": "1.0.0",
+  "description": "Pull requests and issue trackers (GitHub, GitLab, Linear, Jira). Submits comments via Cmd+Enter on spoken keyword only and offers PR/issue quick actions.",
+  "category": "messaging",
+  "capabilities": [],
+  "runtime": {
+    "type": "declarative"
+  },
+  "match": {
+    "bundleIds": [
+      "com.linear"
+    ],
+    "appNames": [
+      "Linear"
+    ],
+    "urlPatterns": [
+      "github.com/*",
+      "gitlab.com/*",
+      "linear.app/*",
+      "*.atlassian.net/*"
+    ],
+    "titleRegex": null,
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": 20
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": true,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "auto",
+    "speechMode": "naturalLanguage",
+    "alwaysOnEligible": false,
+    "promptStyle": "codeTechnical"
+  },
+  "submit": {
+    "autoSubmitAllowed": false,
+    "submitMode": "keywordOnly",
+    "submitKey": "cmdEnter",
+    "accelerateOnSwitch": false
+  },
+  "hud": {
+    "ambientSuggestions": true,
+    "preferCollapsed": false,
+    "briefFormat": "richText",
+    "preferTranscriptDrawer": false
+  },
+  "actions": [
+    {
+      "id": "summarize-pr",
+      "label": "Summarize PR / Issue",
+      "prompt": "Summarize this pull request or issue, highlight risky changes, and list open questions.",
+      "icon": "git-pull-request"
+    },
+    {
+      "id": "draft-review",
+      "label": "Draft review comment",
+      "prompt": "Draft concise, constructive review comments for the visible diff or discussion.",
+      "icon": "message-square"
+    }
+  ]
+}

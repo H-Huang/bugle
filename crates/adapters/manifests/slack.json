@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "id": "slack",
+  "name": "Slack",
+  "version": "1.0.0",
+  "description": "Slack desktop and web app. Extracts channel/workspace context, uses natural-language chat dictation, and restricts submit to spoken keyword only.",
+  "category": "messaging",
+  "capabilities": [
+    "context_enrich"
+  ],
+  "runtime": {
+    "type": "declarative"
+  },
+  "match": {
+    "bundleIds": [
+      "com.tinyspeck.slackmacgap"
+    ],
+    "appNames": [
+      "Slack"
+    ],
+    "urlPatterns": [
+      "app.slack.com/*"
+    ],
+    "titleRegex": null,
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": 25
+  },
+  "context": {
+    "titleRegex": "^(?P<channel>.+?)\\s+[-–|]\\s+(?P<workspace>.+?)\\s+[-–|]\\s+Slack$",
+    "contextKeyTemplate": "slack:{{workspace}}:{{channel}}",
+    "contextLabelTemplate": "{{workspace}} / {{channel}}",
+    "preferOcrOverAx": false,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "auto",
+    "speechMode": "naturalLanguage",
+    "alwaysOnEligible": false,
+    "promptStyle": "casualChat"
+  },
+  "submit": {
+    "autoSubmitAllowed": false,
+    "submitMode": "keywordOnly",
+    "submitKey": "enter",
+    "accelerateOnSwitch": false
+  },
+  "hud": {
+    "ambientSuggestions": true,
+    "preferCollapsed": false,
+    "briefFormat": "richText",
+    "preferTranscriptDrawer": false
+  },
+  "actions": [
+    {
+      "id": "draft-reply",
+      "label": "Draft reply",
+      "prompt": "Draft a concise, helpful reply to the visible Slack conversation.",
+      "icon": "reply"
+    },
+    {
+      "id": "summarize-thread",
+      "label": "Summarize thread",
+      "prompt": "Summarize the visible Slack thread with open questions and next steps.",
+      "icon": "list"
+    }
+  ]
+}

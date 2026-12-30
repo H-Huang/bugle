@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "id": "generic",
+  "name": "Generic Desktop App",
+  "version": "1.0.0",
+  "description": "Fallback behavior for any desktop application without a dedicated adapter.",
+  "category": "general",
+  "capabilities": [],
+  "runtime": {
+    "type": "builtin"
+  },
+  "match": {
+    "bundleIds": [],
+    "appNames": [],
+    "urlPatterns": [],
+    "titleRegex": null,
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": -50
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": false,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "auto",
+    "speechMode": "naturalLanguage",
+    "alwaysOnEligible": true,
+    "promptStyle": "default"
+  },
+  "submit": {
+    "autoSubmitAllowed": false,
+    "submitKey": "enter",
+    "accelerateOnSwitch": false
+  },
+  "hud": {
+    "ambientSuggestions": true,
+    "preferCollapsed": false,
+    "briefFormat": "richText",
+    "preferTranscriptDrawer": false
+  },
+  "actions": []
+}

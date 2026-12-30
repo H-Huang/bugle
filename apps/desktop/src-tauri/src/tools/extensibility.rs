@@ -16,10 +16,66 @@ use shared_types::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::State;
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
+
+const MAX_TOOL_STDERR_BYTES: usize = 4096;
+const PROCESS_TOOL_SIGTERM_GRACE_MS: u64 = 500;
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32, sig: i32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: Tier-2 process tools are spawned in their own process group via
+        // `process_group(0)`, so signalling `-pgid` reaches the tool and any grandchildren.
+        unsafe {
+            let _ = kill(-(pid as i32), sig);
+        }
+    }
+}
+
+fn spawn_on_current_or_tauri<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    } else {
+        tauri::async_runtime::spawn(fut);
+    }
+}
+
+fn append_bounded_stderr(buf: &mut Vec<u8>, chunk: &[u8]) {
+    if chunk.len() >= MAX_TOOL_STDERR_BYTES {
+        buf.clear();
+        buf.extend_from_slice(&chunk[chunk.len() - MAX_TOOL_STDERR_BYTES..]);
+        return;
+    }
+    let overflow = (buf.len() + chunk.len()).saturating_sub(MAX_TOOL_STDERR_BYTES);
+    if overflow > 0 {
+        buf.drain(..overflow);
+    }
+    buf.extend_from_slice(chunk);
+}
+
+fn format_process_exit_error(status: std::process::ExitStatus, stderr_bytes: &[u8]) -> String {
+    let stderr_tail = String::from_utf8_lossy(stderr_bytes);
+    let trimmed = stderr_tail.trim();
+    if trimmed.is_empty() {
+        format!("process exited with {status}")
+    } else {
+        // Keep the last ~400 chars so Settings UI stays readable while preserving the root error.
+        let mut excerpt = trimmed.chars().rev().take(400).collect::<String>();
+        excerpt = excerpt.chars().rev().collect();
+        let compact = excerpt.replace('\r', "").trim().to_string();
+        format!("process exited with {status}: {compact}")
+    }
+}
 
 /// Default user-writable tools directory (`<config_dir>/bugle/tools`).
 pub fn default_tools_dir() -> PathBuf {
@@ -61,8 +117,10 @@ impl ProcessToolFingerprint {
 }
 
 struct SupervisedChild {
-    child: tokio::process::Child,
+    generation: u64,
+    pid: Option<u32>,
     fingerprint: ProcessToolFingerprint,
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// Manages local Tier 2 child-process tools (`runtime.type == "process"`).
@@ -72,7 +130,8 @@ pub struct ToolProcessSupervisor {
     /// orphaned process groups or respawn tools after shutdown begins.
     sync_lock: Mutex<()>,
     shutting_down: AtomicBool,
-    children: Mutex<HashMap<String, SupervisedChild>>,
+    next_gen: AtomicU64,
+    children: Arc<Mutex<HashMap<String, SupervisedChild>>>,
 }
 
 impl ToolProcessSupervisor {
@@ -83,22 +142,15 @@ impl ToolProcessSupervisor {
     pub fn stop_tool(&self, state: &AppState, tool_id: &str) {
         if let Some(mut entry) = self.children.lock().remove(tool_id) {
             #[cfg(unix)]
-            if let Some(pid) = entry.child.id() {
-                if pid > 0 && pid <= i32::MAX as u32 {
-                    extern "C" {
-                        fn kill(pid: i32, sig: i32) -> i32;
-                    }
-                    const SIGKILL: i32 = 9;
-                    // SAFETY: Tier-2 process tools are spawned in their own process group via
-                    // `process_group(0)`, so signalling `-pgid` terminates orphaned grandchildren
-                    // spawned by wrapper shells/Node/Python tools.
-                    unsafe {
-                        let _ = kill(-(pid as i32), SIGKILL);
-                    }
-                }
+            if let Some(pid) = entry.pid {
+                const SIGTERM: i32 = 15;
+                signal_process_group(pid, SIGTERM);
             }
-            let _ = entry.child.start_kill();
-            let _ = entry.child.try_wait();
+            // Notify the child watcher task to wait up to `PROCESS_TOOL_SIGTERM_GRACE_MS` and
+            // escalate to `SIGKILL` if the process group ignores `SIGTERM`.
+            if let Some(tx) = entry.stop_tx.take() {
+                let _ = tx.send(());
+            }
         }
         state.tool_tokens.revoke(tool_id);
         let (released, transition) = state.transcription_leases.release_all_for_owner(tool_id);
@@ -155,34 +207,6 @@ impl ToolProcessSupervisor {
         };
         for id in to_stop {
             self.stop_tool(state, &id);
-        }
-
-        // Reap any exited children so they can report errors, release leases, or restart cleanly.
-        let mut exited: Vec<(String, Option<String>)> = Vec::new();
-        {
-            let mut guard = self.children.lock();
-            let ids: Vec<String> = guard.keys().cloned().collect();
-            for id in ids {
-                if let Some(entry) = guard.get_mut(&id) {
-                    if let Ok(Some(status)) = entry.child.try_wait() {
-                        guard.remove(&id);
-                        let err_msg = if status.success() {
-                            None
-                        } else {
-                            Some(format!("process exited with {status}"))
-                        };
-                        exited.push((id, err_msg));
-                    }
-                }
-            }
-        }
-        for (id, err_msg) in exited {
-            state.tool_tokens.revoke(&id);
-            let (released, transition) = state.transcription_leases.release_all_for_owner(&id);
-            if released > 0 || transition.mic_changed || transition.system_audio_changed {
-                apply_transcription_lease_transition(state, transition);
-            }
-            state.tool_registry.set_runtime_status(&id, false, err_msg);
         }
 
         if !mcp_enabled {
@@ -249,7 +273,7 @@ impl ToolProcessSupervisor {
                 .env("COMPUTER_HUD_TOOL_ID", &id)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true);
             #[cfg(unix)]
             {
@@ -260,12 +284,138 @@ impl ToolProcessSupervisor {
             }
 
             match cmd.spawn() {
-                Ok(child) => {
-                    self.children
-                        .lock()
-                        .insert(id.clone(), SupervisedChild { child, fingerprint });
+                Ok(mut child) => {
+                    let generation = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let pid = child.id();
+                    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+                    let (stderr_done_tx, stderr_done_rx) = tokio::sync::oneshot::channel::<()>();
+                    if let Some(mut stderr) = child.stderr.take() {
+                        let buf_clone = Arc::clone(&stderr_buf);
+                        let tool_id_log = id.clone();
+                        spawn_on_current_or_tauri(async move {
+                            let mut chunk = [0u8; 1024];
+                            loop {
+                                match stderr.read(&mut chunk).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        let slice = &chunk[..n];
+                                        append_bounded_stderr(&mut buf_clone.lock(), slice);
+                                        let text = String::from_utf8_lossy(slice);
+                                        for line in text.lines() {
+                                            let trimmed = line.trim();
+                                            if !trimmed.is_empty() {
+                                                tracing::debug!(
+                                                    tool_id = %tool_id_log,
+                                                    stderr = %trimmed,
+                                                    "process tool stderr"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = stderr_done_tx.send(());
+                        });
+                    } else {
+                        let _ = stderr_done_tx.send(());
+                    }
+
+                    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+                    self.children.lock().insert(
+                        id.clone(),
+                        SupervisedChild {
+                            generation,
+                            pid,
+                            fingerprint,
+                            stop_tx: Some(stop_tx),
+                        },
+                    );
                     state.tool_registry.set_runtime_status(&id, true, None);
-                    tracing::info!(tool_id = %id, command, app = shared_types::brand::APP_NAME, "started process tool");
+                    tracing::info!(
+                        tool_id = %id,
+                        command,
+                        app = shared_types::brand::APP_NAME,
+                        "started process tool"
+                    );
+
+                    // Background exit watcher: immediately reaps spontaneous exits/crashes,
+                    // captures stderr into `last_error`, revokes tokens, and releases leases;
+                    // on graceful stop requests, escalates SIGTERM -> SIGKILL after grace period.
+                    let children_ref = Arc::clone(&self.children);
+                    let state_ref = state.clone();
+                    let watched_id = id.clone();
+                    spawn_on_current_or_tauri(async move {
+                        tokio::select! {
+                            wait_res = child.wait() => {
+                                let is_current = {
+                                    let mut guard = children_ref.lock();
+                                    match guard.get(&watched_id) {
+                                        Some(entry) if entry.generation == generation => {
+                                            guard.remove(&watched_id);
+                                            true
+                                        }
+                                        _ => false,
+                                    }
+                                };
+                                if !is_current {
+                                    return;
+                                }
+                                // Give stderr reader a brief moment to flush final error output.
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(120),
+                                    stderr_done_rx,
+                                )
+                                .await;
+                                let err_msg = match wait_res {
+                                    Ok(status) if status.success() => None,
+                                    Ok(status) => {
+                                        let bytes = stderr_buf.lock().clone();
+                                        Some(format_process_exit_error(status, &bytes))
+                                    }
+                                    Err(err) => Some(format!("failed waiting on process: {err}")),
+                                };
+                                state_ref.tool_tokens.revoke(&watched_id);
+                                let (released, transition) = state_ref
+                                    .transcription_leases
+                                    .release_all_for_owner(&watched_id);
+                                if released > 0
+                                    || transition.mic_changed
+                                    || transition.system_audio_changed
+                                {
+                                    apply_transcription_lease_transition(&state_ref, transition);
+                                }
+                                if let Some(ref msg) = err_msg {
+                                    tracing::warn!(tool_id = %watched_id, %msg, "process tool exited");
+                                }
+                                state_ref
+                                    .tool_registry
+                                    .set_runtime_status(&watched_id, false, err_msg);
+                                let _ = state_ref.events_tx.send(HudEvent::ToolsUpdated);
+                            }
+                            _ = stop_rx => {
+                                #[cfg(unix)]
+                                if let Some(pgid) = pid {
+                                    const SIGTERM: i32 = 15;
+                                    signal_process_group(pgid, SIGTERM);
+                                }
+                                let exited_cleanly = tokio::time::timeout(
+                                    std::time::Duration::from_millis(PROCESS_TOOL_SIGTERM_GRACE_MS),
+                                    child.wait(),
+                                )
+                                .await
+                                .is_ok();
+                                if !exited_cleanly {
+                                    #[cfg(unix)]
+                                    if let Some(pgid) = pid {
+                                        const SIGKILL: i32 = 9;
+                                        signal_process_group(pgid, SIGKILL);
+                                    }
+                                    let _ = child.start_kill();
+                                    let _ = child.wait().await;
+                                }
+                            }
+                        }
+                    });
                 }
                 Err(err) => {
                     state.tool_tokens.revoke(&id);

@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "id": "terminal-agent",
+  "name": "Terminal Coding Agent",
+  "version": "1.0.0",
+  "description": "Terminal tabs running natural-language coding agents (Claude Code, Codex, Aider, Amp, OpenCode, Gemini CLI). Enables natural-language voice dictation and auto-submit.",
+  "category": "codingAgent",
+  "capabilities": [
+    "session_discover",
+    "prompt_dispatch"
+  ],
+  "runtime": {
+    "type": "builtin"
+  },
+  "match": {
+    "bundleIds": [
+      "com.mitchellh.ghostty",
+      "com.googlecode.iterm2",
+      "dev.warp.Warp-Stable",
+      "com.apple.Terminal",
+      "org.alacritty",
+      "net.kovidgoyal.kitty",
+      "com.github.wez.wezterm"
+    ],
+    "appNames": [
+      "Ghostty",
+      "iTerm2",
+      "iTerm",
+      "Warp",
+      "Terminal",
+      "Alacritty",
+      "kitty",
+      "WezTerm",
+      "Hyper",
+      "Rio",
+      "Tabby"
+    ],
+    "urlPatterns": [],
+    "titleRegex": "(?i)\\b(claude|codex|aider|opencode|antigravity|agy|gemini|goose|cline|copilot)\\b",
+    "requireTitleMatch": true,
+    "childProcessRegex": "(?i)\\b(claude|claude-code|codex|aider|opencode|antigravity|agy|gemini|goose|cline|copilot)\\b",
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": 30
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": false,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "type",
+    "speechMode": "naturalLanguage",
+    "alwaysOnEligible": true,
+    "promptStyle": "codeTechnical"
+  },
+  "submit": {
+    "autoSubmitAllowed": true,
+    "submitMode": "autoSubmit",
+    "submitKey": "enter",
+    "accelerateOnSwitch": true
+  },
+  "hud": {
+    "ambientSuggestions": false,
+    "preferCollapsed": false,
+    "briefFormat": "pointerSlim",
+    "preferTranscriptDrawer": false
+  },
+  "actions": [
+    {
+      "id": "explain-agent-output",
+      "label": "Explain output",
+      "prompt": "Explain the coding agent output currently visible in this terminal and highlight next steps or risks.",
+      "icon": "terminal"
+    }
+  ]
+}

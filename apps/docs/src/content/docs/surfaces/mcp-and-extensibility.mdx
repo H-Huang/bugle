@@ -1,6 +1,6 @@
 ---
 title: Coding Agent MCP & Extensibility
-description: Connect Claude, Cursor, Antigravity, and Orca to Bugle's live desktop context over local MCP, plus custom JSON tools and adapters.
+description: Connect Claude, Cursor, Antigravity, and Orca to Bugle's live desktop context over local MCP, plus declarative adapter.json profiles and ProcessHook scripts.
 ---
 
 import { Aside } from "@astrojs/starlight/components";
@@ -8,46 +8,70 @@ import PipelineMiniNav from "../../../components/PipelineMiniNav.astro";
 
 <PipelineMiniNav activeId="mcp" />
 
-**TL;DR:** Bugle exposes a local **Model Context Protocol (MCP)** server (`bugle-mcp`) so your coding agents can see your current screen, search Dashcam memory, read diarized transcripts, and push live cards onto your HUD — plus you can extend Bugle with custom JSON tools and app adapters.
+**TL;DR:** Bugle's extensibility is built around **three lightweight layers** — no proprietary plugin framework required:
 
-## One-Click MCP Setup for Coding Agents
+1. **MCP Server (`bugle-mcp`)** — how external AI agents and workflows read live screen/audio context and push HUD cards or Attention Queue items.
+2. **Declarative App Adapters (`adapter.json`)** — pure JSON profiles that teach Bugle how to match an app, extract context keys, route voice, and handle Smart Auto-Submit.
+3. **Optional `ProcessHook` & `tool.json`** — language-agnostic JSON-over-stdio scripts for apps with their own CLI (`tmux`, custom IDEs) and zero-code transcript prompt actions.
+
+## 1. One-Click MCP Setup for Coding Agents
 
 In **Settings → Integrations (MCP)**, connect **Claude Code**, **Cursor**, **Antigravity**, or **Orca** with one click (or copy the stdio config pointing at the bundled `bugle-mcp` binary).
 
-### Available MCP Tools (12 Tools)
+### Available MCP Tools
 
 | Category | Tools | What your agent can do |
 | --- | --- | --- |
-| **Live Screen & Context** | `get_current_context`, `capture_screen`, `list_context_history` | Inspect your active app/window or take a fresh, non-focus-stealing screenshot across displays |
-| **Memory & Timeline** | `search_memory`, `get_timeline`, `get_snapshot_frame`, `save_clip` | Search past OCR & transcripts in SQLite FTS5, inspect recent app activity, or save a clip |
-| **Voice & Meetings** | `get_transcript_window` | Pull a time-bounded window of diarized call or voice transcripts |
-| **Live HUD Cards** | `push_hud_card`, `update_hud_card`, `dismiss_hud_card` | Surface build status, PR summaries, or interactive reminders directly on your floating HUD |
+| **Live Screen & Context** | `get_current_context`, `list_visible_windows`, `capture_screen`, `list_context_history` | Inspect your active app/window or take a fresh, non-focus-stealing screenshot across displays |
+| **Memory & Episodes** | `search_memory`, `get_recent_moments`, `get_timeline`, `get_snapshot_frame`, `list_work_episodes`, `get_work_episode`, `save_clip`, `list_clips`, `read_clip` | Search past OCR & transcripts in SQLite FTS5, inspect recent work episodes, or save/read clips |
+| **Voice & Meetings** | `get_transcript_window`, `get_dashcam_status` | Pull a time-bounded window of diarized call or voice transcripts |
+| **Live HUD Cards & Queue** | `push_hud_card`, `update_hud_card`, `dismiss_hud_card`, `push_attention_item`, `list_attention_items`, `resolve_attention_item` | Surface live status cards or attention queue alerts directly on your floating HUD |
 
-## Scoped Token Security Model
+### Scoped Token Security Model
 
 Bugle separates external agent access from local host control:
 
 - **Dedicated `mcp-token` (`0600`):** The MCP server authenticates to Bugle's localhost daemon using a dedicated scoped token (`mcp-token`) that is **distinct** from the internal host-control `/api/v1/*` token.
-- **No silent privilege escalation:** MCP agents can read context and push HUD cards, but cannot call privileged desktop control routes or tamper with settings.
-- **Live Token Rotation:** Rotate the MCP token at any time in **Settings → Security & Integrations** without restarting your whole workflow.
+- **No silent privilege escalation:** MCP agents can read context and push HUD cards/attention items, but cannot call privileged desktop control routes or tamper with settings.
+- **Live Token Rotation:** Rotate the MCP token at any time in **Settings → Security & Integrations** without restarting your workflow.
 
-## Custom Tools & App Adapters (`tool.json` / `adapter.json`)
+## 2. Declarative App Adapters (`adapter.json`)
 
-You can extend Bugle without recompiling Rust by dropping JSON manifests into your user config directory:
+Every time you switch windows, Bugle resolves the best-matching adapter to decide how voice, context extraction, Smart Auto-Submit, and HUD actions should behave.
 
-| Extension Type | Manifest | What it adds |
-| --- | --- | --- |
-| **Custom Tool** | `tool.json` | Adds a new slash/HUD action or script runner callable from the HUD |
-| **Custom App Adapter** | `adapter.json` | Teaches Stage 3 ([Context & Target Routing](/bugle/guide/guides/voice-typing/)) how to extract context or target panes for a specific desktop app |
+All built-in adapters live in the repo as standard JSON files under `crates/adapters/manifests/*.json` — the **exact same format** as custom user adapters in `<config>/bugle/adapters/<name>/adapter.json`:
+
+- **Want to add support for a public app?** Open a 1-file JSON PR in `crates/adapters/manifests/` (zero Rust required).
+- **Want to customize or add a private/internal app?** Drop an `adapter.json` into your local `adapters/` folder (use **Settings → Integrations → Open Adapters Folder** or **Create Starter Adapter**). Giving it the same `id` overrides a built-in adapter.
+
+An `adapter.json` configures five sections:
+- `match` — `bundleIds`, `appNames`, `urlPatterns`, `titleRegex`, `childProcessRegex`, `focusedElementRegex`, and `priority`
+- `context` — optional `titleRegex` + `contextKeyTemplate` / `contextLabelTemplate` (e.g., extracting `ENG-123` into `linear:ENG-123`)
+- `voice` — `defaultRoute` (`type`, `ask`, `auto`), `speechMode` (`naturalLanguage`, `commandTranslate`, `disabled`), `alwaysOnEligible`, `promptStyle`
+- `submit` — `autoSubmitAllowed`, `submitMode`, `submitKey` (`enter`, `cmdEnter`, `adapterCustom`), `accelerateOnSwitch`
+- `hud` & `actions` — brief format, transcript drawer preference, and quick prompt actions
+
+## 3. Executable Escape Hatch (`ProcessHook` & `tool.json`)
+
+When a desktop app has its own CLI or IPC (like a terminal multiplexer or custom company IDE) that pure JSON cannot inspect, an `adapter.json` can set `"runtime": { "type": "process", "command": "...", "args": [...] }`.
+
+Bugle invokes the script on demand by writing **one JSON object to `stdin`** and reading **one JSON object from `stdout`** within `timeoutMs`:
+
+- `{"op":"enrich","window":{...}}` → returns `{"contextKey":"...","contextLabel":"..."}` (cached asynchronously so window polling never stalls)
+- `{"op":"submit","window":{...}}` → performs targeted pane submission and returns `{"ok":true}`
+- `{"op":"discover"}` → returns `{"sessions":[...]}` for live session discovery
+
+For custom transcript actions in Record Mode, drop a declarative `tool.json` (with a `transcriptAction` slot and prompt template) into `<config>/bugle/tools/<name>/tool.json`, or connect external scripts directly to Bugle's local `/api/v1/*` HTTP + WebSocket API.
 
 <Aside type="caution">
-  **SHA-256 Manifest Pinning:** External `tool.json` and `adapter.json` files that execute commands are pinned by their SHA-256 digest when approved. If a manifest file is modified on disk (for example by an untrusted script), Bugle refuses to execute it until you explicitly re-approve the new hash.
+  **SHA-256 Manifest Pinning:** External `tool.json` and `adapter.json` files that execute commands are pinned by their SHA-256 digest when enabled. If a manifest is modified on disk, Bugle refuses to run it until you explicitly re-approve it in Settings.
 </Aside>
 
 <details>
   <summary>Under the hood (source files & security boundaries)</summary>
 
-  - **MCP stdio bridge:** `crates/bugle-mcp/src/main.rs` (`bugle-mcp` binary, 12 tool handlers proxying to localhost daemon with `mcp-token`)
-  - **Local HTTP daemon & token split:** `apps/desktop/src-tauri/src/http_server.rs` (separate `mcp-token` vs host-control token, `0600` token files, live rotation endpoint)
-  - **Custom manifest pinning:** `crates/adapters/src/` and tool loader SHA-256 approval registry
+  - **Built-in JSON manifests:** `crates/adapters/manifests/*.json` (loaded by `crates/adapters/src/builtin_manifests.rs`)
+  - **ProcessHook runner:** `crates/adapters/src/process_hook.rs` (bounded stdin/stdout JSON, timeout enforcement, env-var scrubbing)
+  - **MCP stdio bridge:** `crates/bugle-mcp/src/main.rs` (`bugle-mcp` binary proxying to localhost daemon with `mcp-token`)
+  - **Local bus & scoped tokens:** `crates/agent-bus/src/server.rs`, `crates/agent-bus/src/tools_api.rs`, `crates/hud-sdk/src/tokens.rs`
 </details>

@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "id": "ai-chat-agent",
+  "name": "AI Chat & Coding Agents",
+  "version": "1.0.0",
+  "description": "Cursor, Windsurf, Claude, ChatGPT, Perplexity, Gemini, and Raycast. Natural-language prompt surfaces with Smart Turn auto-submit and slim briefs.",
+  "category": "codingAgent",
+  "capabilities": [],
+  "runtime": {
+    "type": "declarative"
+  },
+  "match": {
+    "bundleIds": [
+      "com.todesktop.230313mzl4w4u92",
+      "com.anthropic.claudefordesktop",
+      "com.openai.chat",
+      "com.openai.codex",
+      "com.raycast.macos"
+    ],
+    "appNames": [
+      "Cursor",
+      "Windsurf",
+      "Claude",
+      "Codex",
+      "ChatGPT",
+      "Perplexity",
+      "Raycast"
+    ],
+    "urlPatterns": [
+      "claude.ai/*",
+      "chatgpt.com/*",
+      "chat.openai.com/*",
+      "perplexity.ai/*",
+      "gemini.google.com/*"
+    ],
+    "titleRegex": null,
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": 22
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": false,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "type",
+    "speechMode": "naturalLanguage",
+    "alwaysOnEligible": true,
+    "promptStyle": "codeTechnical"
+  },
+  "submit": {
+    "autoSubmitAllowed": true,
+    "submitMode": "autoSubmit",
+    "submitKey": "enter",
+    "accelerateOnSwitch": true
+  },
+  "hud": {
+    "ambientSuggestions": false,
+    "preferCollapsed": false,
+    "briefFormat": "pointerSlim",
+    "preferTranscriptDrawer": false
+  },
+  "actions": []
+}

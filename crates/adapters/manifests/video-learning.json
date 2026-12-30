@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "id": "video-learning",
+  "name": "Video & Learning",
+  "version": "1.0.0",
+  "description": "YouTube, Coursera, Udemy, Vimeo, Twitch, Khan Academy, and podcast web players. Recommends the live Transcript drawer for system-audio captions while keeping voice routed to Ask HUD.",
+  "category": "media",
+  "capabilities": [],
+  "runtime": {
+    "type": "declarative"
+  },
+  "match": {
+    "bundleIds": [],
+    "appNames": [],
+    "urlPatterns": [
+      "youtube.com/*",
+      "youtu.be/*",
+      "coursera.org/*",
+      "udemy.com/*",
+      "vimeo.com/*",
+      "twitch.tv/*",
+      "edx.org/*",
+      "khanacademy.org/*",
+      "pluralsight.com/*",
+      "frontendmasters.com/*",
+      "podcasts.apple.com/*",
+      "open.spotify.com/episode/*"
+    ],
+    "titleRegex": null,
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": 24
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": true,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "ask",
+    "speechMode": "naturalLanguage",
+    "alwaysOnEligible": false,
+    "promptStyle": "default"
+  },
+  "submit": {
+    "autoSubmitAllowed": false,
+    "submitMode": "disabled",
+    "submitKey": "enter",
+    "accelerateOnSwitch": false
+  },
+  "hud": {
+    "ambientSuggestions": true,
+    "preferCollapsed": false,
+    "briefFormat": "richText",
+    "preferTranscriptDrawer": true
+  },
+  "actions": [
+    {
+      "id": "summarize-video",
+      "label": "Summarize video",
+      "prompt": "Summarize the key points from the video and live transcript so far.",
+      "icon": "sparkles"
+    },
+    {
+      "id": "key-concepts",
+      "label": "Key concepts",
+      "prompt": "Explain the technical concepts, terms, or equations currently shown on screen.",
+      "icon": "book-open"
+    }
+  ]
+}

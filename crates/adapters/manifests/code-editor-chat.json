@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "id": "code-editor-chat",
+  "name": "IDE AI Chat & Assistant",
+  "version": "1.0.0",
+  "description": "Focus-aware AI chat/composer panels inside VS Code, Zed, Xcode, and JetBrains IDEs. Enables natural-language voice and Smart Turn auto-submit only when the AI chat box has OS focus.",
+  "category": "codingAgent",
+  "capabilities": [],
+  "runtime": {
+    "type": "declarative"
+  },
+  "match": {
+    "bundleIds": [
+      "com.microsoft.VSCode",
+      "com.microsoft.VSCodeInsiders",
+      "dev.zed.Zed",
+      "com.apple.dt.Xcode"
+    ],
+    "appNames": [
+      "Visual Studio Code",
+      "Code",
+      "Code - Insiders",
+      "Zed",
+      "Xcode",
+      "IntelliJ IDEA",
+      "WebStorm",
+      "PyCharm",
+      "CLion",
+      "RustRover",
+      "GoLand",
+      "Android Studio",
+      "Sublime Text"
+    ],
+    "urlPatterns": [],
+    "titleRegex": null,
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": "(?i)(?:\\b(?:copilot|composer|assistant)\\b|(?:chat|inline|agent|ai|prompt|claude|codex)[-_ ](?:input|chat|panel|box|prompt|assistant|composer)|ask[-_ ](?:copilot|claude|codex|ai|anything|a[-_ ]question)|(?:^|[\\s·:/])(?:chat|agent|prompt)(?:$|[\\s·:/]))",
+    "requireFocusedElementMatch": true,
+    "priority": 24
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": false,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "type",
+    "speechMode": "naturalLanguage",
+    "alwaysOnEligible": true,
+    "promptStyle": "codeTechnical"
+  },
+  "submit": {
+    "autoSubmitAllowed": true,
+    "submitMode": "autoSubmit",
+    "submitKey": "enter",
+    "accelerateOnSwitch": true
+  },
+  "hud": {
+    "ambientSuggestions": false,
+    "preferCollapsed": false,
+    "briefFormat": "pointerSlim",
+    "preferTranscriptDrawer": false
+  },
+  "actions": [
+    {
+      "id": "explain-code",
+      "label": "Explain code",
+      "prompt": "Explain what this code does and flag any edge cases or bugs.",
+      "icon": "code"
+    }
+  ]
+}

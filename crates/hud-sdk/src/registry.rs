@@ -376,12 +376,6 @@ pub fn starter_action_items_tool_json() -> String {
                 "label": "Action items",
                 "icon": "check-square",
                 "hint": "Extract owners, decisions & next steps into a HUD card"
-            },
-            {
-                "type": "rail",
-                "id": "extract-recent",
-                "label": "Actions",
-                "icon": "check-square"
             }
         ],
         "inputs": {

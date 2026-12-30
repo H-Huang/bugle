@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 1,
+  "id": "browser",
+  "name": "Web Browsers",
+  "version": "1.0.0",
+  "description": "Unified fallback for Chrome, Arc, Safari, Firefox, Brave, Edge, Dia, Comet, Vivaldi, Zen, Orion, and Opera when no site-specific adapter matches.",
+  "category": "browser",
+  "capabilities": [],
+  "runtime": {
+    "type": "declarative"
+  },
+  "match": {
+    "bundleIds": [
+      "com.google.Chrome",
+      "com.google.Chrome.canary",
+      "company.thebrowser.Browser",
+      "com.apple.Safari",
+      "org.mozilla.firefox",
+      "com.brave.Browser",
+      "com.microsoft.edgemac"
+    ],
+    "appNames": [
+      "Google Chrome",
+      "Google Chrome Canary",
+      "Chrome",
+      "Chromium",
+      "Arc",
+      "Safari",
+      "Safari Technology Preview",
+      "Firefox",
+      "Firefox Developer Edition",
+      "Brave Browser",
+      "Brave",
+      "Microsoft Edge",
+      "Edge",
+      "Dia",
+      "Comet",
+      "Vivaldi",
+      "Opera",
+      "Zen",
+      "Zen Browser",
+      "Orion"
+    ],
+    "urlPatterns": [],
+    "titleRegex": null,
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": -10
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": true,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "auto",
+    "speechMode": "naturalLanguage",
+    "alwaysOnEligible": false,
+    "promptStyle": "default"
+  },
+  "submit": {
+    "autoSubmitAllowed": false,
+    "submitMode": "disabled",
+    "submitKey": "enter",
+    "accelerateOnSwitch": false
+  },
+  "hud": {
+    "ambientSuggestions": true,
+    "preferCollapsed": false,
+    "briefFormat": "richText",
+    "preferTranscriptDrawer": false
+  },
+  "actions": []
+}

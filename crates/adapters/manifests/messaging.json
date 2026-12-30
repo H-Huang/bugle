@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "id": "messaging",
+  "name": "Messaging, Mail & Docs",
+  "version": "1.0.0",
+  "description": "Discord, Messages, Mail, Superhuman, Notion, Obsidian, and Notes. Natural-language prose with keyword-only or manual submit.",
+  "category": "messaging",
+  "capabilities": [],
+  "runtime": {
+    "type": "declarative"
+  },
+  "match": {
+    "bundleIds": [
+      "com.hnc.Discord",
+      "com.apple.MobileSMS",
+      "com.apple.mail",
+      "com.superhuman.Electron",
+      "notion.id",
+      "md.obsidian"
+    ],
+    "appNames": [
+      "Discord",
+      "Messages",
+      "Mail",
+      "Superhuman",
+      "Outlook",
+      "Spark",
+      "Telegram",
+      "WhatsApp",
+      "Signal",
+      "Notion",
+      "Obsidian",
+      "Notes",
+      "Pages",
+      "Microsoft Word"
+    ],
+    "urlPatterns": [
+      "mail.google.com/*",
+      "discord.com/*",
+      "www.notion.so/*"
+    ],
+    "titleRegex": null,
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": 10
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": false,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "auto",
+    "speechMode": "naturalLanguage",
+    "alwaysOnEligible": false,
+    "promptStyle": "casualChat"
+  },
+  "submit": {
+    "autoSubmitAllowed": false,
+    "submitMode": "keywordOnly",
+    "submitKey": "enter",
+    "accelerateOnSwitch": false
+  },
+  "hud": {
+    "ambientSuggestions": true,
+    "preferCollapsed": false,
+    "briefFormat": "richText",
+    "preferTranscriptDrawer": false
+  },
+  "actions": []
+}

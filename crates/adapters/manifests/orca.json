@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "id": "orca",
+  "name": "Orca",
+  "version": "1.0.0",
+  "description": "Multi-worktree coding agent workspace with native CLI pane context, live session discovery, natural-language voice, and targeted pane submission.",
+  "category": "codingAgent",
+  "capabilities": [
+    "context_enrich",
+    "session_discover",
+    "input_submit",
+    "prompt_dispatch"
+  ],
+  "runtime": {
+    "type": "builtin"
+  },
+  "match": {
+    "bundleIds": [
+      "com.orca.desktop",
+      "sh.orca.app"
+    ],
+    "appNames": [
+      "Orca"
+    ],
+    "urlPatterns": [],
+    "titleRegex": null,
+    "requireTitleMatch": false,
+    "childProcessRegex": null,
+    "focusedElementRegex": null,
+    "requireFocusedElementMatch": false,
+    "priority": 40
+  },
+  "context": {
+    "titleRegex": null,
+    "contextKeyTemplate": null,
+    "contextLabelTemplate": null,
+    "preferOcrOverAx": false,
+    "ignoreAudioCapture": false
+  },
+  "voice": {
+    "defaultRoute": "type",
+    "speechMode": "naturalLanguage",
+    "alwaysOnEligible": true,
+    "promptStyle": "codeTechnical"
+  },
+  "submit": {
+    "autoSubmitAllowed": true,
+    "submitMode": "autoSubmit",
+    "submitKey": "adapterCustom",
+    "accelerateOnSwitch": true
+  },
+  "hud": {
+    "ambientSuggestions": false,
+    "preferCollapsed": false,
+    "briefFormat": "pointerSlim",
+    "preferTranscriptDrawer": false
+  },
+  "actions": [
+    {
+      "id": "explain-diff",
+      "label": "Explain diff",
+      "prompt": "Explain the changes currently visible in this worktree and flag any edge cases.",
+      "icon": "git-compare"
+    },
+    {
+      "id": "review-risks",
+      "label": "Review risks",
+      "prompt": "Review the active coding agent output for bugs, regressions, or missing tests.",
+      "icon": "shield-alert"
+    }
+  ]
+}

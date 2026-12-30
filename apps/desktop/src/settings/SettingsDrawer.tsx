@@ -7445,7 +7445,6 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           "screen_capture",
                           "input_type",
                           "transcription_lease",
-                          "agent_dispatch",
                         ]);
                         const runtimeLabel =
                           tool.manifest.runtime.type === "declarative"

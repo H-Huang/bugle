@@ -1453,16 +1453,9 @@ export type ToolCapability =
   | "memory_search"
   | "llm_stream"
   | "input_type"
-  | "agent_dispatch"
   | "ui_cards";
 
 export type ToolUiSlot =
-  | {
-      type: "rail";
-      id: string;
-      label: string;
-      icon?: string | null;
-    }
   | {
       type: "transcriptAction";
       id: string;
@@ -1471,14 +1464,7 @@ export type ToolUiSlot =
       hint?: string | null;
     }
   | {
-      type: "hotkey";
-      id: string;
-      defaultShortcut: string;
-    }
-  | {
-      type: "contextRule";
-      apps: string[];
-      urlPatterns: string[];
+      type: "unsupported";
     };
 
 export type ToolRuntime =
