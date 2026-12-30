@@ -67,6 +67,7 @@ export default defineConfig({
           label: "Start Here",
           items: [
             { label: "Overview & Pipeline Map", link: "/" },
+            { label: "Interactive UI Showcase", slug: "guides/interactive-demo" },
             { label: "Quick Start", slug: "guides/quick-start" },
           ],
         },
