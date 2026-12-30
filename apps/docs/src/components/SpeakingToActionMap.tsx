@@ -472,7 +472,7 @@ export default function SpeakingToActionMap() {
           <span className="hud-comp-docs-sub">
             {isFiltered
               ? `${activeGroup.docs.length} focused ${activeGroup.docs.length === 1 ? "guide" : "guides"} in this section`
-              : "Mirrors the component sections in the left sidebar — pick one to dive in"}
+              : "Mirrors the Components section in the sidebar — pick one to dive in"}
           </span>
         </div>
 

@@ -78,74 +78,19 @@ export default defineConfig({
           ],
         },
         {
-          label: "Voice & Speech Engine",
-          items: [
-            {
-              label: "Mic & Audio Cleanup",
-              slug: "architecture/capture-and-dsp",
-            },
-            {
-              label: "Wake Gates & Voice Lock",
-              slug: "architecture/wake-gates-and-voice-lock",
-            },
-            {
-              label: "Speech, Diff & Polish",
-              slug: "architecture/streaming-stt-and-text",
-            },
-            {
-              label: "Turn Detection & Auto-Submit",
-              slug: "guides/auto-submit-and-keywords",
-            },
-            {
-              label: "Environments & Mic Recipes",
-              slug: "guides/environments-and-mics",
-            },
-            {
-              label: "Interactive Pipeline Simulator",
-              slug: "architecture/voice-pipeline",
-            },
-          ],
+          label: "Use Cases",
+          items: [{ label: "Overview", slug: "use-cases" }],
         },
         {
-          label: "Context & Screen Memory",
+          label: "Components",
           items: [
+            { label: "Voice & Speech", slug: "components/voice-and-speech" },
             {
-              label: "Context & Target Routing",
-              slug: "guides/voice-typing",
+              label: "Context & Memory",
+              slug: "components/context-and-memory",
             },
-            {
-              label: "Record, Diarization & Dashcam",
-              slug: "surfaces/record-and-dashcam",
-            },
-          ],
-        },
-        {
-          label: "Local AI & HUD Surfaces",
-          items: [
-            {
-              label: "Ask HUD & Anchor Pill",
-              slug: "surfaces/ask-hud-and-anchor-pill",
-            },
-          ],
-        },
-        {
-          label: "Agent Bridge & Platform",
-          items: [
-            {
-              label: "Coding Agent MCP & Extensibility",
-              slug: "surfaces/mcp-and-extensibility",
-            },
-            {
-              label: "Settings & Security Reference",
-              slug: "architecture/end-of-turn-and-settings",
-            },
-          ],
-        },
-        {
-          label: "Privacy & Legal",
-          items: [
-            { label: "Privacy Policy", slug: "privacy" },
-            { label: "Terms of Use", slug: "terms" },
+            { label: "Local AI & HUD", slug: "components/local-ai-and-hud" },
+            { label: "Agent Bridge", slug: "components/agent-bridge" },
           ],
         },
       ],
