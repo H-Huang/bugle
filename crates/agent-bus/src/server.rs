@@ -256,13 +256,42 @@ pub type CaptureWindowCallback = Arc<
         + Sync,
 >;
 
+pub type ListBrowserTabsCallback =
+    Arc<dyn Fn(&[String]) -> Vec<shared_types::BrowserTabInfo> + Send + Sync>;
+
+/// Lists open, non-incognito browser tabs for the given running apps after filtering
+/// through `PrivacyGuard` and scrubbing titles/URLs.
+pub fn list_browser_tabs_with_privacy(
+    privacy: &PrivacyConfig,
+    running_apps: &[String],
+) -> Vec<shared_types::BrowserTabInfo> {
+    perception::list_open_browser_tabs(running_apps)
+        .into_iter()
+        .filter(|t| {
+            !t.is_private
+                && context_engine::PrivacyGuard::check(&t.to_active_window_info(), privacy)
+                    .is_none()
+        })
+        .map(|mut t| {
+            if !t.title.is_empty() {
+                t.title = shared_types::redact::redact_secrets_and_pii(&t.title);
+            }
+            t.url = shared_types::redact::redact_url(&t.url);
+            t
+        })
+        .collect()
+}
+
 /// Lists visible on-screen windows across all displays after filtering out any window
 /// blocked by `PrivacyGuard` so private titles never leak to external agents.
 pub fn list_visible_windows_with_privacy(
     privacy: &PrivacyConfig,
 ) -> Result<Vec<VisibleWindowInfo>> {
     let active = perception::window::inspect_focused_window_basic();
-    let windows = perception_list_visible_windows(Some(&active))?;
+    let mut windows = perception_list_visible_windows(Some(&active))?;
+    let running_apps: Vec<String> = windows.iter().map(|w| w.app_name.clone()).collect();
+    let raw_tabs = perception::list_open_browser_tabs(&running_apps);
+    perception::enrich_visible_windows_with_browser_urls(&mut windows, &raw_tabs);
     Ok(windows
         .into_iter()
         .filter(|w| {
@@ -319,6 +348,13 @@ pub fn capture_window_with_privacy(
             ))
         }
         WindowCaptureOutcome::Captured { mut window, frame } => {
+            if window.url.is_none() && !window.is_private {
+                let tabs = list_browser_tabs_with_privacy(privacy, &[window.app_name.clone()]);
+                perception::enrich_visible_windows_with_browser_urls(
+                    std::slice::from_mut(&mut window),
+                    &tabs,
+                );
+            }
             if !window.window_title.is_empty() {
                 window.window_title =
                     shared_types::redact::redact_secrets_and_pii(&window.window_title);
@@ -388,6 +424,7 @@ pub struct BusServerState {
     pub on_capture: CaptureCallback,
     pub on_capture_with_ocr: Option<CaptureActiveOptionsCallback>,
     pub on_list_windows: ListWindowsCallback,
+    pub on_list_browser_tabs: ListBrowserTabsCallback,
     pub on_visible_summary: Option<VisibleSummaryCallback>,
     pub on_dashcam_status: Option<DashcamStatusCallback>,
     pub on_dev_voice_events: Option<DevVoiceEventsCallback>,
@@ -440,6 +477,9 @@ impl BusServerState {
 
         let default_list_windows_cb: ListWindowsCallback =
             Arc::new(|| list_visible_windows_with_privacy(&PrivacyConfig::default()));
+        let default_list_browser_tabs_cb: ListBrowserTabsCallback = Arc::new(|running_apps| {
+            list_browser_tabs_with_privacy(&PrivacyConfig::default(), running_apps)
+        });
         let store_for_win_cap = store.clone();
         let default_capture_window_cb: CaptureWindowCallback = Arc::new(move |selector| {
             capture_window_with_privacy(
@@ -470,6 +510,7 @@ impl BusServerState {
             on_capture: capture_cb,
             on_capture_with_ocr: None,
             on_list_windows: default_list_windows_cb,
+            on_list_browser_tabs: default_list_browser_tabs_cb,
             on_visible_summary: None,
             on_dashcam_status: None,
             on_dev_voice_events: None,
@@ -616,6 +657,14 @@ impl BusServerState {
     ) -> Self {
         self.on_list_windows = on_list_windows;
         self.on_capture_window = on_capture_window;
+        self
+    }
+
+    pub fn with_browser_tabs_callback(
+        mut self,
+        on_list_browser_tabs: ListBrowserTabsCallback,
+    ) -> Self {
+        self.on_list_browser_tabs = on_list_browser_tabs;
         self
     }
 
@@ -1568,19 +1617,38 @@ fn mcp_server_instructions() -> String {
     let app = shared_types::brand::APP_NAME;
     format!(
         "{app} continuously observes the user's desktop windows across all displays, recent app/browser transitions, and diarized voice or call transcripts (always respecting Privacy Guard). Whenever the user refers to what is on their screen ('this page', 'the landing page', 'this bug', 'look at this', 'the UI'), a window open side-by-side or on another monitor, a recently visited app/tab, a recent meeting/call, or includes a `[HUD Context | ...]` trailer, proactively call {app} MCP tools instead of asking the user to paste context manually:\n\
-- `get_current_context`: fast snapshot of active app, title, URL, deduplicated screen text, recent transcripts, screenshot path, and `otherVisibleWindows`; pass `includeImage: true` to attach the latest saved screenshot immediately.\n\
-- `capture_screen`: take a fresh live screenshot right now (returns JPEG image by default; skips slow OCR unless `runOcr: true` or `includeImage: false`) — pass optional `windowId`, `appName`, or `title` to capture a specific non-focused window (like Chrome) without switching focus.\n\
-- `list_visible_windows`: list all non-redacted visible windows across all displays (great for picking a `windowId` when the user is chatting in Orca/an IDE while looking at Chrome or another app).\n\
-- `get_recent_moments`: inspect high-frequency clicks, tab/app switches, programmatic Auto-next jumps, and newly-appeared UI text (toasts, modals, error banners) from the last 0–180s; pass `contactSheet: true` for a numbered grid JPEG.\n\
-- `get_timeline`: chronological recent app/tab switches and spoken turns (pass `includeVoiceEvents: true` to interleave voice/Smart Turn/Auto-next events in one timeline).\n\
+- `get_current_context`: fast snapshot of active app, title, URL, detected theme appearance, deduplicated screen text, recent transcripts, screenshot path, and `otherVisibleWindows`; pass `includeImage: true` to attach the latest saved screenshot immediately.\n\
+- `capture_screen`: take a fresh live screenshot right now (returns JPEG by default or crisp `format: 'png'`; optional `crop: 'content'` or normalized `{{ x, y, w, h }}` and `maxWidth`; skips slow OCR unless `runOcr: true` or `includeImage: false`) — pass optional `windowId`, `appName`, or `title` to capture a specific non-focused window (like Chrome) without switching focus.\n\
+- `list_visible_windows`: list all non-redacted visible windows across all displays (with browser URLs; pass `includeBrowserTabs: true` to also return open non-private browser tabs).\n\
+- `list_browser_tabs`: list open, non-incognito browser tab titles and URLs across running browsers (Chrome, Arc, Safari, Brave, Edge, etc.) to map vague references ('the settings tab', 'that localhost page') to exact routes.\n\
+- `get_browser_diagnostics`: read-only, strictly localhost-only (`127.0.0.1` / `localhost`) console errors, failed local assets (`4xx`/`5xx`/`504`), DOM empty-island checks, and CDP target discovery for debugging local web/docs servers.\n\
+- `get_recent_moments`: inspect high-frequency clicks, tab/app switches, and newly-appeared UI text from the last 0–180s; pass `dedupeBy: 'page'` for distinct pages, `titleContains` / `urlContains` to filter, `contactSheet: true` for a grid JPEG, or `includeTopImages: 1..4` to attach top keyframes in one call.\n\
+- `get_timeline`: chronological recent app/tab switches and spoken turns (supports `dedupeBy: 'page'`, `titleContains`, `urlContains`, and `includeVoiceEvents: true`).\n\
 - `search_memory`: full-text search across past screens and transcripts.\n\
 - `get_transcript_window`: recent diarized call/recording quotes.\n\
-- `get_snapshot_frame`: fetch a specific historical keyframe image returned by `get_recent_moments`, `search_memory`, or `get_timeline`.\n\
+- `get_snapshot_frame`: fetch one (`snapshotId`) or up to 4 (`snapshotIds`) historical keyframe images in a single call, with optional `crop`, `maxWidth`, and `format: 'png' | 'jpeg'`.\n\
 - `list_work_episodes` / `get_work_episode`: structured multi-app work episodes from Dashcam memory.\n\
 - `list_attention_items` / `list_hud_cards`: inspect queued attention items (pass `includeHistory: true` for recent jumps/auto-resolutions) and active HUD overlay cards.\n\
 - `push_hud_card` / `update_hud_card`: post concise floating updates to the user's HUD overlay.\n\
 - `get_runtime_status`, `get_recent_voice_events`, `inspect_voice_bundle`, `get_recent_runtime_logs`: read-only diagnostics for active STT/Smart Turn/Auto-next settings, live episode traces, and redacted backend logs."
     )
+}
+
+/// Stable FNV-1a 64-bit hex fingerprint of the registered MCP tool catalog.
+/// Sent via `x-bugle-tools-hash` so the stdio proxy (`bugle-mcp`) can emit
+/// `notifications/tools/list_changed` automatically whenever Bugle restarts with new tools.
+pub fn mcp_tools_fingerprint() -> &'static str {
+    use std::sync::OnceLock;
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        let serialized = serde_json::to_string(&mcp_tool_definitions()).unwrap_or_default();
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in serialized.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("{h:016x}")
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1703,12 +1771,14 @@ async fn mcp_handler(
             Ok(json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": {
-                    "tools": {},
+                    "tools": { "listChanged": true },
                     "resources": {}
                 },
                 "serverInfo": {
                     "name": shared_types::brand::MCP_SERVER_NAME,
-                    "version": env!("CARGO_PKG_VERSION")
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "gitHead": state.git_head,
+                    "toolCount": mcp_registered_tool_names().len()
                 },
                 "instructions": mcp_server_instructions()
             }))
@@ -1817,7 +1887,13 @@ async fn mcp_handler(
             }
             (
                 StatusCode::OK,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/json"),
+                    (
+                        axum::http::HeaderName::from_static("x-bugle-tools-hash"),
+                        mcp_tools_fingerprint(),
+                    ),
+                ],
                 body,
             )
                 .into_response()
@@ -1877,7 +1953,7 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "list_visible_windows",
-            "description": "Lists all visible, non-minimized, non-redacted application windows across all connected displays (ordered front-to-back, cached briefly for fast lookup). Use this when the user is chatting in an IDE/Orca while referring to another open window (e.g. Chrome, Simulator, Figma) on the same or another monitor.",
+            "description": "Lists all visible, non-minimized, non-redacted application windows across all connected displays (ordered front-to-back, enriched with browser URLs, cached briefly for fast lookup). Use this when the user is chatting in an IDE/Orca while referring to another open window (e.g. Chrome, Simulator, Figma) on the same or another monitor.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1887,7 +1963,7 @@ fn mcp_tool_definitions() -> Value {
                     },
                     "query": {
                         "type": "string",
-                        "description": "Optional case-insensitive substring filter matched against app name or window title."
+                        "description": "Optional case-insensitive substring filter matched against app name, window title, or URL."
                     },
                     "limit": {
                         "type": "integer",
@@ -1897,19 +1973,86 @@ fn mcp_tool_definitions() -> Value {
                     "forceRefresh": {
                         "type": "boolean",
                         "description": "Bypass the short 2s window-list cache (default false)."
+                    },
+                    "includeBrowserTabs": {
+                        "type": "boolean",
+                        "description": "Also include open, non-incognito browser tabs across running browsers (default false)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "list_browser_tabs",
+            "description": "Lists open, non-incognito browser tabs (title, URL, active state, window/tab index) across currently running browsers (Chrome, Arc, Safari, Brave, Edge, etc.) after enforcing Privacy Guard and redacting secrets/query params. Never launches closed browsers or reads private/incognito windows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "appName": {
+                        "type": "string",
+                        "description": "Optional case-insensitive browser name filter (e.g. 'Chrome', 'Safari', 'Arc')."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter matched against tab title or URL."
+                    },
+                    "localhostOnly": {
+                        "type": "boolean",
+                        "description": "Only return tabs pointing to localhost / 127.0.0.1 / [::1] dev servers (default false)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum tabs to return (default 40)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "get_browser_diagnostics",
+            "description": "Read-only, strictly localhost-only (`127.0.0.1`, `localhost`, `[::1]`) browser diagnostics for debugging local web/docs dev servers. Returns console errors/warnings, HTTP status, failed local script/stylesheet assets (4xx/5xx/504), DOM title & empty hydrated islands (e.g. crashed Astro/React islands), and any live localhost CDP targets. Never inspects remote websites or private sessions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Optional localhost/loopback HTTP(S) URL to inspect. If omitted, automatically picks the active/most recent localhost browser tab."
+                    },
+                    "colorScheme": {
+                        "type": "string",
+                        "enum": ["auto", "dark", "light"],
+                        "description": "Color scheme for headless diagnostics ('auto' matches the user's detected OS/window appearance)."
+                    },
+                    "viewportWidth": {
+                        "type": "integer",
+                        "minimum": 320,
+                        "maximum": 3840,
+                        "description": "Viewport width in px (default 1440)."
+                    },
+                    "viewportHeight": {
+                        "type": "integer",
+                        "minimum": 320,
+                        "maximum": 2160,
+                        "description": "Viewport height in px (default 900)."
+                    },
+                    "cdpPort": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535,
+                        "description": "Optional explicit localhost Chrome DevTools Protocol port to probe (defaults to 9222, 9223)."
                     }
                 }
             }
         }),
         json!({
             "name": "capture_screen",
-            "description": "Captures a fresh screenshot right now and returns compact metadata plus the JPEG image. By default captures the active window; pass optional `windowId`, `appName`, or `title` (from `list_visible_windows`) to capture any visible non-focused window across any display without stealing focus (always respecting Privacy Guard). OCR is skipped by default when `includeImage: true` for speed; pass `runOcr: true` if you also need extracted OCR text.",
+            "description": "Captures a fresh screenshot right now and returns compact metadata (including detected dark/light `appearance` and browser `url`) plus the image. By default captures the active window; pass optional `windowId`, `appName`, or `title` (from `list_visible_windows`) to capture any visible non-focused window across any display without stealing focus (always respecting Privacy Guard). Supports optional `crop` ('content' or normalized `{ x, y, w, h }`), `maxWidth`, and crisp lossless `format: 'png'`. OCR is skipped by default when `includeImage: true` for speed; pass `runOcr: true` if you also need extracted OCR text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "includeImage": {
                         "type": "boolean",
-                        "description": "Whether to return the base64 JPEG image content block (default true)."
+                        "description": "Whether to return the base64 image content block (default true)."
                     },
                     "windowId": {
                         "type": "integer",
@@ -1926,6 +2069,33 @@ fn mcp_tool_definitions() -> Value {
                     "runOcr": {
                         "type": "boolean",
                         "description": "Whether to run on-device OCR (defaults to false when includeImage is true, true when includeImage is false)."
+                    },
+                    "crop": {
+                        "description": "Optional crop: `'content'` to trim OS/browser top chrome and dock, or normalized `{ x, y, w, h }` in `[0, 1]`.",
+                        "oneOf": [
+                            { "type": "string", "enum": ["content", "none", "full"] },
+                            {
+                                "type": "object",
+                                "required": ["x", "y", "w", "h"],
+                                "properties": {
+                                    "x": { "type": "number", "minimum": 0, "maximum": 1 },
+                                    "y": { "type": "number", "minimum": 0, "maximum": 1 },
+                                    "w": { "type": "number", "minimum": 0.01, "maximum": 1 },
+                                    "h": { "type": "number", "minimum": 0.01, "maximum": 1 }
+                                }
+                            }
+                        ]
+                    },
+                    "maxWidth": {
+                        "type": "integer",
+                        "minimum": 200,
+                        "maximum": 3840,
+                        "description": "Optional maximum output image width in pixels (preserves aspect ratio; never upscales)."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["jpeg", "png"],
+                        "description": "Image encoding format ('jpeg' default, or 'png' for crisp UI/typography inspection)."
                     }
                 }
             }
@@ -2058,22 +2228,29 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "get_recent_moments",
-            "description": "Inspects high-frequency UI moments from the last 0–180 seconds (captured on clicks, app/tab switches, and visual changes) including newly-appeared `addedText` diffs (toasts, modals, error banners, dropdowns) and trigger labels. Pass `contactSheet: true` to receive a single slot-numbered grid JPEG (up to 9 tiles) so you can visually scan 30–180s of transient UI in one call, then call `get_snapshot_frame` with any moment's `id` for full resolution.",
+            "description": "Inspects high-frequency UI moments from the last 0–180 seconds (captured on clicks, app/tab switches, and visual changes) including newly-appeared `addedText` diffs (toasts, modals, error banners, dropdowns) and trigger labels. Pass `dedupeBy: 'page'` to collapse duplicate scroll/click frames into distinct pages, `titleContains` / `urlContains` to filter, `contactSheet: true` for a numbered grid JPEG, or `includeTopImages: 1..4` to attach the top full-resolution keyframes directly in one call.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "secondsAgoStart": { "type": "integer", "minimum": 0, "maximum": 180, "description": "Newest edge of window in seconds ago (default 0 = now)." },
                     "secondsAgoEnd": { "type": "integer", "minimum": 1, "maximum": 180, "description": "Oldest edge of window in seconds ago (default 90)." },
                     "appName": { "type": "string", "description": "Optional case-insensitive app or window title filter (e.g. Chrome, Terminal)." },
+                    "titleContains": { "type": "string", "description": "Optional case-insensitive substring filter matched against window title, context label, or excerpt." },
+                    "urlContains": { "type": "string", "description": "Optional case-insensitive substring filter matched against URL." },
+                    "dedupeBy": { "type": "string", "enum": ["none", "page"], "description": "Set 'page' to keep only the newest settled frame per distinct (app, url/title) page." },
                     "onlyWithChanges": { "type": "boolean", "description": "Only return moments with click/switch triggers or newly appeared text (default false)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Max moments to return (default 9 when contactSheet is true, else 12)." },
-                    "contactSheet": { "type": "boolean", "description": "Attach a single numbered grid JPEG stitching up to 9 moments from the window (default false)." }
+                    "contactSheet": { "type": "boolean", "description": "Attach a single numbered grid JPEG stitching up to 9 moments from the window (default false)." },
+                    "includeTopImages": { "type": "integer", "minimum": 0, "maximum": 4, "description": "Attach up to N full-resolution keyframe image blocks for the newest matching moments in the same response (default 0)." },
+                    "crop": { "description": "Optional crop ('content' or normalized `{ x, y, w, h }`) applied when `includeTopImages > 0`." },
+                    "maxWidth": { "type": "integer", "minimum": 200, "maximum": 3840, "description": "Optional max image width applied when `includeTopImages > 0`." },
+                    "format": { "type": "string", "enum": ["jpeg", "png"], "description": "Optional image format applied when `includeTopImages > 0`." }
                 }
             }
         }),
         json!({
             "name": "get_timeline",
-            "description": "Returns a chronological interleaved timeline of recent screen/app transitions and diarized transcript turns from Dashcam memory, with optional absolute time bounds, app/domain filters, and opt-in voice/Auto-next event correlation.",
+            "description": "Returns a chronological interleaved timeline of recent screen/app transitions and diarized transcript turns from Dashcam memory, with optional absolute time bounds, app/domain/title/URL filters, page deduplication (`dedupeBy: 'page'`), and opt-in voice/Auto-next event correlation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2082,6 +2259,9 @@ fn mcp_tool_definitions() -> Value {
                     "endTime": { "type": ["string", "integer"], "description": "Optional end of time window (RFC3339 timestamp or Unix epoch ms)." },
                     "appName": { "type": "string", "description": "Optional case-insensitive app or window title filter." },
                     "domain": { "type": "string", "description": "Optional URL/domain substring filter." },
+                    "titleContains": { "type": "string", "description": "Optional case-insensitive substring filter matched against screen window title or summary." },
+                    "urlContains": { "type": "string", "description": "Optional case-insensitive substring filter matched against screen URL." },
+                    "dedupeBy": { "type": "string", "enum": ["none", "page"], "description": "Set 'page' to collapse consecutive screen entries sharing the same (app, url/title) into the latest settled frame." },
                     "includeVoiceEvents": { "type": "boolean", "description": "Also interleave recent Dev Flight Recorder voice/Smart Turn/Auto-next/flag events in chronological order (default false)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
                 }
@@ -2101,13 +2281,30 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "get_snapshot_frame",
-            "description": "Returns metadata and optionally the full-resolution keyframe image for a specific non-redacted Dashcam snapshot ID or hot UI moment ID returned by get_recent_moments, search_memory, or get_timeline.",
+            "description": "Returns metadata (including detected dark/light `appearance`) and optionally full-resolution keyframe images for one (`snapshotId`) or up to 4 (`snapshotIds`) non-redacted Dashcam snapshot IDs or hot UI moment IDs returned by get_recent_moments, search_memory, or get_timeline. Supports optional `crop` ('content' or normalized `{ x, y, w, h }`), `maxWidth`, and crisp `format: 'png' | 'jpeg'`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "snapshotId": { "type": "string", "description": "Snapshot or UI moment ID." },
+                    "snapshotId": { "type": "string", "description": "Single snapshot or UI moment ID." },
                     "momentId": { "type": "string", "description": "Alias for snapshotId (from get_recent_moments)." },
-                    "includeImage": { "type": "boolean", "description": "Include base64 image block if the keyframe is in RAM or on disk (default true)." }
+                    "snapshotIds": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "description": "Optional batch of 1–4 snapshot/moment IDs to fetch in a single call."
+                    },
+                    "momentIds": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "description": "Alias for snapshotIds."
+                    },
+                    "includeImage": { "type": "boolean", "description": "Include base64 image block(s) if keyframe is in RAM or on disk (default true)." },
+                    "crop": { "description": "Optional crop: `'content'` or normalized `{ x, y, w, h }` in `[0, 1]`." },
+                    "maxWidth": { "type": "integer", "minimum": 200, "maximum": 3840, "description": "Optional max image width in px (never upscales)." },
+                    "format": { "type": "string", "enum": ["jpeg", "png"], "description": "Image format ('jpeg' default, or 'png' for crisp UI/typography inspection)." }
                 }
             }
         }),
@@ -2247,6 +2444,253 @@ pub fn mcp_registered_tool_names() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Normalizes `(app_name, url, window_title)` into a stable page-level deduplication key.
+/// Prefers URL (stripping `#fragment` and trailing non-root `/`) when present, otherwise falls
+/// back to whitespace-collapsed lowercased window title.
+fn page_dedupe_key(app_name: &str, url: Option<&str>, window_title: &str) -> String {
+    let app_lc = app_name.trim().to_ascii_lowercase();
+    if let Some(raw_url) = url.map(str::trim).filter(|u| !u.is_empty()) {
+        let without_frag = raw_url.split('#').next().unwrap_or(raw_url).trim();
+        let trimmed = if without_frag.ends_with('/') && without_frag.matches('/').count() > 3 {
+            without_frag.trim_end_matches('/')
+        } else {
+            without_frag
+        };
+        return format!("url:{app_lc}|{}", trimmed.to_ascii_lowercase());
+    }
+    let norm_title: String = window_title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    format!("title:{app_lc}|{norm_title}")
+}
+
+fn parse_dedupe_by_page(args: &Value) -> bool {
+    args.get("dedupeBy")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("page"))
+}
+
+fn parse_optional_lower_filter(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+fn matches_title_and_url_filters(
+    window_title: &str,
+    url: Option<&str>,
+    title_lc: Option<&str>,
+    url_lc: Option<&str>,
+) -> bool {
+    if let Some(tf) = title_lc {
+        if !window_title.to_ascii_lowercase().contains(tf) {
+            return false;
+        }
+    }
+    if let Some(uf) = url_lc {
+        let Some(u) = url else {
+            return false;
+        };
+        if !u.to_ascii_lowercase().contains(uf) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_image_opts_or_err(args: &Value) -> Result<crate::image_ops::ImageProcessOptions, Value> {
+    crate::image_ops::parse_image_process_options(args)
+        .map_err(|msg| json!({ "code": -32602, "message": msg }))
+}
+
+struct EncodedMcpImage {
+    base64: String,
+    mime_type: String,
+    width: u32,
+    height: u32,
+    cropped: bool,
+    appearance: &'static str,
+}
+
+fn encode_processed_mcp_image(
+    raw_bytes: &[u8],
+    orig_mime: &str,
+    opts: &crate::image_ops::ImageProcessOptions,
+) -> EncodedMcpImage {
+    use base64::Engine;
+    match crate::image_ops::process_image_bytes(raw_bytes, orig_mime, opts) {
+        Ok(proc_img) => EncodedMcpImage {
+            base64: base64::engine::general_purpose::STANDARD.encode(&proc_img.bytes),
+            mime_type: proc_img.mime_type,
+            width: proc_img.width,
+            height: proc_img.height,
+            cropped: proc_img.cropped,
+            appearance: proc_img.appearance,
+        },
+        Err(_) => EncodedMcpImage {
+            base64: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
+            mime_type: orig_mime.to_string(),
+            width: 0,
+            height: 0,
+            cropped: false,
+            appearance: perception::detect_system_appearance(),
+        },
+    }
+}
+
+async fn fetch_visible_windows_cached(
+    state: &BusServerState,
+    force_refresh: bool,
+) -> Result<Vec<VisibleWindowInfo>, Value> {
+    let cached = if !force_refresh {
+        let guard = state.visible_windows_cache.read();
+        guard.as_ref().and_then(|(ts, wins)| {
+            if ts.elapsed() <= VISIBLE_WINDOWS_CACHE_TTL {
+                Some(wins.clone())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    if let Some(wins) = cached {
+        return Ok(wins);
+    }
+
+    let cb = state.on_list_windows.clone();
+    let fresh = tokio::task::spawn_blocking(move || cb())
+        .await
+        .map_err(|e| json!({ "code": -32603, "message": format!("list_visible_windows join error: {e}") }))?
+        .map_err(|e| json!({ "code": -32603, "message": format!("list_visible_windows failed: {e}") }))?;
+    *state.visible_windows_cache.write() = Some((std::time::Instant::now(), fresh.clone()));
+    Ok(fresh)
+}
+
+fn unique_running_app_names(windows: &[VisibleWindowInfo]) -> Vec<String> {
+    let mut apps = Vec::new();
+    for w in windows {
+        if !apps
+            .iter()
+            .any(|a: &String| a.eq_ignore_ascii_case(&w.app_name))
+        {
+            apps.push(w.app_name.clone());
+        }
+    }
+    apps
+}
+
+async fn resolve_single_snapshot_frame_for_mcp(
+    state: &BusServerState,
+    snapshot_id: &str,
+    include_image: bool,
+    image_opts: crate::image_ops::ImageProcessOptions,
+) -> Result<(Value, Option<Value>), String> {
+    if let Some(moment) = state.store.get_hot_moment_by_id(snapshot_id) {
+        let summary = moment.to_summary(Utc::now(), None);
+        let mut meta = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
+        let mut image_block = None;
+        let mut appearance = perception::detect_system_appearance();
+        if !moment.image_bytes.is_empty() {
+            if include_image {
+                let raw = moment.image_bytes.clone();
+                let mime = moment.image_mime.clone();
+                let encoded = tokio::task::spawn_blocking(move || {
+                    encode_processed_mcp_image(&raw, &mime, &image_opts)
+                })
+                .await
+                .map_err(|e| format!("image processing join error: {e}"))?;
+                appearance = encoded.appearance;
+                if let Some(obj) = meta.as_object_mut() {
+                    if encoded.width > 0 && encoded.height > 0 {
+                        obj.insert("width".into(), json!(encoded.width));
+                        obj.insert("height".into(), json!(encoded.height));
+                    }
+                    obj.insert("imageMime".into(), json!(encoded.mime_type));
+                    if encoded.cropped {
+                        obj.insert("cropped".into(), json!(true));
+                    }
+                }
+                image_block = Some(json!({
+                    "type": "image",
+                    "data": encoded.base64,
+                    "mimeType": encoded.mime_type
+                }));
+            } else if let Some(det) = crate::image_ops::detect_image_bytes_appearance(&moment.image_bytes)
+            {
+                appearance = det;
+            }
+        }
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("appearance".into(), json!(appearance));
+        }
+        return Ok((meta, image_block));
+    }
+
+    let store = state.store.clone();
+    let sid_lookup = snapshot_id.to_string();
+    let snap = tokio::task::spawn_blocking(move || store.get_snapshot_by_id(&sid_lookup))
+        .await
+        .map_err(|e| format!("get_snapshot_frame join error: {e}"))?
+        .ok_or_else(|| format!("snapshot not found: {snapshot_id}"))?;
+    if snap.redacted {
+        return Err("snapshot was redacted by PrivacyGuard".to_string());
+    }
+    let mut meta = lean_snapshot_json(&snap, DEFAULT_MCP_MAX_TEXT_CHARS);
+    let mut image_block = None;
+    let mut appearance = perception::detect_system_appearance();
+    if let Some(path) = snap.screenshot_path.clone() {
+        let store = state.store.clone();
+        let safe_path =
+            tokio::task::spawn_blocking(move || resolve_allowed_snapshot_frame_path(&path, &store))
+                .await
+                .ok()
+                .flatten();
+        if let Some(safe_path) = safe_path {
+            if let Ok(bytes) = tokio::fs::read(&safe_path).await {
+                let orig_mime = snap
+                    .screenshot_mime
+                    .clone()
+                    .unwrap_or_else(|| "image/jpeg".to_string());
+                if include_image {
+                    let encoded = tokio::task::spawn_blocking(move || {
+                        encode_processed_mcp_image(&bytes, &orig_mime, &image_opts)
+                    })
+                    .await
+                    .map_err(|e| format!("image processing join error: {e}"))?;
+                    appearance = encoded.appearance;
+                    if let Some(obj) = meta.as_object_mut() {
+                        if encoded.width > 0 && encoded.height > 0 {
+                            obj.insert("screenshotWidth".into(), json!(encoded.width));
+                            obj.insert("screenshotHeight".into(), json!(encoded.height));
+                        }
+                        obj.insert("screenshotMime".into(), json!(encoded.mime_type));
+                        if encoded.cropped {
+                            obj.insert("cropped".into(), json!(true));
+                        }
+                    }
+                    image_block = Some(json!({
+                        "type": "image",
+                        "data": encoded.base64,
+                        "mimeType": encoded.mime_type
+                    }));
+                } else if let Some(det) = crate::image_ops::detect_image_bytes_appearance(&bytes) {
+                    appearance = det;
+                }
+            }
+        }
+    }
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("appearance".into(), json!(appearance));
+    }
+    Ok((meta, image_block))
+}
+
 async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<Value, Value> {
     let name = params
         .get("name")
@@ -2316,11 +2760,8 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 }
             }
 
-            let mut content = vec![json!({
-                "type": "text",
-                "text": serde_json::to_string(&Value::Object(payload)).unwrap_or_default()
-            })];
-
+            let mut appearance = perception::detect_system_appearance();
+            let mut image_block: Option<Value> = None;
             if include_image {
                 if let Some(ref snap) = latest {
                     if !snap.redacted {
@@ -2334,13 +2775,19 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                             .flatten();
                             if let Some(safe_path) = safe_path {
                                 if let Ok(bytes) = tokio::fs::read(&safe_path).await {
+                                    if let Some(det) =
+                                        crate::image_ops::detect_image_bytes_appearance(&bytes)
+                                    {
+                                        appearance = det;
+                                    }
                                     use base64::Engine;
-                                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                    let b64 =
+                                        base64::engine::general_purpose::STANDARD.encode(&bytes);
                                     let mime = snap
                                         .screenshot_mime
                                         .clone()
                                         .unwrap_or_else(|| "image/jpeg".to_string());
-                                    content.push(json!({
+                                    image_block = Some(json!({
                                         "type": "image",
                                         "data": b64,
                                         "mimeType": mime
@@ -2351,22 +2798,21 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                     }
                 }
             }
+            payload.insert("appearance".into(), json!(appearance));
+
+            let mut content = vec![json!({
+                "type": "text",
+                "text": serde_json::to_string(&Value::Object(payload)).unwrap_or_default()
+            })];
+            if let Some(img) = image_block {
+                content.push(img);
+            }
 
             Ok(json!({ "content": content }))
         }
         "list_visible_windows" => {
-            let app_filter = args
-                .get("appName")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_lowercase);
-            let query_filter = args
-                .get("query")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_lowercase);
+            let app_filter = parse_optional_lower_filter(&args, "appName");
+            let query_filter = parse_optional_lower_filter(&args, "query");
             let limit = args
                 .get("limit")
                 .and_then(|v| v.as_u64())
@@ -2376,31 +2822,16 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .get("forceRefresh")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let include_browser_tabs = args
+                .get("includeBrowserTabs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
-            let cached = if !force_refresh {
-                let guard = state.visible_windows_cache.read();
-                guard.as_ref().and_then(|(ts, wins)| {
-                    if ts.elapsed() <= VISIBLE_WINDOWS_CACHE_TTL {
-                        Some(wins.clone())
-                    } else {
-                        None
-                    }
-                })
+            let windows = fetch_visible_windows_cached(state, force_refresh).await?;
+            let running_apps = if include_browser_tabs {
+                unique_running_app_names(&windows)
             } else {
-                None
-            };
-
-            let windows = if let Some(wins) = cached {
-                wins
-            } else {
-                let cb = state.on_list_windows.clone();
-                let fresh = tokio::task::spawn_blocking(move || cb())
-                    .await
-                    .map_err(|e| json!({ "code": -32603, "message": format!("list_visible_windows join error: {e}") }))?
-                    .map_err(|e| json!({ "code": -32603, "message": format!("list_visible_windows failed: {e}") }))?;
-                *state.visible_windows_cache.write() =
-                    Some((std::time::Instant::now(), fresh.clone()));
-                fresh
+                Vec::new()
             };
 
             let filtered: Vec<Value> = windows
@@ -2412,8 +2843,13 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                         }
                     }
                     if let Some(ref qf) = query_filter {
+                        let url_matches = w
+                            .url
+                            .as_deref()
+                            .is_some_and(|u| u.to_lowercase().contains(qf.as_str()));
                         if !w.app_name.to_lowercase().contains(qf.as_str())
                             && !w.window_title.to_lowercase().contains(qf.as_str())
+                            && !url_matches
                         {
                             return false;
                         }
@@ -2424,12 +2860,191 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .map(|w| lean_visible_window_json(&w))
                 .collect();
 
+            let mut payload = serde_json::Map::new();
+            payload.insert("count".into(), json!(filtered.len()));
+            payload.insert("windows".into(), json!(filtered));
+
+            if include_browser_tabs {
+                let tab_cb = state.on_list_browser_tabs.clone();
+                let tabs = tokio::task::spawn_blocking(move || tab_cb(&running_apps))
+                    .await
+                    .unwrap_or_default();
+                let filtered_tabs: Vec<shared_types::BrowserTabInfo> = tabs
+                    .into_iter()
+                    .filter(|t| {
+                        if let Some(ref af) = app_filter {
+                            if !t.app_name.to_lowercase().contains(af.as_str()) {
+                                return false;
+                            }
+                        }
+                        if let Some(ref qf) = query_filter {
+                            if !t.app_name.to_lowercase().contains(qf.as_str())
+                                && !t.title.to_lowercase().contains(qf.as_str())
+                                && !t.url.to_lowercase().contains(qf.as_str())
+                            {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .take(40)
+                    .collect();
+                payload.insert("browserTabs".into(), json!(filtered_tabs));
+            }
+
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&Value::Object(payload)).unwrap_or_default() }]
+            }))
+        }
+        "list_browser_tabs" => {
+            let app_filter = parse_optional_lower_filter(&args, "appName");
+            let query_filter = parse_optional_lower_filter(&args, "query");
+            let localhost_only = args
+                .get("localhostOnly")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(40)
+                .clamp(1, 100) as usize;
+
+            let running_apps = fetch_visible_windows_cached(state, false)
+                .await
+                .map(|wins| unique_running_app_names(&wins))
+                .unwrap_or_default();
+            let tab_cb = state.on_list_browser_tabs.clone();
+            let tabs = tokio::task::spawn_blocking(move || tab_cb(&running_apps))
+                .await
+                .map_err(|e| json!({ "code": -32603, "message": format!("list_browser_tabs join error: {e}") }))?;
+
+            let filtered: Vec<shared_types::BrowserTabInfo> = tabs
+                .into_iter()
+                .filter(|t| {
+                    if localhost_only && !crate::browser_diag::is_loopback_http_url(&t.url) {
+                        return false;
+                    }
+                    if let Some(ref af) = app_filter {
+                        if !t.app_name.to_lowercase().contains(af.as_str()) {
+                            return false;
+                        }
+                    }
+                    if let Some(ref qf) = query_filter {
+                        if !t.app_name.to_lowercase().contains(qf.as_str())
+                            && !t.title.to_lowercase().contains(qf.as_str())
+                            && !t.url.to_lowercase().contains(qf.as_str())
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .take(limit)
+                .collect();
+
             let payload = json!({
                 "count": filtered.len(),
-                "windows": filtered,
+                "tabs": filtered,
             });
             Ok(json!({
                 "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }]
+            }))
+        }
+        "get_browser_diagnostics" => {
+            let explicit_url = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let resolved_url = if let Some(u) = explicit_url {
+                u
+            } else {
+                let running_apps = fetch_visible_windows_cached(state, false)
+                    .await
+                    .map(|wins| unique_running_app_names(&wins))
+                    .unwrap_or_default();
+                let tab_cb = state.on_list_browser_tabs.clone();
+                let tabs = tokio::task::spawn_blocking(move || tab_cb(&running_apps))
+                    .await
+                    .unwrap_or_default();
+                let from_tabs = tabs
+                    .iter()
+                    .find(|t| t.is_active && crate::browser_diag::is_loopback_http_url(&t.url))
+                    .or_else(|| {
+                        tabs.iter()
+                            .find(|t| crate::browser_diag::is_loopback_http_url(&t.url))
+                    })
+                    .map(|t| t.url.clone());
+
+                from_tabs
+                    .or_else(|| {
+                        state
+                            .store
+                            .latest_snapshot()
+                            .and_then(|s| s.window.url)
+                            .filter(|u| crate::browser_diag::is_loopback_http_url(u))
+                    })
+                    .ok_or_else(|| {
+                        json!({
+                            "code": -32602,
+                            "message": "No open localhost browser tab found; pass an explicit localhost `url` (e.g. 'http://127.0.0.1:4173/')"
+                        })
+                    })?
+            };
+
+            if !crate::browser_diag::is_loopback_http_url(&resolved_url) {
+                return Err(json!({
+                    "code": -32602,
+                    "message": "get_browser_diagnostics only permits localhost/loopback http(s) URLs (127.0.0.1, localhost, [::1])"
+                }));
+            }
+
+            let color_scheme = match args
+                .get("colorScheme")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("dark") => "dark",
+                Some("light") => "light",
+                _ => {
+                    if perception::detect_system_appearance() == "dark" {
+                        "dark"
+                    } else {
+                        "light"
+                    }
+                }
+            };
+            let viewport_width = args
+                .get("viewportWidth")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1440)
+                .clamp(320, 3840) as u32;
+            let viewport_height = args
+                .get("viewportHeight")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(900)
+                .clamp(320, 2160) as u32;
+            let cdp_port = args
+                .get("cdpPort")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p >= 1024);
+
+            let report = crate::browser_diag::run_localhost_browser_diagnostics(
+                &resolved_url,
+                color_scheme,
+                viewport_width,
+                viewport_height,
+                cdp_port,
+            )
+            .await
+            .map_err(|msg| json!({ "code": -32602, "message": msg }))?;
+
+            Ok(json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&report).unwrap_or_default() }]
             }))
         }
         "capture_screen" => {
@@ -2441,6 +3056,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .get("runOcr")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(!include_image);
+            let image_opts = parse_image_opts_or_err(&args)?;
             let selector = WindowCaptureSelector {
                 window_id: args
                     .get("windowId")
@@ -2469,19 +3085,49 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                     .map_err(|e| json!({ "code": -32603, "message": format!("targeted capture join error: {e}") }))?
                     .map_err(|e| json!({ "code": -32603, "message": format!("targeted capture failed: {e}") }))?;
 
-                let meta = lean_targeted_capture_json(&result, DEFAULT_MCP_MAX_TEXT_CHARS);
+                let mut meta = lean_targeted_capture_json(&result, DEFAULT_MCP_MAX_TEXT_CHARS);
+                let mut appearance = perception::detect_system_appearance();
+                let mut image_block = None;
+                if !result.redacted {
+                    if let Some(f) = frame {
+                        if include_image {
+                            let encoded = tokio::task::spawn_blocking(move || {
+                                encode_processed_mcp_image(&f.bytes, &f.mime_type, &image_opts)
+                            })
+                            .await
+                            .map_err(|e| json!({ "code": -32603, "message": format!("image processing join error: {e}") }))?;
+                            appearance = encoded.appearance;
+                            if let Some(obj) = meta.as_object_mut() {
+                                if encoded.width > 0 && encoded.height > 0 {
+                                    obj.insert("screenshotWidth".into(), json!(encoded.width));
+                                    obj.insert("screenshotHeight".into(), json!(encoded.height));
+                                }
+                                obj.insert("screenshotMime".into(), json!(encoded.mime_type));
+                                if encoded.cropped {
+                                    obj.insert("cropped".into(), json!(true));
+                                }
+                            }
+                            image_block = Some(json!({
+                                "type": "image",
+                                "data": encoded.base64,
+                                "mimeType": encoded.mime_type
+                            }));
+                        } else if let Some(det) =
+                            crate::image_ops::detect_image_bytes_appearance(&f.bytes)
+                        {
+                            appearance = det;
+                        }
+                    }
+                }
+                if let Some(obj) = meta.as_object_mut() {
+                    obj.insert("appearance".into(), json!(appearance));
+                }
                 let mut content = vec![json!({
                     "type": "text",
                     "text": serde_json::to_string(&meta).unwrap_or_default()
                 })];
-                if include_image && !result.redacted {
-                    if let Some(f) = frame {
-                        content.push(json!({
-                            "type": "image",
-                            "data": f.to_base64(),
-                            "mimeType": f.mime_type
-                        }));
-                    }
+                if let Some(img) = image_block {
+                    content.push(img);
                 }
                 return Ok(json!({ "content": content }));
             }
@@ -2501,19 +3147,49 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             };
 
             let (snapshot, frame) = capture_res;
-            let meta = lean_snapshot_json(&snapshot, DEFAULT_MCP_MAX_TEXT_CHARS);
+            let mut meta = lean_snapshot_json(&snapshot, DEFAULT_MCP_MAX_TEXT_CHARS);
+            let mut appearance = perception::detect_system_appearance();
+            let mut image_block = None;
+            if !snapshot.redacted {
+                if let Some(f) = frame {
+                    if include_image {
+                        let encoded = tokio::task::spawn_blocking(move || {
+                            encode_processed_mcp_image(&f.bytes, &f.mime_type, &image_opts)
+                        })
+                        .await
+                        .map_err(|e| json!({ "code": -32603, "message": format!("image processing join error: {e}") }))?;
+                        appearance = encoded.appearance;
+                        if let Some(obj) = meta.as_object_mut() {
+                            if encoded.width > 0 && encoded.height > 0 {
+                                obj.insert("screenshotWidth".into(), json!(encoded.width));
+                                obj.insert("screenshotHeight".into(), json!(encoded.height));
+                            }
+                            obj.insert("screenshotMime".into(), json!(encoded.mime_type));
+                            if encoded.cropped {
+                                obj.insert("cropped".into(), json!(true));
+                            }
+                        }
+                        image_block = Some(json!({
+                            "type": "image",
+                            "data": encoded.base64,
+                            "mimeType": encoded.mime_type
+                        }));
+                    } else if let Some(det) =
+                        crate::image_ops::detect_image_bytes_appearance(&f.bytes)
+                    {
+                        appearance = det;
+                    }
+                }
+            }
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert("appearance".into(), json!(appearance));
+            }
             let mut content = vec![json!({
                 "type": "text",
                 "text": serde_json::to_string(&meta).unwrap_or_default()
             })];
-            if include_image && !snapshot.redacted {
-                if let Some(f) = frame {
-                    content.push(json!({
-                        "type": "image",
-                        "data": f.to_base64(),
-                        "mimeType": f.mime_type
-                    }));
-                }
+            if let Some(img) = image_block {
+                content.push(img);
             }
             Ok(json!({ "content": content }))
         }
@@ -2896,6 +3572,9 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .get("appName")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let title_contains = parse_optional_lower_filter(&args, "titleContains");
+            let url_contains = parse_optional_lower_filter(&args, "urlContains");
+            let dedupe_by_page = parse_dedupe_by_page(&args);
             let only_with_changes = args
                 .get("onlyWithChanges")
                 .and_then(|v| v.as_bool())
@@ -2904,6 +3583,12 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .get("contactSheet")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let include_top_images = args
+                .get("includeTopImages")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .min(4) as usize;
+            let image_opts = parse_image_opts_or_err(&args)?;
             let default_limit = if contact_sheet { 9 } else { 12 };
             let limit = args
                 .get("limit")
@@ -2915,125 +3600,258 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             let now_ms = now.timestamp_millis();
             let start_ms = now_ms.saturating_sub((far_secs as i64).saturating_mul(1000));
             let end_ms = now_ms.saturating_sub((near_secs as i64).saturating_mul(1000));
+            let fetch_limit =
+                if dedupe_by_page || title_contains.is_some() || url_contains.is_some() {
+                    limit.saturating_mul(6).clamp(limit, 180)
+                } else {
+                    limit
+                };
 
             let store = state.store.clone();
             let app_filter = app_name.clone();
-            let (summaries, sheet_jpeg, source_tier) = tokio::task::spawn_blocking(move || {
-                let hot = store.query_hot_moments(
-                    start_ms,
-                    end_ms,
-                    app_filter.as_deref(),
-                    only_with_changes,
-                    limit,
-                );
-                if !hot.is_empty() {
-                    let summaries: Vec<context_engine::HotUiMomentSummary> = hot
-                        .iter()
-                        .enumerate()
-                        .map(|(i, m)| m.to_summary(now, if contact_sheet { Some(i + 1) } else { None }))
-                        .collect();
-                    let sheet = if contact_sheet {
-                        let pairs: Vec<(usize, &[u8])> = hot
+            let (summaries, sheet_jpeg, top_images, source_tier) =
+                tokio::task::spawn_blocking(move || {
+                    let hot_raw = store.query_hot_moments(
+                        start_ms,
+                        end_ms,
+                        app_filter.as_deref(),
+                        only_with_changes,
+                        fetch_limit,
+                    );
+                    if !hot_raw.is_empty() {
+                        let filtered: Vec<_> = hot_raw
+                            .into_iter()
+                            .filter(|m| {
+                                matches_title_and_url_filters(
+                                    &m.window_title,
+                                    m.url.as_deref(),
+                                    title_contains.as_deref(),
+                                    url_contains.as_deref(),
+                                )
+                            })
+                            .collect();
+                        let selected: Vec<_> = if dedupe_by_page {
+                            let mut seen = std::collections::HashSet::new();
+                            let mut rev_kept = Vec::with_capacity(limit);
+                            for m in filtered.into_iter().rev() {
+                                let key = page_dedupe_key(
+                                    &m.app_name,
+                                    m.url.as_deref(),
+                                    &m.window_title,
+                                );
+                                if seen.insert(key) {
+                                    rev_kept.push(m);
+                                    if rev_kept.len() >= limit {
+                                        break;
+                                    }
+                                }
+                            }
+                            rev_kept.reverse();
+                            rev_kept
+                        } else if filtered.len() > limit {
+                            filtered[filtered.len() - limit..].to_vec()
+                        } else {
+                            filtered
+                        };
+
+                        let summaries: Vec<context_engine::HotUiMomentSummary> = selected
                             .iter()
                             .enumerate()
-                            .map(|(i, m)| (i + 1, m.image_bytes.as_slice()))
+                            .map(|(i, m)| {
+                                m.to_summary(now, if contact_sheet { Some(i + 1) } else { None })
+                            })
                             .collect();
-                        crate::contact_sheet::build_contact_sheet_jpeg(&pairs).ok()
-                    } else {
-                        None
-                    };
-                    return (summaries, sheet, "hot_ram_ring");
-                }
-
-                // Graceful fallback to recent Tier-2 snapshots in SQLite when hot RAM ring has none.
-                let snaps = store.get_snapshots_in_range(start_ms, end_ms, limit.saturating_mul(2));
-                let app_lc = app_filter
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_ascii_lowercase());
-                let filtered: Vec<_> = snaps
-                    .into_iter()
-                    .filter(|s| !s.redacted)
-                    .filter(|s| {
-                        app_lc.as_ref().is_none_or(|af| {
-                            s.window.app_name.to_ascii_lowercase().contains(af)
-                                || s.window.window_title.to_ascii_lowercase().contains(af)
-                        })
-                    })
-                    .take(limit)
-                    .collect();
-
-                let mut prev_text = String::new();
-                let mut summaries = Vec::with_capacity(filtered.len());
-                let mut disk_frames: Vec<(usize, Vec<u8>)> = Vec::new();
-                for s in &filtered {
-                    let added_text = if prev_text.is_empty() {
-                        String::new()
-                    } else {
-                        context_engine::compute_added_lines(&prev_text, &s.combined_text, 600)
-                    };
-                    let had_prev = !prev_text.is_empty();
-                    prev_text = s.combined_text.clone();
-                    if only_with_changes && had_prev && added_text.trim().is_empty() {
-                        continue;
+                        let sheet = if contact_sheet && !selected.is_empty() {
+                            let pairs: Vec<(usize, &[u8])> = selected
+                                .iter()
+                                .enumerate()
+                                .map(|(i, m)| (i + 1, m.image_bytes.as_slice()))
+                                .collect();
+                            crate::contact_sheet::build_contact_sheet_jpeg(&pairs).ok()
+                        } else {
+                            None
+                        };
+                        let mut top_imgs: Vec<(String, EncodedMcpImage)> = Vec::new();
+                        if include_top_images > 0 {
+                            for m in selected.iter().rev() {
+                                if m.image_bytes.is_empty() {
+                                    continue;
+                                }
+                                let enc = encode_processed_mcp_image(
+                                    &m.image_bytes,
+                                    &m.image_mime,
+                                    &image_opts,
+                                );
+                                top_imgs.push((m.id.clone(), enc));
+                                if top_imgs.len() >= include_top_images {
+                                    break;
+                                }
+                            }
+                            top_imgs.reverse();
+                        }
+                        return (summaries, sheet, top_imgs, "hot_ram_ring");
                     }
-                    let slot_idx = summaries.len() + 1;
-                    let seconds_ago = now
-                        .signed_duration_since(s.timestamp)
-                        .num_seconds()
-                        .max(0);
-                    let mut has_image = false;
-                    if contact_sheet {
-                        if let Some(ref p) = s.screenshot_path {
-                            if let Some(safe) = resolve_allowed_snapshot_frame_path(p, &store) {
-                                if let Ok(bytes) = std::fs::read(&safe) {
-                                    has_image = !bytes.is_empty();
-                                    disk_frames.push((slot_idx, bytes));
+
+                    // Graceful fallback to recent Tier-2 snapshots in SQLite when hot RAM ring has none.
+                    let snaps = store.get_snapshots_in_range(
+                        start_ms,
+                        end_ms,
+                        fetch_limit.saturating_mul(2),
+                    );
+                    let app_lc = app_filter
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase());
+                    let matching: Vec<_> = snaps
+                        .into_iter()
+                        .filter(|s| !s.redacted)
+                        .filter(|s| {
+                            app_lc.as_ref().is_none_or(|af| {
+                                s.window.app_name.to_ascii_lowercase().contains(af)
+                                    || s.window.window_title.to_ascii_lowercase().contains(af)
+                            })
+                        })
+                        .filter(|s| {
+                            matches_title_and_url_filters(
+                                &s.window.window_title,
+                                s.window.url.as_deref(),
+                                title_contains.as_deref(),
+                                url_contains.as_deref(),
+                            )
+                        })
+                        .collect();
+
+                    let selected: Vec<_> = if dedupe_by_page {
+                        let mut seen = std::collections::HashSet::new();
+                        let mut rev_kept = Vec::with_capacity(limit);
+                        for s in matching.into_iter().rev() {
+                            let key = page_dedupe_key(
+                                &s.window.app_name,
+                                s.window.url.as_deref(),
+                                &s.window.window_title,
+                            );
+                            if seen.insert(key) {
+                                rev_kept.push(s);
+                                if rev_kept.len() >= limit {
+                                    break;
                                 }
                             }
                         }
+                        rev_kept.reverse();
+                        rev_kept
+                    } else if matching.len() > limit {
+                        matching[matching.len() - limit..].to_vec()
                     } else {
-                        has_image = s.screenshot_path.is_some();
-                    }
-                    summaries.push(context_engine::HotUiMomentSummary {
-                        slot: if contact_sheet { Some(slot_idx) } else { None },
-                        id: s.id.to_string(),
-                        timestamp: s.timestamp,
-                        seconds_ago,
-                        trigger: "snapshot".to_string(),
-                        trigger_label: None,
-                        app_name: s.window.app_name.clone(),
-                        window_title: s.window.window_title.clone(),
-                        url: s.window.url.clone(),
-                        context_label: s.window.context_label.clone(),
-                        added_text,
-                        excerpt: context_engine::clean_screen_excerpt(&s.combined_text, 220),
-                        width: s.screenshot_width.unwrap_or(0),
-                        height: s.screenshot_height.unwrap_or(0),
-                        has_image,
-                    });
-                }
-                let sheet = if contact_sheet && !disk_frames.is_empty() {
-                    let refs: Vec<(usize, &[u8])> = disk_frames
-                        .iter()
-                        .map(|(slot, b)| (*slot, b.as_slice()))
-                        .collect();
-                    crate::contact_sheet::build_contact_sheet_jpeg(&refs).ok()
-                } else {
-                    None
-                };
-                (summaries, sheet, "sqlite_snapshots")
-            })
-            .await
-            .map_err(|e| json!({ "code": -32603, "message": format!("get_recent_moments join error: {e}") }))?;
+                        matching
+                    };
 
-            let payload = json!({
+                    let mut prev_text = String::new();
+                    let mut summaries = Vec::with_capacity(selected.len());
+                    let mut disk_frames: Vec<(usize, Vec<u8>)> = Vec::new();
+                    let mut kept_snaps = Vec::with_capacity(selected.len());
+                    for s in &selected {
+                        let added_text = if prev_text.is_empty() {
+                            String::new()
+                        } else {
+                            context_engine::compute_added_lines(&prev_text, &s.combined_text, 600)
+                        };
+                        let had_prev = !prev_text.is_empty();
+                        prev_text = s.combined_text.clone();
+                        if only_with_changes && had_prev && added_text.trim().is_empty() {
+                            continue;
+                        }
+                        let slot_idx = summaries.len() + 1;
+                        let seconds_ago = now
+                            .signed_duration_since(s.timestamp)
+                            .num_seconds()
+                            .max(0);
+                        let mut has_image = false;
+                        if contact_sheet {
+                            if let Some(ref p) = s.screenshot_path {
+                                if let Some(safe) = resolve_allowed_snapshot_frame_path(p, &store) {
+                                    if let Ok(bytes) = std::fs::read(&safe) {
+                                        has_image = !bytes.is_empty();
+                                        disk_frames.push((slot_idx, bytes));
+                                    }
+                                }
+                            }
+                        } else {
+                            has_image = s.screenshot_path.is_some();
+                        }
+                        kept_snaps.push(s);
+                        summaries.push(context_engine::HotUiMomentSummary {
+                            slot: if contact_sheet { Some(slot_idx) } else { None },
+                            id: s.id.to_string(),
+                            timestamp: s.timestamp,
+                            seconds_ago,
+                            trigger: "snapshot".to_string(),
+                            trigger_label: None,
+                            app_name: s.window.app_name.clone(),
+                            window_title: s.window.window_title.clone(),
+                            url: s.window.url.clone(),
+                            context_label: s.window.context_label.clone(),
+                            added_text,
+                            excerpt: context_engine::clean_screen_excerpt(&s.combined_text, 220),
+                            width: s.screenshot_width.unwrap_or(0),
+                            height: s.screenshot_height.unwrap_or(0),
+                            has_image,
+                        });
+                    }
+                    let sheet = if contact_sheet && !disk_frames.is_empty() {
+                        let refs: Vec<(usize, &[u8])> = disk_frames
+                            .iter()
+                            .map(|(slot, b)| (*slot, b.as_slice()))
+                            .collect();
+                        crate::contact_sheet::build_contact_sheet_jpeg(&refs).ok()
+                    } else {
+                        None
+                    };
+                    let mut top_imgs: Vec<(String, EncodedMcpImage)> = Vec::new();
+                    if include_top_images > 0 {
+                        for s in kept_snaps.into_iter().rev() {
+                            if let Some(ref p) = s.screenshot_path {
+                                if let Some(safe) = resolve_allowed_snapshot_frame_path(p, &store) {
+                                    if let Ok(bytes) = std::fs::read(&safe) {
+                                        if !bytes.is_empty() {
+                                            let orig_mime = s
+                                                .screenshot_mime
+                                                .as_deref()
+                                                .unwrap_or("image/jpeg");
+                                            let enc = encode_processed_mcp_image(
+                                                &bytes,
+                                                orig_mime,
+                                                &image_opts,
+                                            );
+                                            top_imgs.push((s.id.to_string(), enc));
+                                            if top_imgs.len() >= include_top_images {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        top_imgs.reverse();
+                    }
+                    (summaries, sheet, top_imgs, "sqlite_snapshots")
+                })
+                .await
+                .map_err(|e| json!({ "code": -32603, "message": format!("get_recent_moments join error: {e}") }))?;
+
+            let included_ids: Vec<&str> = top_images.iter().map(|(id, _)| id.as_str()).collect();
+            let mut payload = json!({
                 "source": source_tier,
                 "windowSecondsAgo": { "start": near_secs, "end": far_secs },
+                "dedupeBy": if dedupe_by_page { "page" } else { "none" },
                 "contactSheetAttached": sheet_jpeg.is_some(),
                 "moments": summaries,
             });
+            if !included_ids.is_empty() {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("includedImageMomentIds".into(), json!(included_ids));
+                }
+            }
             let mut content = vec![json!({
                 "type": "text",
                 "text": serde_json::to_string(&payload).unwrap_or_default()
@@ -3045,6 +3863,13 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                     "type": "image",
                     "data": b64,
                     "mimeType": "image/jpeg"
+                }));
+            }
+            for (_, enc) in top_images {
+                content.push(json!({
+                    "type": "image",
+                    "data": enc.base64,
+                    "mimeType": enc.mime_type
                 }));
             }
             Ok(json!({ "content": content }))
@@ -3072,6 +3897,9 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .get("domain")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let title_contains = parse_optional_lower_filter(&args, "titleContains");
+            let url_contains = parse_optional_lower_filter(&args, "urlContains");
+            let dedupe_by_page = parse_dedupe_by_page(&args);
             let include_voice_events = args
                 .get("includeVoiceEvents")
                 .and_then(|v| v.as_bool())
@@ -3081,20 +3909,84 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .and_then(|v| v.as_u64())
                 .unwrap_or(40)
                 .clamp(1, 200) as usize;
+            let fetch_limit =
+                if dedupe_by_page || title_contains.is_some() || url_contains.is_some() {
+                    limit.saturating_mul(6).clamp(limit, 600)
+                } else {
+                    limit
+                };
             let store = state.store.clone();
             let app_filter_voice = app_name.clone();
-            let items = tokio::task::spawn_blocking(move || {
+            let raw_items = tokio::task::spawn_blocking(move || {
                 store.get_timeline_filtered(
                     since_minutes,
                     start_ms,
                     end_ms,
                     app_name.as_deref(),
                     domain.as_deref(),
-                    limit,
+                    fetch_limit,
                 )
             })
             .await
             .map_err(|e| json!({ "code": -32603, "message": format!("get_timeline join error: {e}") }))?;
+
+            let has_screen_filter = title_contains.is_some() || url_contains.is_some();
+            let filtered_items: Vec<shared_types::TimelineItem> = raw_items
+                .into_iter()
+                .filter(|item| match item {
+                    shared_types::TimelineItem::Screen {
+                        window_title, url, ..
+                    } => matches_title_and_url_filters(
+                        window_title,
+                        url.as_deref(),
+                        title_contains.as_deref(),
+                        url_contains.as_deref(),
+                    ),
+                    shared_types::TimelineItem::Transcript { .. } => !has_screen_filter,
+                })
+                .collect();
+
+            let mut items: Vec<shared_types::TimelineItem> = if dedupe_by_page {
+                let mut deduped: Vec<shared_types::TimelineItem> =
+                    Vec::with_capacity(filtered_items.len());
+                let mut last_screen_key: Option<String> = None;
+                for item in filtered_items {
+                    match &item {
+                        shared_types::TimelineItem::Screen {
+                            app_name,
+                            window_title,
+                            url,
+                            ..
+                        } => {
+                            let key = page_dedupe_key(app_name, url.as_deref(), window_title);
+                            if last_screen_key.as_deref() == Some(key.as_str()) {
+                                // Replace previous screen item in the same consecutive page run with the newest settled frame.
+                                if let Some(prev_idx) = deduped
+                                    .iter()
+                                    .rposition(|it| matches!(it, shared_types::TimelineItem::Screen { .. }))
+                                {
+                                    deduped[prev_idx] = item;
+                                } else {
+                                    deduped.push(item);
+                                }
+                            } else {
+                                last_screen_key = Some(key);
+                                deduped.push(item);
+                            }
+                        }
+                        shared_types::TimelineItem::Transcript { .. } => {
+                            deduped.push(item);
+                        }
+                    }
+                }
+                deduped
+            } else {
+                filtered_items
+            };
+            if items.len() > limit {
+                let start = items.len() - limit;
+                items.drain(0..start);
+            }
 
             if !include_voice_events {
                 return Ok(json!({
@@ -3198,79 +4090,90 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             }))
         }
         "get_snapshot_frame" => {
+            let include_image = args
+                .get("includeImage")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let image_opts = parse_image_opts_or_err(&args)?;
+
+            let batch_ids: Option<Vec<String>> = args
+                .get("snapshotIds")
+                .or_else(|| args.get("momentIds"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    let mut out = Vec::new();
+                    for item in arr {
+                        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if !out.iter().any(|existing| existing == s) {
+                                out.push(s.to_string());
+                            }
+                        }
+                    }
+                    out
+                });
+
+            if let Some(ids) = batch_ids {
+                if ids.is_empty() || ids.len() > 4 {
+                    return Err(json!({
+                        "code": -32602,
+                        "message": "snapshotIds/momentIds must contain between 1 and 4 non-empty IDs"
+                    }));
+                }
+                let mut frames = Vec::with_capacity(ids.len());
+                let mut missing = Vec::new();
+                let mut image_blocks = Vec::new();
+                for id in ids {
+                    match resolve_single_snapshot_frame_for_mcp(state, &id, include_image, image_opts)
+                        .await
+                    {
+                        Ok((meta, img)) => {
+                            frames.push(meta);
+                            if let Some(block) = img {
+                                image_blocks.push(block);
+                            }
+                        }
+                        Err(reason) => {
+                            missing.push(json!({ "id": id, "reason": reason }));
+                        }
+                    }
+                }
+                let mut payload = json!({
+                    "count": frames.len(),
+                    "frames": frames,
+                });
+                if !missing.is_empty() {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("missing".into(), json!(missing));
+                    }
+                }
+                let mut content = vec![json!({
+                    "type": "text",
+                    "text": serde_json::to_string(&payload).unwrap_or_default()
+                })];
+                content.extend(image_blocks);
+                return Ok(json!({ "content": content }));
+            }
+
             let snapshot_id = args
                 .get("snapshotId")
                 .or_else(|| args.get("momentId"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| json!({ "code": -32602, "message": "missing snapshotId" }))?
+                .ok_or_else(|| json!({ "code": -32602, "message": "missing snapshotId or snapshotIds" }))?
                 .to_string();
-            let include_image = args
-                .get("includeImage")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
 
-            // Check Tier-1 in-RAM Hot UI Moment ring first for zero-disk-I/O full-res lookup
-            // (including sub-2s click/toast burst frames).
-            if let Some(moment) = state.store.get_hot_moment_by_id(&snapshot_id) {
-                let summary = moment.to_summary(Utc::now(), None);
-                let mut content = vec![json!({
-                    "type": "text",
-                    "text": serde_json::to_string(&summary).unwrap_or_default()
-                })];
-                if include_image && !moment.image_bytes.is_empty() {
-                    use base64::Engine;
-                    let b64 = base64::engine::general_purpose::STANDARD
-                        .encode(moment.image_bytes.as_slice());
-                    content.push(json!({
-                        "type": "image",
-                        "data": b64,
-                        "mimeType": moment.image_mime
-                    }));
-                }
-                return Ok(json!({ "content": content }));
-            }
+            let (meta, img_block) =
+                resolve_single_snapshot_frame_for_mcp(state, &snapshot_id, include_image, image_opts)
+                    .await
+                    .map_err(|msg| json!({ "code": -32602, "message": msg }))?;
 
-            let store = state.store.clone();
-            let sid_lookup = snapshot_id.clone();
-            let snap = tokio::task::spawn_blocking(move || store.get_snapshot_by_id(&sid_lookup))
-                .await
-                .map_err(|e| json!({ "code": -32603, "message": format!("get_snapshot_frame join error: {e}") }))?
-                .ok_or_else(|| json!({ "code": -32602, "message": format!("snapshot not found: {snapshot_id}") }))?;
-            if snap.redacted {
-                return Err(json!({ "code": -32602, "message": "snapshot was redacted by PrivacyGuard" }));
-            }
-            let meta = lean_snapshot_json(&snap, DEFAULT_MCP_MAX_TEXT_CHARS);
             let mut content = vec![json!({
                 "type": "text",
                 "text": serde_json::to_string(&meta).unwrap_or_default()
             })];
-            if include_image {
-                if let Some(path) = snap.screenshot_path.clone() {
-                    let store = state.store.clone();
-                    let safe_path = tokio::task::spawn_blocking(move || {
-                        resolve_allowed_snapshot_frame_path(&path, &store)
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    if let Some(safe_path) = safe_path {
-                        if let Ok(bytes) = tokio::fs::read(&safe_path).await {
-                            use base64::Engine;
-                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                            let mime = snap
-                                .screenshot_mime
-                                .clone()
-                                .unwrap_or_else(|| "image/jpeg".to_string());
-                            content.push(json!({
-                                "type": "image",
-                                "data": b64,
-                                "mimeType": mime
-                            }));
-                        }
-                    }
-                }
+            if let Some(block) = img_block {
+                content.push(block);
             }
             Ok(json!({ "content": content }))
         }
@@ -3283,8 +4186,14 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             })
             .await
             .map_err(|e| json!({ "code": -32603, "message": format!("get_dashcam_status join error: {e}") }))?;
+            let mut val = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("serverVersion".into(), json!(env!("CARGO_PKG_VERSION")));
+                obj.insert("gitHead".into(), json!(state.git_head));
+                obj.insert("toolCount".into(), json!(mcp_registered_tool_names().len()));
+            }
             Ok(json!({
-                "content": [{ "type": "text", "text": serde_json::to_string(&status).unwrap_or_default() }]
+                "content": [{ "type": "text", "text": serde_json::to_string(&val).unwrap_or_default() }]
             }))
         }
         "get_runtime_status" => {
@@ -3931,7 +4840,7 @@ mod tests {
                 .pointer("/result/tools")
                 .and_then(|v| v.as_array())
                 .map(|a| a.len()),
-            Some(26)
+            Some(28)
         );
 
         let res_read: Value = client
@@ -5521,5 +6430,433 @@ mod tests {
         assert!(state.resolve_attention_item("orca:test"));
         assert!(!state.resolve_attention_item("orca:missing"));
         assert_eq!(resolve_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn mcp_v2_improvements_dedupe_batch_crop_tabs_diag_and_sync() {
+        let store = Arc::new(ContextStore::default());
+        let cards = Arc::new(RwLock::new(Vec::new()));
+        let (events_tx, _) = broadcast::channel(16);
+
+        let make_jpeg = |w: u32, h: u32, r: u8, g: u8, b: u8| -> Vec<u8> {
+            let img = image::RgbImage::from_pixel(w, h, image::Rgb([r, g, b]));
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::Cursor::new(&mut out), 85)
+                .encode(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)
+                .unwrap();
+            out
+        };
+
+        let dark_bytes = make_jpeg(600, 400, 20, 22, 26);
+        let light_bytes = make_jpeg(600, 400, 245, 246, 248);
+
+        // Two bursts on the same docs page (different hash fragment) + one distinct page.
+        let now = Utc::now();
+        store.push_hot_moment(context_engine::HotUiMoment {
+            id: "m-docs-old".into(),
+            timestamp: now - chrono::Duration::seconds(50),
+            trigger: "scroll".into(),
+            trigger_label: None,
+            app_name: "Google Chrome".into(),
+            window_title: "Recipes | Docs".into(),
+            url: Some("http://127.0.0.1:4173/guide/recipes/#top".into()),
+            context_label: None,
+            added_text: "old scroll".into(),
+            excerpt: "Recipes old".into(),
+            image_hash: Some(1),
+            image_mime: "image/jpeg".into(),
+            width: 600,
+            height: 400,
+            image_bytes: Arc::new(dark_bytes.clone()),
+        });
+        store.push_hot_moment(context_engine::HotUiMoment {
+            id: "m-docs-new".into(),
+            timestamp: now - chrono::Duration::seconds(30),
+            trigger: "click".into(),
+            trigger_label: None,
+            app_name: "Google Chrome".into(),
+            window_title: "Recipes | Docs".into(),
+            url: Some("http://127.0.0.1:4173/guide/recipes/#table".into()),
+            context_label: None,
+            added_text: "settled table".into(),
+            excerpt: "Recipes settled".into(),
+            image_hash: Some(2),
+            image_mime: "image/jpeg".into(),
+            width: 600,
+            height: 400,
+            image_bytes: Arc::new(dark_bytes.clone()),
+        });
+        store.push_hot_moment(context_engine::HotUiMoment {
+            id: "m-settings".into(),
+            timestamp: now - chrono::Duration::seconds(10),
+            trigger: "app_switch".into(),
+            trigger_label: None,
+            app_name: "Google Chrome".into(),
+            window_title: "Settings | Docs".into(),
+            url: Some("http://127.0.0.1:4173/guide/settings/".into()),
+            context_label: None,
+            added_text: "light theme".into(),
+            excerpt: "Settings light".into(),
+            image_hash: Some(3),
+            image_mime: "image/jpeg".into(),
+            width: 600,
+            height: 400,
+            image_bytes: Arc::new(light_bytes.clone()),
+        });
+
+        let make_snap = |title: &str, url: &str, ts: chrono::DateTime<Utc>| ContextSnapshot {
+            id: uuid::Uuid::new_v4(),
+            timestamp: ts,
+            window: shared_types::ActiveWindowInfo {
+                app_name: "Google Chrome".into(),
+                window_title: title.into(),
+                bundle_id: None,
+                pid: Some(123),
+                url: Some(url.into()),
+                context_label: None,
+                ..Default::default()
+            },
+            ax_text: None,
+            ocr_text: Some(title.into()),
+            combined_text: title.into(),
+            image_hash: None,
+            screenshot_path: None,
+            screenshot_thumb_base64: None,
+            screenshot_mime: None,
+            screenshot_width: None,
+            screenshot_height: None,
+            recent_transcripts: Vec::new(),
+            redacted: false,
+            redaction_reason: None,
+            watcher_summary: None,
+        };
+
+        // Also seed SQLite snapshots for `get_timeline(dedupeBy: "page")`.
+        for (title, url, offset_s) in [
+            ("Recipes | Docs", "http://127.0.0.1:4173/guide/recipes/", 60),
+            ("Recipes | Docs", "http://127.0.0.1:4173/guide/recipes/#sec", 40),
+            ("Settings | Docs", "http://127.0.0.1:4173/guide/settings/", 20),
+        ] {
+            let snap = make_snap(title, url, now - chrono::Duration::seconds(offset_s));
+            store.push_snapshot(snap);
+        }
+
+        let dark_for_cap = dark_bytes.clone();
+        let state = BusServerState::new(
+            "secret-token".into(),
+            store,
+            cards,
+            events_tx,
+            Some(Arc::new(move || {
+                let snap = make_snap(
+                    "Recipes | Docs",
+                    "http://127.0.0.1:4173/guide/recipes/",
+                    Utc::now(),
+                );
+                Ok((
+                    snap,
+                    Some(perception::CapturedFrame {
+                        bytes: dark_for_cap.clone(),
+                        mime_type: "image/jpeg".into(),
+                        width: 600,
+                        height: 400,
+                        thumb_base64: None,
+                        image_hash: 42,
+                        saved_path: None,
+                    }),
+                ))
+            })),
+        )
+        .with_git_head(Some("abc1234".into()))
+        .with_window_capture_callbacks(
+            Arc::new(|| {
+                Ok(vec![VisibleWindowInfo {
+                    window_id: 77,
+                    app_name: "Google Chrome".into(),
+                    window_title: "Recipes | Docs".into(),
+                    bundle_id: None,
+                    url: Some("http://127.0.0.1:4173/guide/recipes/".into()),
+                    pid: 123,
+                    x: 0,
+                    y: 0,
+                    width: 1440,
+                    height: 900,
+                    display_name: Some("Built-in".into()),
+                    is_primary_display: true,
+                    is_focused: false,
+                    is_private: false,
+                }])
+            }),
+            Arc::new(|_| anyhow::bail!("unused")),
+        )
+        .with_browser_tabs_callback(Arc::new(|_| {
+            vec![
+                shared_types::BrowserTabInfo {
+                    app_name: "Google Chrome".into(),
+                    window_index: 1,
+                    tab_index: 1,
+                    title: "Recipes | Docs".into(),
+                    url: "http://127.0.0.1:4173/guide/recipes/".into(),
+                    is_active: true,
+                    is_private: false,
+                },
+                shared_types::BrowserTabInfo {
+                    app_name: "Google Chrome".into(),
+                    window_index: 1,
+                    tab_index: 2,
+                    title: "Example External".into(),
+                    url: "https://example.com/docs".into(),
+                    is_active: false,
+                    is_private: false,
+                },
+            ]
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state);
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. initialize returns listChanged: true, gitHead, toolCount, and x-bugle-tools-hash header.
+        let init_http = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+            .send()
+            .await
+            .unwrap();
+        let tools_hash = init_http
+            .headers()
+            .get("x-bugle-tools-hash")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert_eq!(tools_hash, mcp_tools_fingerprint());
+        let init_body: serde_json::Value = init_http.json().await.unwrap();
+        assert_eq!(init_body["result"]["capabilities"]["tools"]["listChanged"], true);
+        assert_eq!(init_body["result"]["serverInfo"]["gitHead"], "abc1234");
+        assert_eq!(
+            init_body["result"]["serverInfo"]["toolCount"],
+            mcp_registered_tool_names().len()
+        );
+
+        // 2. get_dashcam_status includes serverVersion, gitHead, toolCount.
+        let dash_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "get_dashcam_status", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dash_body: serde_json::Value =
+            serde_json::from_str(dash_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(dash_body["gitHead"], "abc1234");
+        assert_eq!(dash_body["toolCount"], mcp_registered_tool_names().len());
+        assert!(dash_body["serverVersion"].as_str().is_some());
+
+        // 3. get_recent_moments with dedupeBy="page" + includeTopImages=2 + crop="content" + format="png".
+        let mom_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_recent_moments",
+                    "arguments": {
+                        "dedupeBy": "page",
+                        "urlContains": "127.0.0.1:4173",
+                        "includeTopImages": 2,
+                        "crop": "content",
+                        "format": "png"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mom_content = mom_resp["result"]["content"].as_array().unwrap();
+        assert_eq!(mom_content.len(), 3, "text + 2 attached top PNG images");
+        assert_eq!(mom_content[1]["mimeType"], "image/png");
+        assert_eq!(mom_content[2]["mimeType"], "image/png");
+        let mom_body: serde_json::Value =
+            serde_json::from_str(mom_content[0]["text"].as_str().unwrap()).unwrap();
+        let moments = mom_body["moments"].as_array().unwrap();
+        assert_eq!(moments.len(), 2, "two bursts on recipes should dedupe to newest");
+        assert_eq!(moments[0]["id"], "m-docs-new");
+        assert_eq!(moments[1]["id"], "m-settings");
+
+        // 4. get_timeline with dedupeBy="page" collapses consecutive same-page snapshots.
+        let tl_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_timeline",
+                    "arguments": { "dedupeBy": "page", "urlContains": "127.0.0.1:4173" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tl_body: serde_json::Value =
+            serde_json::from_str(tl_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(tl_body["items"].as_array().unwrap().len(), 2);
+
+        // 5. get_snapshot_frame batch snapshotIds returns frames + missing + processed PNGs + appearance.
+        let batch_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_snapshot_frame",
+                    "arguments": {
+                        "snapshotIds": ["m-docs-new", "m-settings", "does-not-exist"],
+                        "crop": "content",
+                        "maxWidth": 300,
+                        "format": "png"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let batch_content = batch_resp["result"]["content"].as_array().unwrap();
+        assert_eq!(batch_content.len(), 3, "text + 2 PNG blocks");
+        assert_eq!(batch_content[1]["mimeType"], "image/png");
+        let batch_body: serde_json::Value =
+            serde_json::from_str(batch_content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(batch_body["count"], 2);
+        assert_eq!(batch_body["frames"][0]["appearance"], "dark");
+        assert_eq!(batch_body["frames"][0]["cropped"], true);
+        assert_eq!(batch_body["frames"][0]["width"], 300);
+        assert_eq!(batch_body["frames"][1]["appearance"], "light");
+        assert_eq!(batch_body["missing"].as_array().unwrap().len(), 1);
+
+        // 6. list_browser_tabs (localhostOnly) & list_visible_windows(includeBrowserTabs).
+        let tabs_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "list_browser_tabs", "arguments": { "localhostOnly": true } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tabs_body: serde_json::Value =
+            serde_json::from_str(tabs_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(tabs_body["count"], 1);
+        assert_eq!(tabs_body["tabs"][0]["url"], "http://127.0.0.1:4173/guide/recipes/");
+
+        let wins_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_visible_windows",
+                    "arguments": { "includeBrowserTabs": true, "query": "4173" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let wins_body: serde_json::Value =
+            serde_json::from_str(wins_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(wins_body["count"], 1);
+        assert_eq!(wins_body["browserTabs"].as_array().unwrap().len(), 1);
+
+        // 7. get_browser_diagnostics strictly rejects non-loopback URLs.
+        let diag_err: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_browser_diagnostics",
+                    "arguments": { "url": "https://example.com/" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(diag_err["error"]["code"], -32602);
+
+        // 8. capture_screen honors crop/maxWidth/format and returns detected visual appearance.
+        let cap_resp: serde_json::Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "capture_screen",
+                    "arguments": { "crop": "content", "maxWidth": 400, "format": "png" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cap_content = cap_resp["result"]["content"].as_array().unwrap();
+        assert_eq!(cap_content[1]["mimeType"], "image/png");
+        let cap_body: serde_json::Value =
+            serde_json::from_str(cap_content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(cap_body["appearance"], "dark");
+        assert_eq!(cap_body["cropped"], true);
+        assert_eq!(cap_body["screenshotWidth"], 400);
+
+        handle.abort();
     }
 }

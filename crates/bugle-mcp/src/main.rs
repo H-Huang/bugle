@@ -45,6 +45,8 @@ async fn main() -> Result<()> {
 
     let mut token = load_mcp_token();
     let mut client_name: Option<String> = None;
+    let mut initialized = false;
+    let mut last_tools_hash: Option<String> = None;
 
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
@@ -79,7 +81,11 @@ async fn main() -> Result<()> {
             token = load_mcp_token();
         }
 
-        if parsed.get("method").and_then(Value::as_str) == Some("initialize") {
+        let method = parsed
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if method.as_deref() == Some("initialize") {
             if let Some(name) = parsed
                 .pointer("/params/clientInfo/name")
                 .and_then(Value::as_str)
@@ -121,6 +127,13 @@ async fn main() -> Result<()> {
                     continue;
                 }
                 let status = resp.status();
+                let resp_tools_hash = resp
+                    .headers()
+                    .get("x-bugle-tools-hash")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let text = resp.text().await.unwrap_or_default();
                 if !status.is_success() {
                     let err_resp = serde_json::json!({
@@ -149,6 +162,18 @@ async fn main() -> Result<()> {
                 };
                 if !out_line.is_empty() {
                     write_ndjson_line(&mut stdout, &out_line).await?;
+                }
+                if should_emit_tools_list_changed(
+                    method.as_deref(),
+                    &mut initialized,
+                    &mut last_tools_hash,
+                    resp_tools_hash.as_deref(),
+                ) {
+                    let notif = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/tools/list_changed"
+                    });
+                    write_ndjson_line(&mut stdout, &notif.to_string()).await?;
                 }
             }
             Err(err) => {
@@ -190,9 +215,97 @@ fn sanitize_mcp_client_header(raw: &str) -> Option<String> {
         .map(|_| cleaned)
 }
 
+/// Tracks the server's `x-bugle-tools-hash` header across requests so the stdio proxy
+/// emits `notifications/tools/list_changed` whenever Bugle restarts with an updated tool catalog.
+fn should_emit_tools_list_changed(
+    method: Option<&str>,
+    initialized: &mut bool,
+    last_tools_hash: &mut Option<String>,
+    observed_hash: Option<&str>,
+) -> bool {
+    let Some(hash) = observed_hash.map(str::trim).filter(|s| !s.is_empty()) else {
+        if method == Some("initialize") {
+            *initialized = true;
+        }
+        return false;
+    };
+    match method {
+        Some("initialize") => {
+            *initialized = true;
+            *last_tools_hash = Some(hash.to_string());
+            false
+        }
+        Some("tools/list") => {
+            *last_tools_hash = Some(hash.to_string());
+            false
+        }
+        _ => {
+            if !*initialized {
+                *last_tools_hash = Some(hash.to_string());
+                return false;
+            }
+            let changed = last_tools_hash
+                .as_deref()
+                .is_some_and(|prev| prev != hash);
+            *last_tools_hash = Some(hash.to_string());
+            changed
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools_list_changed_fires_only_when_hash_changes_after_initialize() {
+        let mut initialized = false;
+        let mut last_hash = None;
+
+        // Initial handshake records hash without emitting notification.
+        assert!(!should_emit_tools_list_changed(
+            Some("initialize"),
+            &mut initialized,
+            &mut last_hash,
+            Some("hash-v1")
+        ));
+        assert!(initialized);
+        assert_eq!(last_hash.as_deref(), Some("hash-v1"));
+
+        // Same hash on subsequent tool call -> no notification.
+        assert!(!should_emit_tools_list_changed(
+            Some("tools/call"),
+            &mut initialized,
+            &mut last_hash,
+            Some("hash-v1")
+        ));
+
+        // Server restarted with new tools -> emits notification once and updates hash.
+        assert!(should_emit_tools_list_changed(
+            Some("tools/call"),
+            &mut initialized,
+            &mut last_hash,
+            Some("hash-v2")
+        ));
+        assert_eq!(last_hash.as_deref(), Some("hash-v2"));
+
+        // Next call with hash-v2 -> no duplicate notification.
+        assert!(!should_emit_tools_list_changed(
+            Some("tools/call"),
+            &mut initialized,
+            &mut last_hash,
+            Some("hash-v2")
+        ));
+
+        // Explicit tools/list refreshes hash without re-notifying.
+        assert!(!should_emit_tools_list_changed(
+            Some("tools/list"),
+            &mut initialized,
+            &mut last_hash,
+            Some("hash-v3")
+        ));
+        assert_eq!(last_hash.as_deref(), Some("hash-v3"));
+    }
 
     #[test]
     fn sanitize_mcp_client_header_handles_non_ascii_and_control_chars() {

@@ -1495,9 +1495,409 @@ fn fetch_macos_browser_meta(app_name: &str) -> BrowserWindowMeta {
     parse_macos_browser_meta(&stdout_buf)
 }
 
+/// Canonical AppleScript app name for a supported macOS Chromium-family browser.
+#[cfg(target_os = "macos")]
+fn macos_chromium_browser_name(app_name: &str) -> Option<&'static str> {
+    match app_name.trim().to_lowercase().as_str() {
+        "google chrome" => Some("Google Chrome"),
+        "google chrome canary" => Some("Google Chrome Canary"),
+        "brave browser" => Some("Brave Browser"),
+        "microsoft edge" => Some("Microsoft Edge"),
+        "chromium" => Some("Chromium"),
+        "vivaldi" => Some("Vivaldi"),
+        "arc" => Some("Arc"),
+        "dia" => Some("Dia"),
+        "comet" => Some("Comet"),
+        "opera" => Some("Opera"),
+        _ => None,
+    }
+}
+
+/// Generates an AppleScript that enumerates open, non-incognito browser tabs for a
+/// supported macOS browser as TSV lines:
+/// `<win_idx>\t<tab_idx>\t<0|1 active>\t<url>\t<title>`
+///
+/// Incognito / Private windows are skipped inside AppleScript itself so private URLs
+/// never cross into Rust memory.
+#[cfg(target_os = "macos")]
+fn macos_browser_tabs_script(app_name: &str) -> Option<String> {
+    if let Some(app) = macos_chromium_browser_name(app_name) {
+        return Some(format!(
+            "tell application \"{app}\"
+    set outLines to {{}}
+    set winIdx to 0
+    repeat with w in windows
+        set winIdx to winIdx + 1
+        set m to \"normal\"
+        try
+            set m to (mode of w) as text
+        end try
+        if m is not \"incognito\" then
+            set activeIdx to 0
+            try
+                set activeIdx to (active tab index of w) as integer
+            end try
+            set tabIdx to 0
+            repeat with t in tabs of w
+                set tabIdx to tabIdx + 1
+                set u to \"\"
+                set ttl to \"\"
+                try
+                    set u to (URL of t) as text
+                end try
+                try
+                    set ttl to (title of t) as text
+                end try
+                if u starts with \"http://\" or u starts with \"https://\" then
+                    set actFlag to \"0\"
+                    if tabIdx is activeIdx then set actFlag to \"1\"
+                    set end of outLines to (winIdx as text) & tab & (tabIdx as text) & tab & actFlag & tab & u & tab & ttl
+                end if
+            end repeat
+        end if
+    end repeat
+    set AppleScript's text item delimiters to linefeed
+    return outLines as text
+end tell"
+        ));
+    }
+
+    let webkit_app = match app_name.trim().to_lowercase().as_str() {
+        "safari" => Some("Safari"),
+        "safari technology preview" => Some("Safari Technology Preview"),
+        "orion" => Some("Orion"),
+        _ => None,
+    };
+    if let Some(app) = webkit_app {
+        return Some(format!(
+            "tell application \"{app}\"
+    set outLines to {{}}
+    set winIdx to 0
+    repeat with w in windows
+        set winIdx to winIdx + 1
+        set curUrl to \"\"
+        try
+            set curUrl to (URL of current tab of w) as text
+        end try
+        set tabIdx to 0
+        try
+            repeat with t in tabs of w
+                set tabIdx to tabIdx + 1
+                set u to \"\"
+                set ttl to \"\"
+                try
+                    set u to (URL of t) as text
+                end try
+                try
+                    set ttl to (name of t) as text
+                end try
+                if u starts with \"http://\" or u starts with \"https://\" then
+                    set actFlag to \"0\"
+                    if u is curUrl and curUrl is not \"\" then set actFlag to \"1\"
+                    set end of outLines to (winIdx as text) & tab & (tabIdx as text) & tab & actFlag & tab & u & tab & ttl
+                end if
+            end repeat
+        end try
+    end repeat
+    set AppleScript's text item delimiters to linefeed
+    return outLines as text
+end tell"
+        ));
+    }
+
+    None
+}
+
+/// Pure TSV parser for `macos_browser_tabs_script` output.
+pub fn parse_browser_tabs_tsv(app_name: &str, stdout: &str) -> Vec<shared_types::BrowserTabInfo> {
+    let mut tabs = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(5, '\t');
+        let Some(win_str) = parts.next() else {
+            continue;
+        };
+        let Some(tab_str) = parts.next() else {
+            continue;
+        };
+        let Some(active_str) = parts.next() else {
+            continue;
+        };
+        let Some(raw_url) = parts.next() else {
+            continue;
+        };
+        let raw_title = parts.next().unwrap_or("");
+        let url = raw_url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        let Ok(window_index) = win_str.trim().parse::<u32>() else {
+            continue;
+        };
+        let Ok(tab_index) = tab_str.trim().parse::<u32>() else {
+            continue;
+        };
+        let title = raw_title
+            .replace(['\t', '\r', '\n'], " ")
+            .trim()
+            .to_string();
+        tabs.push(shared_types::BrowserTabInfo {
+            app_name: app_name.to_string(),
+            window_index,
+            tab_index,
+            title,
+            url: url.to_string(),
+            is_active: active_str.trim() == "1",
+            is_private: false,
+        });
+    }
+    tabs
+}
+
+/// Lists open, non-incognito browser tabs for any supported browsers present in
+/// `running_app_names` (so closed browsers are NEVER launched by AppleScript).
+/// Results are cached briefly (2s) per browser set.
+pub fn list_open_browser_tabs(running_app_names: &[String]) -> Vec<shared_types::BrowserTabInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        use parking_lot::Mutex;
+        use std::sync::OnceLock;
+        use std::time::{Duration, Instant};
+
+        let mut browsers: Vec<String> = Vec::new();
+        for name in running_app_names {
+            if macos_browser_tabs_script(name).is_some()
+                && !browsers.iter().any(|b| b.eq_ignore_ascii_case(name))
+            {
+                browsers.push(name.clone());
+            }
+        }
+        if browsers.is_empty() {
+            return Vec::new();
+        }
+        browsers.sort_by_key(|b| b.to_ascii_lowercase());
+
+        struct CachedTabs {
+            key: Vec<String>,
+            tabs: Vec<shared_types::BrowserTabInfo>,
+            fetched_at: Instant,
+        }
+        static TABS_CACHE: OnceLock<Mutex<Option<CachedTabs>>> = OnceLock::new();
+        let cache = TABS_CACHE.get_or_init(|| Mutex::new(None));
+        {
+            let guard = cache.lock();
+            if let Some(ref hit) = *guard {
+                if hit.key == browsers && hit.fetched_at.elapsed() < Duration::from_secs(2) {
+                    return hit.tabs.clone();
+                }
+            }
+        }
+
+        let mut all_tabs = Vec::new();
+        for app in &browsers {
+            let Some(script) = macos_browser_tabs_script(app) else {
+                continue;
+            };
+            if let Some(stdout) = run_command_stdout_bounded(
+                "osascript",
+                &["-e", &script],
+                Duration::from_millis(1500),
+                256 * 1024,
+            ) {
+                all_tabs.extend(parse_browser_tabs_tsv(app, &stdout));
+            }
+        }
+
+        let mut guard = cache.lock();
+        *guard = Some(CachedTabs {
+            key: browsers,
+            tabs: all_tabs.clone(),
+            fetched_at: Instant::now(),
+        });
+        all_tabs
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = running_app_names;
+        Vec::new()
+    }
+}
+
+/// Enriches non-private browser `VisibleWindowInfo` entries that lack a `url` by
+/// matching against active open tabs of the same browser (preferring exact/prefix
+/// title matches, and falling back to the front window's active tab when there is
+/// only one visible window for that browser).
+pub fn enrich_visible_windows_with_browser_urls(
+    windows: &mut [shared_types::VisibleWindowInfo],
+    tabs: &[shared_types::BrowserTabInfo],
+) {
+    if tabs.is_empty() {
+        return;
+    }
+    let mut app_window_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for w in windows.iter() {
+        *app_window_counts
+            .entry(w.app_name.to_ascii_lowercase())
+            .or_insert(0) += 1;
+    }
+
+    for w in windows.iter_mut() {
+        if w.is_private || w.url.is_some() {
+            continue;
+        }
+        let app_lc = w.app_name.to_ascii_lowercase();
+        let active_for_app: Vec<&shared_types::BrowserTabInfo> = tabs
+            .iter()
+            .filter(|t| !t.is_private && t.is_active && t.app_name.to_ascii_lowercase() == app_lc)
+            .collect();
+        if active_for_app.is_empty() {
+            continue;
+        }
+        let win_title_lc = w.window_title.trim().to_ascii_lowercase();
+        // 1. Prefer an active tab whose title matches or prefixes the OS window title
+        //    (e.g., Chrome titles look like "<Tab Title> - Google Chrome - <Profile>").
+        if let Some(best) = active_for_app.iter().find(|t| {
+            let tl = t.title.trim().to_ascii_lowercase();
+            !tl.is_empty() && (win_title_lc == tl || win_title_lc.starts_with(&tl) || win_title_lc.contains(&tl))
+        }) {
+            w.url = Some(best.url.clone());
+            continue;
+        }
+        // 2. If there is only a single visible window for this browser, use window 1's active tab.
+        if app_window_counts.get(&app_lc).copied().unwrap_or(0) == 1 {
+            if let Some(front) = active_for_app
+                .iter()
+                .min_by_key(|t| t.window_index)
+            {
+                w.url = Some(front.url.clone());
+            }
+        }
+    }
+}
+
+/// Detects the OS-level UI appearance (`"dark"`, `"light"`, or `"unknown"`), cached for 10s.
+pub fn detect_system_appearance() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        use parking_lot::Mutex;
+        use std::sync::OnceLock;
+        use std::time::{Duration, Instant};
+
+        static APPEARANCE_CACHE: OnceLock<Mutex<Option<(Instant, &'static str)>>> = OnceLock::new();
+        let cache = APPEARANCE_CACHE.get_or_init(|| Mutex::new(None));
+        {
+            let guard = cache.lock();
+            if let Some((at, val)) = *guard {
+                if at.elapsed() < Duration::from_secs(10) {
+                    return val;
+                }
+            }
+        }
+        let detected = match std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let s = String::from_utf8_lossy(&out.stdout);
+                if s.trim().eq_ignore_ascii_case("dark") {
+                    "dark"
+                } else {
+                    "light"
+                }
+            }
+            Ok(_) => "light", // key absent in macOS defaults means Light appearance
+            Err(_) => "unknown",
+        };
+        *cache.lock() = Some((Instant::now(), detected));
+        detected
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        "unknown"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_browser_tabs_tsv_filters_non_http_and_parses_active_tabs() {
+        let raw = concat!(
+            "1\t1\t0\tchrome://settings\tSettings\n",
+            "1\t2\t1\thttp://127.0.0.1:4173/bugle/guide/\tQuick Start | Bugle\n",
+            "1\t3\t0\thttps://example.com/docs\tDocs\tExtra\n",
+            "bad\tline\n",
+            "2\t1\t1\tfile:///tmp/secret.html\tLocal\n"
+        );
+        let parsed = parse_browser_tabs_tsv("Google Chrome", raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].window_index, 1);
+        assert_eq!(parsed[0].tab_index, 2);
+        assert!(parsed[0].is_active);
+        assert_eq!(parsed[0].url, "http://127.0.0.1:4173/bugle/guide/");
+        assert_eq!(parsed[0].title, "Quick Start | Bugle");
+        assert_eq!(parsed[1].title, "Docs Extra");
+        assert!(!parsed[1].is_active);
+    }
+
+    #[test]
+    fn enrich_visible_windows_matches_by_title_and_skips_private_windows() {
+        let tabs = vec![
+            shared_types::BrowserTabInfo {
+                app_name: "Google Chrome".to_string(),
+                window_index: 1,
+                tab_index: 1,
+                title: "Environments & Mic Recipes | Bugle".to_string(),
+                url: "http://127.0.0.1:4173/bugle/guide/guides/environments-and-mics/".to_string(),
+                is_active: true,
+                is_private: false,
+            },
+            shared_types::BrowserTabInfo {
+                app_name: "Google Chrome".to_string(),
+                window_index: 2,
+                tab_index: 1,
+                title: "Settings & Security Reference | Bugle".to_string(),
+                url: "http://127.0.0.1:4173/bugle/guide/architecture/end-of-turn-and-settings/"
+                    .to_string(),
+                is_active: true,
+                is_private: false,
+            },
+        ];
+        let mut windows = vec![
+            shared_types::VisibleWindowInfo {
+                window_id: 10,
+                pid: 100,
+                app_name: "Google Chrome".to_string(),
+                window_title: "Settings & Security Reference | Bugle - Google Chrome".to_string(),
+                url: None,
+                is_private: false,
+                ..Default::default()
+            },
+            shared_types::VisibleWindowInfo {
+                window_id: 11,
+                pid: 100,
+                app_name: "Google Chrome".to_string(),
+                window_title: "Environments & Mic Recipes | Bugle - Google Chrome (Incognito)"
+                    .to_string(),
+                url: None,
+                is_private: true,
+                ..Default::default()
+            },
+        ];
+        enrich_visible_windows_with_browser_urls(&mut windows, &tabs);
+        assert_eq!(
+            windows[0].url.as_deref(),
+            Some("http://127.0.0.1:4173/bugle/guide/architecture/end-of-turn-and-settings/")
+        );
+        assert_eq!(windows[1].url, None);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

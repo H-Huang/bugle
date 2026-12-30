@@ -98,6 +98,9 @@ pub use ghost_cursor::{
 };
 pub use ocr::{DefaultOcrEngine, OcrEngine};
 pub use parakeet::{is_parakeet_model_id, PARAKEET_TDT_V2_MODEL_ID};
+pub use window::{
+    detect_system_appearance, enrich_visible_windows_with_browser_urls, list_open_browser_tabs,
+};
 pub use process_tree::{
     detect_running_terminal_apps, format_terminal_cwd_context, inspect_terminal_process_cached,
     is_known_terminal_app, TerminalProcessInfo, KNOWN_TERMINAL_APPS,

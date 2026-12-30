@@ -2495,6 +2495,13 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
         .with_shared_token(state.mcp_token.clone())
         .with_active_capture_with_ocr(capture_with_ocr_cb)
         .with_window_capture_callbacks(list_windows_cb, capture_window_cb)
+        .with_browser_tabs_callback({
+            let st = state.clone();
+            Arc::new(move |running_apps: &[String]| {
+                let privacy = st.settings.read().privacy.clone();
+                agent_bus::list_browser_tabs_with_privacy(&privacy, running_apps)
+            })
+        })
         .with_visible_summary_callback(visible_summary_cb)
         .with_dashcam_status_callback(dashcam_status_cb)
         .with_dev_telemetry_callbacks(

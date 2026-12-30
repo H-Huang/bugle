@@ -11,9 +11,11 @@ Bugle exposes a local **Model Context Protocol (MCP)** server (`bugle-mcp`) boun
 
 | Tool | What it does | Typical agent use |
 | --- | --- | --- |
-| `get_current_context` | Returns the active app, window title, URL/workspace metadata, and recent context summary. | Grounding a prompt without asking the user to repeat what file or page is open. |
-| `list_visible_windows` | Lists visible non-excluded desktop windows across all displays. | Finding which browser tab, terminal, or simulator window to inspect. |
-| `capture_screen` | Takes a fresh, non-focus-stealing screenshot of the active display or target window (respecting Privacy Guard exclusions). | Inspecting a visual layout bug, chart, or error dialog live. |
+| `get_current_context` | Returns the active app, window title, URL/workspace metadata, detected theme `appearance` (`dark`, `light`, or `mixed`), and recent context summary. | Grounding a prompt without asking the user to repeat what file or page is open. |
+| `list_visible_windows` | Lists visible non-excluded desktop windows across all displays (enriched with active browser URLs; supports optional `includeBrowserTabs: true`). | Finding which browser tab, terminal, or simulator window to inspect. |
+| `list_browser_tabs` | Lists open, non-incognito tab titles and URLs across currently running browsers (supports `localhostOnly`, `appName`, and `query` filters). | Mapping vague references (*"that settings tab"*, *"my local preview"*) to exact routes without launching closed browsers. |
+| `capture_screen` | Takes a fresh, non-focus-stealing screenshot of the active display or target window (respecting Privacy Guard). Supports `crop` (`"content"` or normalized `{ x, y, w, h }`), `maxWidth`, `format` (`"jpeg"` or crisp `"png"`), and returns detected `appearance`. | Inspecting a visual layout bug, typography scale, chart, or error dialog live. |
+| `get_browser_diagnostics` | Read-only, **strictly localhost-only** (`127.0.0.1`, `localhost`, `[::1]`) diagnostics returning console errors/warnings, failed local assets (`4xx`/`5xx`/`504`), DOM empty-island checks, and loopback CDP targets. | Root-causing blank interactive widgets, broken Vite/HMR bundles, or console errors on a local dev server without opening a full browser automation session. |
 | `list_context_history` | Lists recent window switches and active app transitions. | Understanding the sequence of apps leading up to an issue. |
 
 ## Local Memory &amp; Dashcam Timeline
@@ -21,11 +23,11 @@ Bugle exposes a local **Model Context Protocol (MCP)** server (`bugle-mcp`) boun
 | Tool | What it does | Typical agent use |
 | --- | --- | --- |
 | `search_memory` | Runs fast local full-text search across indexed screen OCR, window titles, and transcripts. | *"Find that 401 error I saw in Chrome 10 minutes ago."* |
-| `get_recent_moments` | Fetches hot recent UI moments (clicks, switches, interactions) from the RAM ring. | Debugging an action the user just performed seconds ago. |
-| `get_timeline` | Returns a chronological app/window activity timeline over a requested window. | Reconstructing recent debugging or review sessions. |
-| `get_snapshot_frame` | Retrieves a specific stored local snapshot frame referenced by timeline or search results. | Reading fine-grained visual details from a past moment. |
+| `get_recent_moments` | Fetches hot recent UI moments (clicks, switches, interactions) from the RAM ring. Supports `dedupeBy: "page"`, `titleContains`/`urlContains`, `contactSheet: true`, and `includeTopImages` (`1..4`) with optional `crop`/`maxWidth`/`format`. | Reviewing distinct pages the user just browsed or attaching the top settled keyframes in one call. |
+| `get_timeline` | Returns a chronological app/window activity timeline over a requested window (supports `dedupeBy: "page"`, `titleContains`/`urlContains`, and `includeVoiceEvents: true`). | Reconstructing recent debugging or review sessions without noisy per-scroll duplicates. |
+| `get_snapshot_frame` | Retrieves one (`snapshotId`) or up to 4 (`snapshotIds`) stored local snapshot frames in a single call, with optional `crop`, `maxWidth`, `format` (`"jpeg"` / `"png"`), and detected `appearance`. | Reading fine-grained visual details or comparing multiple recent pages at once. |
 | `list_work_episodes` / `get_work_episode` | Summarizes and inspects grouped local work episodes across the day. | Picking up where you left off after switching tasks. |
-| `get_dashcam_status` | Reports whether Dashcam indexing is active, retention settings, and local storage status. | Checking whether historical memory is available before querying. |
+| `get_dashcam_status` | Reports Dashcam indexing status, retention tiers, local storage usage, plus `serverVersion`, `gitHead`, and registered `toolCount`. | Checking memory health and live MCP server version before querying. |
 
 ## Voice, Calls &amp; Retroactive Clips
 
@@ -48,7 +50,9 @@ Bugle exposes a local **Model Context Protocol (MCP)** server (`bugle-mcp`) boun
 
 - **Loopback Only (`127.0.0.1`):** Nothing listens on LAN or public interfaces.
 - **Scoped Rotatable Token:** MCP clients authenticate with a dedicated owner-only `mcp-token` that is separated from privileged host-control routes and can be rotated live in **Settings → Security &amp; Integrations**.
-- **Privacy Guard Enforced Everywhere:** Excluded apps, password managers, and Private/Incognito windows are never returned by `capture_screen`, `get_current_context`, or `search_memory`.
+- **Privacy Guard Enforced Everywhere:** Excluded apps, password managers, and Private/Incognito windows are never returned by `capture_screen`, `get_current_context`, `list_browser_tabs`, or `search_memory`.
+- **Strictly Localhost Browser Diagnostics:** `get_browser_diagnostics` rejects any non-loopback origin (remote websites and `file://` URLs are blocked at the server boundary) and runs read-only without mutating live browser tabs.
+- **Automatic Tool Catalog Sync:** `bugle-mcp` tracks the server's `x-bugle-tools-hash` header and emits `notifications/tools/list_changed` whenever Bugle updates its registered tool catalog.
 
 <Aside type="note">
   Want to build your own custom HUD action or app adapter on top of these capabilities? Continue to [Custom Tools &amp; App Adapters](/bugle/guide/integrations/extensibility/).

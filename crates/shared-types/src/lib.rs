@@ -135,6 +135,35 @@ impl VisibleWindowInfo {
     }
 }
 
+/// Metadata for an open, non-private browser tab returned by `list_browser_tabs`
+/// (and optionally attached to `list_visible_windows`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserTabInfo {
+    pub app_name: String,
+    pub window_index: u32,
+    pub tab_index: u32,
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_private: bool,
+}
+
+impl BrowserTabInfo {
+    /// Converts into an `ActiveWindowInfo` stub suitable for `PrivacyGuard::check`.
+    pub fn to_active_window_info(&self) -> ActiveWindowInfo {
+        ActiveWindowInfo {
+            app_name: self.app_name.clone(),
+            window_title: self.title.clone(),
+            url: Some(self.url.clone()),
+            is_private: self.is_private,
+            ..Default::default()
+        }
+    }
+}
+
 /// Optional target filter for capturing a specific non-focused window across any display.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
