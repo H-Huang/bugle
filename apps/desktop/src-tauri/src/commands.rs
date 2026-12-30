@@ -75,7 +75,7 @@ pub(crate) async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bo
             None
         };
         let focused_window_raw = cached_window.or_else(|| {
-            let need_url = !settings.privacy.blocked_url_patterns.is_empty();
+            let need_url = crate::privacy_needs_browser_metadata(&settings.privacy);
             let w = inspect_focused_window_for_privacy(need_url);
             if w.app_name.trim().is_empty() && w.window_title.trim().is_empty() {
                 None

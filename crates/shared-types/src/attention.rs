@@ -240,7 +240,14 @@ pub struct AttentionQueueSnapshot {
 /// Only allow safe web and known desktop app deep-link schemes (never `file://`, `javascript:`, etc.).
 pub fn is_safe_attention_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '"' | '\'' | '`' | '<' | '>' | '\\')
+        })
+    {
         return false;
     }
     let Some((scheme, rest)) = trimmed.split_once(':') else {
@@ -730,12 +737,17 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_attention_focus_urls() {
-        assert!(is_safe_attention_url("https://github.com/org/repo/pull/1"));
+        assert!(is_safe_attention_url("https://github.com/org/repo/pull/1?a=1&b=2"));
         assert!(is_safe_attention_url("slack://channel?team=T1&id=C1"));
         assert!(is_safe_attention_url("vscode://file/tmp/a.rs"));
+        assert!(is_safe_attention_url("mailto:user@example.com?subject=Hello%20World"));
         assert!(!is_safe_attention_url("file:///etc/passwd"));
         assert!(!is_safe_attention_url("javascript:alert(1)"));
         assert!(!is_safe_attention_url("https://evil.com/\nfoo"));
+        assert!(!is_safe_attention_url("https://evil.com/foo bar"));
+        assert!(!is_safe_attention_url("https://evil.com/\"&calc"));
+        assert!(!is_safe_attention_url("https://evil.com/`whoami`"));
+        assert!(!is_safe_attention_url("https://evil.com/\\unc"));
     }
 
     #[test]

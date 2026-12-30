@@ -1018,8 +1018,14 @@ pub(crate) fn spawn_route_prompt_with_capture(
             prefetched_capture
         } else if use_local_embedded_early && !in_call {
             let cur_win = state.focused_window.read().clone();
+            let privacy_blocked =
+                check_target_window_privacy_blocked(&state, cur_win.as_ref()).is_some();
             let mut guard = state.pending_ask_prewarm.lock();
-            if let Some(snap) =
+            if privacy_blocked {
+                // Live privacy guard / Secure Event Input active: drop prewarm and force live capture.
+                *guard = None;
+                None
+            } else if let Some(snap) =
                 select_reusable_ask_prewarm(guard.as_ref(), cur_win.as_ref(), std::time::Instant::now())
             {
                 Some((snap, None))
@@ -1749,13 +1755,17 @@ pub(crate) fn select_reusable_ask_prewarm(
     now: std::time::Instant,
 ) -> Option<ContextSnapshot> {
     let entry = pending?;
+    if entry.snapshot.redacted {
+        return None;
+    }
     if now.saturating_duration_since(entry.captured_at) > ASK_PREWARM_MAX_AGE {
         return None;
     }
-    if let Some(win) = focused_window {
-        if window_context_key(win) != entry.window_key {
-            return None;
-        }
+    // Fail closed when the current focused window is unknown so we never leak a cached
+    // snapshot into an unverified or newly-private window.
+    let win = focused_window?;
+    if window_context_key(win) != entry.window_key {
+        return None;
     }
     Some(entry.snapshot.clone())
 }
@@ -2276,6 +2286,22 @@ mod local_fallback_tests {
             Some(&entry),
             Some(&win_a),
             captured + ASK_PREWARM_MAX_AGE + std::time::Duration::from_secs(1),
+        )
+        .is_none());
+        // Unknown focused window -> fail closed (miss)
+        assert!(select_reusable_ask_prewarm(
+            Some(&entry),
+            None,
+            captured + std::time::Duration::from_secs(1),
+        )
+        .is_none());
+        // Redacted prewarm snapshot -> never reuse
+        let mut redacted_entry = entry.clone();
+        redacted_entry.snapshot.redacted = true;
+        assert!(select_reusable_ask_prewarm(
+            Some(&redacted_entry),
+            Some(&win_a),
+            captured + std::time::Duration::from_secs(1),
         )
         .is_none());
     }

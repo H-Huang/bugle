@@ -2519,22 +2519,11 @@ fn open_safe_url_os(url: &str) -> Result<bool, String> {
     if !is_safe_attention_url(url) {
         return Err(format!("refusing to open unsafe URL: {url}"));
     }
-    #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open")
-        .arg(url)
-        .status()
-        .map_err(|e| format!("failed to launch URL via open: {e}"))?;
-    #[cfg(target_os = "linux")]
-    let status = std::process::Command::new("xdg-open")
-        .arg(url)
-        .status()
-        .map_err(|e| format!("failed to launch URL via xdg-open: {e}"))?;
-    #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .status()
-        .map_err(|e| format!("failed to launch URL via start: {e}"))?;
-    Ok(status.success())
+    // Use `tauri_plugin_opener::open_url` (which delegates to `open` on macOS, `xdg-open` on
+    // Linux, and Win32 `ShellExecuteW` on Windows — never invoking `cmd.exe /C`).
+    tauri_plugin_opener::open_url(url.trim(), None::<&str>)
+        .map_err(|e| format!("failed to launch URL: {e}"))?;
+    Ok(true)
 }
 
 /// Jumps directly to an attention item's target (Orca pane, app window, or safe URL/deep link)

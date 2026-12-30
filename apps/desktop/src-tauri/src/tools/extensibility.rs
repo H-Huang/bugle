@@ -1,6 +1,7 @@
 use crate::{
-    collect_now, copy_and_paste_into_focused_app, open_or_reveal_path_blocking, spawn_save_settings,
-    AppState,
+    check_target_window_privacy_blocked, collect_now, copy_and_paste_into_focused_app,
+    inspect_focused_window_for_privacy, open_or_reveal_path_blocking,
+    privacy_needs_browser_metadata, resolve_external_target_window, spawn_save_settings, AppState,
 };
 use agent_bus::{complete_once, stream_completion, ToolBusBridge, VisionMessage};
 use anyhow::{anyhow, Result};
@@ -404,8 +405,36 @@ pub fn build_tool_bus_bridge(state: &AppState) -> Arc<ToolBusBridge> {
     let st_type = state.clone();
     let on_type_text = Arc::new(move |text: String| -> Result<()> {
         let st = st_type.clone();
-        let pid = st.focused_window.read().as_ref().and_then(|w| w.pid);
+        let cached_target = st.focused_window.read().clone();
+        if let Some(reason) = check_target_window_privacy_blocked(&st, cached_target.as_ref()) {
+            return Err(anyhow!("type_text blocked by Privacy Guard: {reason}"));
+        }
         tauri::async_runtime::spawn(async move {
+            let need_url = {
+                let privacy = &st.settings.read().privacy;
+                privacy_needs_browser_metadata(privacy)
+            };
+            let st_win = st.clone();
+            let target_win = tokio::task::spawn_blocking(move || {
+                let live_win = inspect_focused_window_for_privacy(need_url);
+                let cached = st_win.focused_window.read().clone();
+                let recent: Vec<_> = st_win
+                    .recent_windows
+                    .lock()
+                    .list()
+                    .into_iter()
+                    .map(|e| e.window)
+                    .collect();
+                resolve_external_target_window(live_win, cached, &recent, std::process::id())
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(reason) = check_target_window_privacy_blocked(&st, target_win.as_ref()) {
+                tracing::warn!(%reason, "tool type_text blocked by Privacy Guard");
+                return;
+            }
+            let pid = target_win.and_then(|w| w.pid);
             if let Err(err) = copy_and_paste_into_focused_app(&text, pid, false).await {
                 tracing::warn!(%err, "tool type_text action failed");
             }
@@ -535,22 +564,27 @@ fn spawn_declarative_tool_run(
         let wants_screenshot = spec.inputs.include_screenshot
             && manifest.has_capability(ToolCapability::ScreenCapture);
 
-        let (snapshot, image_base64, image_mime) = if wants_screenshot {
+        let (snapshot, image_base64, image_mime) = if wants_screenshot || wants_ocr {
+            // Always perform a live privacy-guarded capture so declarative tools can never
+            // read stale screen text when the user switches to a blocked/incognito window.
             let st_cap = state.clone();
-            match tokio::task::spawn_blocking(move || collect_now(&st_cap, true)).await {
+            match tokio::task::spawn_blocking(move || collect_now(&st_cap, wants_screenshot)).await
+            {
                 Ok(Ok((snap, frame, _))) => {
                     if snap.redacted {
                         (Some(snap), None, String::new())
-                    } else if let Some(f) = frame {
-                        (Some(snap), Some(f.to_base64()), f.mime_type)
+                    } else if wants_screenshot {
+                        if let Some(f) = frame {
+                            (Some(snap), Some(f.to_base64()), f.mime_type)
+                        } else {
+                            (Some(snap), None, String::new())
+                        }
                     } else {
                         (Some(snap), None, String::new())
                     }
                 }
-                _ => (state.store.latest_snapshot(), None, String::new()),
+                _ => (None, None, String::new()),
             }
-        } else if wants_ocr {
-            (state.store.latest_snapshot(), None, String::new())
         } else {
             (None, None, String::new())
         };
