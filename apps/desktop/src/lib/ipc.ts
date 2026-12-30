@@ -1381,6 +1381,30 @@ export const api = {
     invoke<ThreadCatchupCard | null>("revert_thread_auto_rename", {
       threadKey,
     }),
+  askSettingsAssistant: (request: {
+    prompt: string;
+    catalogJson: string;
+    history?: Array<{
+      prompt: string;
+      answer: string;
+      appliedSummary?: string | null;
+      relatedSettingIds?: string[];
+    }>;
+  }) =>
+    invoke<{
+      llmUsed: boolean;
+      modelLabel?: string | null;
+      supportStatus: "supported" | "partiallySupported" | "notSupported" | "info";
+      answer: string;
+      proposedChanges: Array<{
+        capabilityId: string;
+        op: "set" | "add" | "remove";
+        value: boolean | string | number;
+        reason?: string;
+      }>;
+      relatedSettingIds: string[];
+      followUpHint?: string | null;
+    }>("ask_settings_assistant", { request }),
   onAnchorPillState: (
     cb: (payload: AnchorPillPayload) => void
   ): Promise<UnlistenFn> => listenCurrentWindow("anchor-pill-state", cb),

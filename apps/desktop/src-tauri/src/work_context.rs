@@ -120,6 +120,9 @@ pub struct WorkContextRuntime {
     brief_inflight: AtomicBool,
     thread_inflight: Mutex<HashSet<String>>,
     rename_targets: Mutex<HashMap<String, ThreadRenameTarget>>,
+    /// Serializes background on-device `embedded-llm` calls so a burst of finishing agent turns
+    /// never queues multiple concurrent Metal generations behind foreground Ask/dictation.
+    bg_embedded_semaphore: Arc<tokio::sync::Semaphore>,
     scheduler_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
@@ -136,24 +139,35 @@ impl WorkContextRuntime {
             brief_inflight: AtomicBool::new(false),
             thread_inflight: Mutex::new(HashSet::new()),
             rename_targets: Mutex::new(HashMap::new()),
+            bg_embedded_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             scheduler_task: Mutex::new(None),
         }
     }
 }
 
-/// Selects a non-embedded background model config + optional API key so background summarization
-/// never contends for the single-threaded local Metal worker used by foreground Ask / dictation.
-fn select_background_llm(state: &AppState) -> Option<(shared_types::ModelConfig, Option<String>)> {
-    let settings = state.settings.read().clone();
-    let candidates: Vec<shared_types::ModelConfig> = if settings.use_watcher_model {
-        vec![settings.watcher_model, settings.primary_model]
-    } else {
-        vec![settings.primary_model]
-    };
+#[derive(Clone)]
+enum BackgroundLlmTarget {
+    Remote {
+        config: shared_types::ModelConfig,
+        api_key: Option<String>,
+    },
+    Embedded {
+        model_id: String,
+    },
+}
 
-    for mut cfg in candidates {
+/// Selects the best available model for low-priority background work-brief and thread-card
+/// refinement. Supports both remote/Ollama models AND the on-device `embedded-llm` worker
+/// (which yields cleanly to foreground dictation and Ask HUD via `run_background_llm`).
+fn select_background_llm(state: &AppState) -> Option<BackgroundLlmTarget> {
+    let settings = state.settings.read().clone();
+
+    let try_candidate = |mut cfg: shared_types::ModelConfig| -> Option<BackgroundLlmTarget> {
         if cfg.provider == ProviderKind::Embedded {
-            continue;
+            let ready_id = embedded_llm::resolve_downloaded_model_id(&cfg.model)?;
+            return Some(BackgroundLlmTarget::Embedded {
+                model_id: ready_id.to_string(),
+            });
         }
         let api_key = state.secrets.get_for_provider(&cfg.provider);
         let needs_key = matches!(
@@ -167,12 +181,139 @@ fn select_background_llm(state: &AppState) -> Option<(shared_types::ModelConfig,
                 .unwrap_or("")
                 .is_empty()
         {
-            continue;
+            return None;
         }
         cfg.temperature = 0.1;
-        return Some((cfg, api_key));
+        Some(BackgroundLlmTarget::Remote {
+            config: cfg,
+            api_key,
+        })
+    };
+
+    if settings.use_watcher_model {
+        if let Some(target) = try_candidate(settings.watcher_model.clone()) {
+            return Some(target);
+        }
     }
+    if let Some(target) = try_candidate(settings.primary_model.clone()) {
+        return Some(target);
+    }
+
+    // Fallback 1: downloaded local embedded model (e.g. Anchor Pill default) when enabled.
+    if settings.local_chatbot_enabled {
+        if let Some(ready_id) =
+            embedded_llm::resolve_downloaded_model_id(&settings.anchor_pill.local_model.model)
+        {
+            return Some(BackgroundLlmTarget::Embedded {
+                model_id: ready_id.to_string(),
+            });
+        }
+    }
+
+    // Fallback 2: fast lightweight cloud model if a provider API key is configured.
+    for (provider, model) in [
+        (ProviderKind::OpenAi, "gpt-4.1-mini"),
+        (ProviderKind::Anthropic, "claude-3-5-haiku-latest"),
+        (ProviderKind::Gemini, "gemini-2.5-flash"),
+    ] {
+        let key = state.secrets.get_for_provider(&provider);
+        if key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|k| !k.is_empty())
+        {
+            return Some(BackgroundLlmTarget::Remote {
+                config: shared_types::ModelConfig {
+                    provider,
+                    model: model.to_string(),
+                    base_url: None,
+                    temperature: 0.1,
+                    max_tokens: 512,
+                },
+                api_key: key,
+            });
+        }
+    }
+
     None
+}
+
+/// Runs a single background completion on either a remote/Ollama model or the idle-yielding
+/// local `embedded-llm` worker. Returns `Ok(None)` if skipped to protect foreground latency.
+async fn run_background_llm(
+    state: &AppState,
+    target: BackgroundLlmTarget,
+    system_prompt: &str,
+    user_text: &str,
+    max_tokens: u32,
+    timeout_secs: u64,
+) -> Result<Option<String>> {
+    match target {
+        BackgroundLlmTarget::Remote {
+            mut config,
+            api_key,
+        } => {
+            config.max_tokens = max_tokens;
+            let msg = VisionMessage {
+                system_prompt: system_prompt.to_string(),
+                user_text: user_text.to_string(),
+                image_base64: None,
+                image_mime: String::new(),
+            };
+            match tokio::time::timeout(
+                Duration::from_secs(timeout_secs),
+                complete_once(&config, api_key.as_deref(), &msg),
+            )
+            .await
+            {
+                Ok(Ok(raw)) => Ok(Some(raw)),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(anyhow::anyhow!("remote background LLM timed out")),
+            }
+        }
+        BackgroundLlmTarget::Embedded { model_id } => {
+            let Ok(_permit) = state.work_context.bg_embedded_semaphore.acquire().await else {
+                return Ok(None);
+            };
+            // Always yield to active foreground dictation or foreground embedded Ask generations.
+            state
+                .wait_for_dictation_priority_yield(Duration::from_secs(6))
+                .await;
+            let wait_deadline = Instant::now() + Duration::from_secs(4);
+            while embedded_llm::is_embedded_llm_generating() && Instant::now() < wait_deadline {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            if state.is_dictation_priority_active() || embedded_llm::is_embedded_llm_generating() {
+                tracing::debug!(
+                    "Deferring background embedded-llm call while foreground voice/Ask is active"
+                );
+                return Ok(None);
+            }
+
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_on_timeout = cancel_flag.clone();
+            match tokio::time::timeout(
+                Duration::from_secs(timeout_secs.max(20)),
+                embedded_llm::complete_embedded_once(
+                    &model_id,
+                    system_prompt,
+                    user_text,
+                    0.1,
+                    max_tokens,
+                    cancel_flag,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(raw)) => Ok(Some(raw)),
+                Ok(Err(err)) => Err(err),
+                Err(_) => {
+                    cancel_on_timeout.store(true, Ordering::Relaxed);
+                    Err(anyhow::anyhow!("embedded background LLM timed out"))
+                }
+            }
+        }
+    }
 }
 
 /// Compiles (and caches in `memory.db`) the Multi-Day Work Brief.
@@ -228,13 +369,12 @@ pub async fn refresh_work_brief(state: &AppState, force: bool) -> Result<Option<
         }
     }
 
-    // Try LLM rollup if a background cloud/Ollama model is configured; otherwise fall back to
-    // the 0-ms deterministic brief.
+    // Try LLM rollup if a background remote or local embedded model is available; otherwise fall
+    // back to the 0-ms deterministic brief.
     let mut compiled_markdown: Option<String> = None;
     let mut is_llm_compiled = false;
 
-    if let Some((mut model_cfg, api_key)) = select_background_llm(state) {
-        model_cfg.max_tokens = 900;
+    if let Some(target) = select_background_llm(state) {
         let ws_payload: Vec<serde_json::Value> = data
             .workstreams
             .iter()
@@ -264,19 +404,17 @@ pub async fn refresh_work_brief(state: &AppState, force: bool) -> Result<Option<
         }))
         .unwrap_or_default();
 
-        let msg = VisionMessage {
-            system_prompt: WORK_BRIEF_SYSTEM_PROMPT.to_string(),
-            user_text: user_prompt,
-            image_base64: None,
-            image_mime: String::new(),
-        };
-        match tokio::time::timeout(
-            Duration::from_secs(20),
-            complete_once(&model_cfg, api_key.as_deref(), &msg),
+        match run_background_llm(
+            state,
+            target,
+            WORK_BRIEF_SYSTEM_PROMPT,
+            &user_prompt,
+            900,
+            25,
         )
         .await
         {
-            Ok(Ok(raw)) => {
+            Ok(Some(raw)) => {
                 if let Some(rendered) =
                     parse_and_render_llm_work_brief(&raw, &data, &aliases, now_ms, 2200)
                 {
@@ -284,11 +422,9 @@ pub async fn refresh_work_brief(state: &AppState, force: bool) -> Result<Option<
                     is_llm_compiled = true;
                 }
             }
-            Ok(Err(err)) => {
+            Ok(None) => {}
+            Err(err) => {
                 tracing::debug!(%err, "Work Brief LLM rollup failed; falling back to deterministic brief");
-            }
-            Err(_) => {
-                tracing::debug!("Work Brief LLM rollup timed out; falling back to deterministic brief");
             }
         }
     }
@@ -435,7 +571,7 @@ pub(crate) fn observe_agent_thread_turn(
         return (immediate_title, immediate_preview);
     }
 
-    let Some((mut model_cfg, api_key)) = select_background_llm(state) else {
+    let Some(llm_target) = select_background_llm(state) else {
         return (immediate_title, immediate_preview);
     };
 
@@ -461,7 +597,6 @@ pub(crate) fn observe_agent_thread_turn(
         }
         let _guard = InflightGuard(&st.work_context.thread_inflight, inflight_key);
 
-        model_cfg.max_tokens = 220;
         let user_prompt = serde_json::to_string(&json!({
             "source": base_card.display_source,
             "observedTitle": base_card.observed_title,
@@ -471,26 +606,20 @@ pub(crate) fn observe_agent_thread_turn(
         }))
         .unwrap_or_default();
 
-        let msg = VisionMessage {
-            system_prompt: THREAD_CARD_SYSTEM_PROMPT.to_string(),
-            user_text: user_prompt,
-            image_base64: None,
-            image_mime: String::new(),
-        };
-
-        let raw = match tokio::time::timeout(
-            Duration::from_secs(12),
-            complete_once(&model_cfg, api_key.as_deref(), &msg),
+        let raw = match run_background_llm(
+            &st,
+            llm_target,
+            THREAD_CARD_SYSTEM_PROMPT,
+            &user_prompt,
+            220,
+            18,
         )
         .await
         {
-            Ok(Ok(text)) => text,
-            Ok(Err(err)) => {
+            Ok(Some(text)) => text,
+            Ok(None) => return,
+            Err(err) => {
                 tracing::debug!(%err, thread_key = %base_card.thread_key, "Thread catch-up LLM refine failed");
-                return;
-            }
-            Err(_) => {
-                tracing::debug!(thread_key = %base_card.thread_key, "Thread catch-up LLM refine timed out");
                 return;
             }
         };

@@ -1571,8 +1571,8 @@ impl OrcaAgentSession {
     }
 }
 
-/// Builds the CLI arguments for programmatically renaming an Orca chat tab (`orca chat rename`)
-/// or terminal pane (`orca terminal set-pane-title`).
+/// Builds the primary CLI arguments for programmatically renaming an Orca chat tab
+/// (`orca chat rename`) or terminal tab (`orca terminal rename`).
 pub fn build_orca_rename_args(session: &OrcaAgentSession, new_title: &str) -> Option<Vec<String>> {
     let title = new_title.trim();
     if title.is_empty() {
@@ -1600,7 +1600,7 @@ pub fn build_orca_rename_args(session: &OrcaAgentSession, new_title: &str) -> Op
         .filter(|s| !s.is_empty())?;
     Some(vec![
         "terminal".to_string(),
-        "set-pane-title".to_string(),
+        "rename".to_string(),
         "--terminal".to_string(),
         handle.to_string(),
         "--title".to_string(),
@@ -1609,8 +1609,9 @@ pub fn build_orca_rename_args(session: &OrcaAgentSession, new_title: &str) -> Op
     ])
 }
 
-/// Programmatically updates an Orca chat tab's name or terminal pane's title via the `orca` CLI.
-/// Falls back from `terminal set-pane-title` to `terminal rename` if pane-level renaming fails.
+/// Programmatically updates an Orca chat tab's name (`orca chat rename`) or terminal tab + pane
+/// title (`orca terminal rename`, plus best-effort `orca terminal set-pane-title` so split-pane
+/// headers stay in sync with the visible tab title and `orca agent list`).
 pub async fn rename_orca_agent_thread(session: &OrcaAgentSession, new_title: &str) -> Result<()> {
     let args = build_orca_rename_args(session, new_title)
         .ok_or_else(|| anyhow!("Orca session has neither chat session ID nor terminal handle"))?;
@@ -1618,10 +1619,10 @@ pub async fn rename_orca_agent_thread(session: &OrcaAgentSession, new_title: &st
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.args(&args);
     let output = run_cmd_with_timeout(cmd, Duration::from_secs(5), "`orca rename`").await?;
-    if output.status.success() {
-        return Ok(());
-    }
-    // Fallback for terminal sessions where `set-pane-title` is unsupported (e.g. headless mode)
+    let primary_ok = output.status.success();
+
+    // For terminal sessions, also sync the individual pane header via `set-pane-title` so split
+    // panes reflect the updated title (and serve as fallback if `terminal rename` fails).
     if args.first().map(String::as_str) == Some("terminal") {
         if let Some(handle) = session
             .terminal_handle
@@ -1629,22 +1630,30 @@ pub async fn rename_orca_agent_thread(session: &OrcaAgentSession, new_title: &st
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let mut fb = tokio::process::Command::new(&bin);
-            fb.args([
+            let mut pane_cmd = tokio::process::Command::new(&bin);
+            pane_cmd.args([
                 "terminal",
-                "rename",
+                "set-pane-title",
                 "--terminal",
                 handle,
                 "--title",
                 new_title.trim(),
                 "--json",
             ]);
-            let fb_out =
-                run_cmd_with_timeout(fb, Duration::from_secs(5), "`orca terminal rename`").await?;
-            if fb_out.status.success() {
+            let pane_ok = run_cmd_with_timeout(
+                pane_cmd,
+                Duration::from_secs(5),
+                "`orca terminal set-pane-title`",
+            )
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+            if primary_ok || pane_ok {
                 return Ok(());
             }
         }
+    } else if primary_ok {
+        return Ok(());
     }
     Err(anyhow!(
         "orca rename failed ({}): {}",
@@ -3770,5 +3779,18 @@ mod tests {
         assert!(!sessions[2].is_folder_workspace());
         assert!(sessions[2].can_cli_focus());
         assert_eq!(sessions[2].display_subtitle().as_deref(), Some("research · PR 681"));
+
+        // Verify rename CLI arguments: terminal tabs use `terminal rename`, chats use `chat rename`.
+        let term_args = build_orca_rename_args(&sessions[0], "Voice VAD Tuning").unwrap();
+        assert_eq!(
+            term_args,
+            vec!["terminal", "rename", "--terminal", "term_1", "--title", "Voice VAD Tuning", "--json"]
+        );
+        let chat_args = build_orca_rename_args(&sessions[1], "PR Review Summary").unwrap();
+        assert_eq!(
+            chat_args,
+            vec!["chat", "rename", "--session", "chat_1", "--name", "PR Review Summary", "--json"]
+        );
+        assert!(build_orca_rename_args(&sessions[0], "   ").is_none());
     }
 }

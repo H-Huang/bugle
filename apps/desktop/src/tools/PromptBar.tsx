@@ -384,7 +384,7 @@ export const PromptBar = memo(function PromptBar({
                     ? "Ask a question against the transcript or Dashcam memory..."
                     : activeTargetKind === "focusedAppAiDraft"
                       ? "Describe what AI should draft & paste..."
-                      : "Ask about your screen or Dashcam memory..."
+                      : "Ask about your screen, Dashcam, or Bugle settings..."
           }
           value={promptInput}
           onChange={(e) => {

@@ -7,6 +7,7 @@ import {
   Download,
   KeyRound,
   Loader2,
+  MessageSquare,
   RotateCcw,
   ShieldCheck,
   Sparkles,
@@ -461,6 +462,41 @@ export const WelcomeFlow = memo(function WelcomeFlow({
             }`}
             style={{ width: `${progressPct}%` }}
           />
+        </div>
+      </div>
+
+      {/* Discoverability callout: conversational chat for everything including settings & how-to */}
+      <div
+        data-testid="welcome-chat-capabilities"
+        className="rounded-2xl border border-sky-400/20 bg-sky-500/[0.06] p-3 text-left"
+      >
+        <div className="flex items-start gap-2">
+          <MessageSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-300" />
+          <div className="min-w-0">
+            <div className="text-[11.5px] font-semibold text-sky-100">
+              Talk or chat with {BRAND.name} about anything — including settings
+            </div>
+            <p className="mt-0.5 text-[10.5px] leading-snug text-slate-300">
+              No need to hunt through menus. Ask about your screen, check what{" "}
+              {BRAND.name} supports, or describe what you want changed in plain
+              English (with preview &amp; 1-click Undo):
+            </p>
+            <div className="mt-1.5 flex flex-wrap gap-1">
+              {[
+                "“Turn off the floating pill”",
+                "“Can Bugle ignore Spotify?”",
+                "“Stop auto-submitting on a timer”",
+                "“How does Voice Lock work?”",
+              ].map((example) => (
+                <span
+                  key={example}
+                  className="rounded-full border border-sky-300/20 bg-slate-950/45 px-2 py-0.5 text-[9.5px] text-sky-100/90"
+                >
+                  {example}
+                </span>
+              ))}
+            </div>
+          </div>
         </div>
       </div>
 

@@ -332,6 +332,7 @@ export const mockApi = {
   refreshWorkBrief: vi.fn(),
   listThreadCatchupCards: vi.fn(),
   revertThreadAutoRename: vi.fn(),
+  askSettingsAssistant: vi.fn(),
   onAnchorPillVoice: vi.fn(),
   onPromptBarVoice: vi.fn(),
   onOwnerVoiceLevel: vi.fn(),
@@ -846,6 +847,15 @@ export function resetHudAppMocks() {
   mockApi.refreshWorkBrief.mockResolvedValue(null);
   mockApi.listThreadCatchupCards.mockResolvedValue([]);
   mockApi.revertThreadAutoRename.mockResolvedValue(false);
+  mockApi.askSettingsAssistant.mockResolvedValue({
+    llmUsed: false,
+    modelLabel: null,
+    supportStatus: "info",
+    answer: "",
+    proposedChanges: [],
+    relatedSettingIds: [],
+    followUpHint: null,
+  });
   mockApi.onAnchorPillVoice.mockResolvedValue(() => {});
   mockApi.onPromptBarVoice.mockResolvedValue(() => {});
   mockApi.onOwnerVoiceLevel.mockResolvedValue(() => {});

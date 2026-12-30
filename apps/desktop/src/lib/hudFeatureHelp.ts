@@ -29,6 +29,8 @@ export interface HudFeatureHelpResult {
 export type ParsedHudHelpAction =
   | { kind: "open"; tab: SettingsTabKey; settingId: string }
   | { kind: "toggle"; settingId: string; nextValue: boolean }
+  | { kind: "applyPatch"; cardId: string }
+  | { kind: "undoPatch"; cardId: string }
   | { kind: "askScreen"; prompt: string };
 
 const QUICK_TOGGLE_SPECS: Record<string, HudQuickToggleSpec> = {
@@ -531,6 +533,14 @@ export function parseHudHelpActionPayload(
     const val = rest.slice(sep + 1);
     if (val !== "true" && val !== "false") return null;
     return { kind: "toggle", settingId, nextValue: val === "true" };
+  }
+  if (payload.startsWith("hud-help:apply-patch:")) {
+    const cardId = payload.slice("hud-help:apply-patch:".length).trim();
+    return cardId ? { kind: "applyPatch", cardId } : null;
+  }
+  if (payload.startsWith("hud-help:undo-patch:")) {
+    const cardId = payload.slice("hud-help:undo-patch:".length).trim();
+    return cardId ? { kind: "undoPatch", cardId } : null;
   }
   if (payload.startsWith("hud-help:ask-screen:")) {
     return {

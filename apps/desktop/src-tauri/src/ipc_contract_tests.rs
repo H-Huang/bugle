@@ -512,3 +512,98 @@ fn owner_voiceprint_json_contract_and_legacy_settings_defaults_match_ts() {
     assert!(!parsed.stt.owner_voice_lock_strict_manual);
     assert!((parsed.stt.owner_voice_lock_threshold - 0.38).abs() < 1e-5);
 }
+
+fn extract_settings_assistant_accounted_paths(ts_src: &str) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+
+    // 1. Extract `settingsPath: "..."` entries from SETTINGS_CAPABILITIES.
+    for line in ts_src.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("settingsPath:") {
+            let val = rest.trim().trim_end_matches(',').trim();
+            if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+                paths.insert(val[1..val.len() - 1].to_string());
+            }
+        }
+    }
+
+    // 2. Extract keys from `export const NON_CHAT_SETTINGS_PATHS: ... = { ... };`.
+    if let Some(start_idx) = ts_src.find("export const NON_CHAT_SETTINGS_PATHS") {
+        let block = &ts_src[start_idx..];
+        if let Some(brace_open) = block.find('{') {
+            let after_open = &block[brace_open + 1..];
+            if let Some(brace_close) = after_open.find("};") {
+                for line in after_open[..brace_close].lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with("//") {
+                        continue;
+                    }
+                    if let Some(colon_idx) = trimmed.find(':') {
+                        let raw_key = trimmed[..colon_idx].trim();
+                        let key = raw_key
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .unwrap_or(raw_key);
+                        if !key.is_empty() {
+                            paths.insert(key.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    paths
+}
+
+#[test]
+fn app_settings_fields_are_accounted_for_in_settings_assistant_registry() {
+    let ts_path = tauri_root().join("../src/lib/settingsAssistant.ts");
+    let ts_src = std::fs::read_to_string(&ts_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", ts_path.display()));
+    let accounted = extract_settings_assistant_accounted_paths(&ts_src);
+    assert!(
+        accounted.len() >= 30,
+        "expected >= 30 accounted settings paths in settingsAssistant.ts, got {}",
+        accounted.len()
+    );
+
+    let default_json = serde_json::to_value(AppSettings::default()).unwrap();
+    let root = default_json
+        .as_object()
+        .expect("AppSettings must serialize as a JSON object");
+
+    let mut missing = Vec::new();
+    for (top_key, val) in root {
+        // If the entire top-level object/field is explicitly accounted for (e.g. primaryModel,
+        // hotkeys, excludeFromCapture), we're covered.
+        if accounted.contains(top_key) {
+            continue;
+        }
+        // Otherwise, if it's a nested settings struct (stt, dashcam, anchorPill, workContext,
+        // ghostCursor, etc.), every child field must be explicitly registered.
+        if let Some(child_map) = val.as_object() {
+            if child_map.is_empty() {
+                missing.push(top_key.clone());
+                continue;
+            }
+            for child_key in child_map.keys() {
+                let full_path = format!("{top_key}.{child_key}");
+                if !accounted.contains(&full_path) {
+                    missing.push(full_path);
+                }
+            }
+        } else {
+            missing.push(top_key.clone());
+        }
+    }
+
+    missing.sort();
+    assert!(
+        missing.is_empty(),
+        "New AppSettings field(s) are not registered in apps/desktop/src/lib/settingsAssistant.ts: {:?}\n\
+         Add a typed capability with `settingsPath` in SETTINGS_CAPABILITIES so users can ask about & update it in chat,\n\
+         or explicitly add it to NON_CHAT_SETTINGS_PATHS if it is internal/runtime-only or unsafe to edit via chat.",
+        missing
+    );
+}

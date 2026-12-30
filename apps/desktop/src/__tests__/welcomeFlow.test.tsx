@@ -415,4 +415,13 @@ describe("WelcomeFlow Setup Checklist", () => {
     expect(legal).toHaveTextContent("Terms of Use");
     expect(legal).toHaveTextContent("MIT License");
   });
+
+  it("highlights conversational chat for settings and feature questions during onboarding", async () => {
+    render(<WelcomeFlow {...makeProps()} />);
+    const callout = screen.getByTestId("welcome-chat-capabilities");
+    expect(callout).toHaveTextContent(/including settings/i);
+    expect(callout).toHaveTextContent(/1-click Undo/i);
+    expect(callout).toHaveTextContent(/Turn off the floating pill/i);
+    expect(callout).toHaveTextContent(/Can Bugle ignore Spotify\?/i);
+  });
 });

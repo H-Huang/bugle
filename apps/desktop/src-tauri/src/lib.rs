@@ -15,6 +15,7 @@ mod fast_action;
 pub mod my_data;
 pub mod owner_voice;
 mod prompt_routing;
+pub mod settings_assistant;
 mod settings_io;
 #[cfg(test)]
 mod ipc_contract_tests;
@@ -1434,6 +1435,7 @@ pub fn run() {
             commands::refresh_work_brief,
             commands::list_thread_catchup_cards,
             commands::revert_thread_auto_rename,
+            settings_assistant::ask_settings_assistant,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| panic!("error while building {}: {e}", shared_types::brand::APP_NAME))

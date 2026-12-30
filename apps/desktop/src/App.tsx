@@ -152,7 +152,12 @@ function isSameToolRoute(
 }
 
 const PAGE_LOOKING_AT_PROMPT = "What am I looking at on this page?";
-const QUICK_PROMPTS = ["Explain screen", "Spot bugs", "Summarize"] as const;
+const QUICK_PROMPTS = [
+  "Explain screen",
+  "Spot bugs",
+  "Summarize",
+  "What can Bugle do?",
+] as const;
 const READING_QUICK_PROMPTS = [
   PAGE_LOOKING_AT_PROMPT,
   "Summarize this page",
@@ -1922,6 +1927,18 @@ export default function App() {
   );
 
   const saveSettingsSeqRef = useRef(0);
+  const settingsAssistantCardsRef = useRef<
+    Map<
+      string,
+      {
+        state: import("./lib/settingsAssistant").SettingsAssistantCardState;
+        prevSettings: AppSettings | null;
+      }
+    >
+  >(new Map());
+  const settingsAssistantHistoryRef = useRef<
+    Array<import("./lib/settingsAssistant").SettingsAssistantTurn & { ts: number }>
+  >([]);
   const handleSaveSettings = useCallback(
     async (
       next: AppSettings,
@@ -2359,19 +2376,6 @@ export default function App() {
     });
   }, []);
 
-  const handleQuickPrompt = useCallback(
-    (prompt?: string) => {
-      const flagged =
-        flaggedExcerptsRef.current.length > 0 || callActiveRef.current
-          ? formatFlaggedContext()
-          : undefined;
-      void api.captureAndAsk(prompt, flagged).catch((err) => {
-        notify(`Ask failed: ${String(err)}`);
-      });
-    },
-    [formatFlaggedContext, notify]
-  );
-
   const handleSubmitPrompt = useCallback(
     async (
       text?: string,
@@ -2383,14 +2387,185 @@ export default function App() {
           prev === "collapsed" ? "compact" : prev
         );
         if (!opts?.bypassHudHelp && !contextOverride && text?.trim()) {
-          const { matchHudFeatureHelp } = await import("./lib/hudFeatureHelp");
-          const help = matchHudFeatureHelp(
+          const [hudHelpMod, settingsAssistMod] = await Promise.all([
+            import("./lib/hudFeatureHelp"),
+            import("./lib/settingsAssistant"),
+          ]);
+          const curSettings = settingsRef.current;
+          const activeApp = focusedWindowRef.current?.appName;
+          const nowMs = Date.now();
+          // Only treat recent turns within 3 minutes as active follow-up context.
+          const recentTurns = settingsAssistantHistoryRef.current
+            .filter((t) => nowMs - t.ts <= 3 * 60 * 1000)
+            .slice(-3)
+            .map(({ prompt, answer, appliedSummary, relatedSettingIds }) => ({
+              prompt,
+              answer,
+              appliedSummary,
+              relatedSettingIds,
+            }));
+
+          const pushHistory = (
+            turn: import("./lib/settingsAssistant").SettingsAssistantTurn
+          ) => {
+            settingsAssistantHistoryRef.current = [
+              ...settingsAssistantHistoryRef.current.slice(-5),
+              { ...turn, ts: Date.now() },
+            ];
+          };
+
+          const storeCardState = (
+            cardId: string,
+            state: import("./lib/settingsAssistant").SettingsAssistantCardState,
+            prevSettings: AppSettings | null = null
+          ) => {
+            const map = settingsAssistantCardsRef.current;
+            map.set(cardId, { state, prevSettings });
+            if (map.size > 20) {
+              const oldestKey = map.keys().next().value;
+              if (oldestKey) map.delete(oldestKey);
+            }
+          };
+
+          const decision = settingsAssistMod.classifySettingsAssistantPrompt(
             text,
-            settingsRef.current,
-            focusedWindowRef.current?.appName
+            curSettings,
+            activeApp,
+            recentTurns
+          );
+
+          if (decision.shouldHandle && decision.strategy === "llm_assisted") {
+            const cardId = `hud-help-${Date.now()}-${Math.random()
+              .toString(36)
+              .slice(2, 7)}`;
+            const loadingState: import("./lib/settingsAssistant").SettingsAssistantCardState =
+              {
+                prompt: text.trim(),
+                supportStatus: "info",
+                answer: "",
+                proposedOps: [],
+                diffs: [],
+                relatedSettingIds: [],
+                applied: false,
+                undone: false,
+              };
+            const loadingCard = settingsAssistMod.buildSettingsAssistantCard(
+              cardId,
+              loadingState,
+              curSettings,
+              "streaming"
+            );
+            setCards((prev) => [loadingCard, ...prev].slice(0, 40));
+
+            let llmRes: import("./lib/settingsAssistant").SettingsAssistantResponsePayload | null =
+              null;
+            try {
+              if (typeof api.askSettingsAssistant === "function") {
+                llmRes = await api.askSettingsAssistant({
+                  prompt: text.trim(),
+                  catalogJson:
+                    settingsAssistMod.buildSettingsCatalogForLlm(curSettings),
+                  history: recentTurns,
+                });
+              }
+            } catch {
+              llmRes = null;
+            }
+
+            const liveSettings = settingsRef.current ?? curSettings;
+            if (llmRes && llmRes.llmUsed && llmRes.answer.trim()) {
+              const validated =
+                liveSettings && llmRes.proposedChanges.length > 0
+                  ? settingsAssistMod.validateAndApplySettingsPatch(
+                      liveSettings,
+                      llmRes.proposedChanges
+                    )
+                  : null;
+              const resolvedState: import("./lib/settingsAssistant").SettingsAssistantCardState =
+                {
+                  prompt: text.trim(),
+                  supportStatus: llmRes.supportStatus,
+                  answer: llmRes.answer.trim(),
+                  proposedOps: llmRes.proposedChanges,
+                  diffs: validated?.diffs ?? [],
+                  relatedSettingIds: llmRes.relatedSettingIds ?? [],
+                  followUpHint: llmRes.followUpHint ?? null,
+                  modelLabel: llmRes.modelLabel ?? null,
+                  applied: false,
+                  undone: false,
+                };
+              storeCardState(cardId, resolvedState);
+              const doneCard = settingsAssistMod.buildSettingsAssistantCard(
+                cardId,
+                resolvedState,
+                liveSettings,
+                "done"
+              );
+              setCards((prev) =>
+                prev.map((c) => (c.id === cardId ? doneCard : c))
+              );
+              pushHistory({
+                prompt: text.trim(),
+                answer: resolvedState.answer,
+                relatedSettingIds: resolvedState.relatedSettingIds,
+              });
+              return;
+            }
+
+            // Graceful offline fallback when no LLM is configured or available.
+            const legacyHelp =
+              !decision.unsupportedMatch && !decision.isFollowUp
+                ? hudHelpMod.matchHudFeatureHelp(text, liveSettings, activeApp)
+                : null;
+            if (legacyHelp) {
+              const replacementCard = { ...legacyHelp.card, id: cardId };
+              setCards((prev) =>
+                prev.map((c) => (c.id === cardId ? replacementCard : c))
+              );
+              pushHistory({
+                prompt: text.trim(),
+                answer: replacementCard.markdown,
+                relatedSettingIds: legacyHelp.matches.map((m) => m.entry.id),
+              });
+              return;
+            }
+
+            const offlineState = settingsAssistMod.buildOfflineSettingsFallback(
+              text.trim(),
+              liveSettings,
+              decision.unsupportedMatch
+            );
+            storeCardState(cardId, offlineState);
+            const doneCard = settingsAssistMod.buildSettingsAssistantCard(
+              cardId,
+              offlineState,
+              liveSettings,
+              "done"
+            );
+            setCards((prev) =>
+              prev.map((c) => (c.id === cardId ? doneCard : c))
+            );
+            pushHistory({
+              prompt: text.trim(),
+              answer: offlineState.answer,
+              relatedSettingIds: offlineState.relatedSettingIds,
+            });
+            return;
+          }
+
+          // Fast 0 ms deterministic match for direct single-setting queries.
+          const help = hudHelpMod.matchHudFeatureHelp(
+            text,
+            curSettings,
+            activeApp
           );
           if (help) {
             setCards((prev) => [help.card, ...prev].slice(0, 40));
+            pushHistory({
+              prompt: text.trim(),
+              answer: help.card.markdown,
+              relatedSettingIds: help.matches.map((m) => m.entry.id),
+            });
             return;
           }
         }
@@ -2409,6 +2584,23 @@ export default function App() {
       }
     },
     [formatFlaggedContext, notify]
+  );
+
+  const handleQuickPrompt = useCallback(
+    (prompt?: string) => {
+      if (prompt && /\b(bugle|settings?)\b/i.test(prompt)) {
+        void handleSubmitPrompt(prompt);
+        return;
+      }
+      const flagged =
+        flaggedExcerptsRef.current.length > 0 || callActiveRef.current
+          ? formatFlaggedContext()
+          : undefined;
+      void api.captureAndAsk(prompt, flagged).catch((err) => {
+        notify(`Ask failed: ${String(err)}`);
+      });
+    },
+    [formatFlaggedContext, handleSubmitPrompt, notify]
   );
 
   const handleCopyAgentBrief = useCallback(
@@ -3023,6 +3215,134 @@ export default function App() {
                 setSettings(prevSettings);
               }
               notify(`Failed to update ${spec.label}: ${String(err)}`);
+            }
+            return;
+          }
+          if (helpAction.kind === "applyPatch") {
+            const settingsAssistMod = await import("./lib/settingsAssistant");
+            const stored = settingsAssistantCardsRef.current.get(
+              helpAction.cardId
+            );
+            const currentSettings = settingsRef.current;
+            if (!stored || !currentSettings) return;
+            const validated = settingsAssistMod.validateAndApplySettingsPatch(
+              currentSettings,
+              stored.state.proposedOps
+            );
+            if (validated.diffs.length === 0) {
+              const nextState = {
+                ...stored.state,
+                applied: true,
+                undone: false,
+              };
+              settingsAssistantCardsRef.current.set(helpAction.cardId, {
+                state: nextState,
+                prevSettings: stored.prevSettings,
+              });
+              const updatedCard = settingsAssistMod.buildSettingsAssistantCard(
+                helpAction.cardId,
+                nextState,
+                currentSettings,
+                "done"
+              );
+              setCards((prev) =>
+                prev.map((c) => (c.id === helpAction.cardId ? updatedCard : c))
+              );
+              notify("Settings are already up to date");
+              return;
+            }
+            const prevSettings = currentSettings;
+            const seq = ++saveSettingsSeqRef.current;
+            setSettings(validated.nextSettings);
+            try {
+              const saved = await api.updateSettings(validated.nextSettings);
+              if (seq === saveSettingsSeqRef.current) {
+                setSettings(saved);
+              }
+              const nextState = {
+                ...stored.state,
+                diffs: validated.diffs,
+                applied: true,
+                undone: false,
+              };
+              settingsAssistantCardsRef.current.set(helpAction.cardId, {
+                state: nextState,
+                prevSettings,
+              });
+              const updatedCard = settingsAssistMod.buildSettingsAssistantCard(
+                helpAction.cardId,
+                nextState,
+                saved,
+                "done"
+              );
+              setCards((prev) =>
+                prev.map((c) => (c.id === helpAction.cardId ? updatedCard : c))
+              );
+              const appliedSummary = validated.diffs
+                .map((d) => `${d.title}: ${d.afterLabel}`)
+                .join("; ");
+              settingsAssistantHistoryRef.current = [
+                ...settingsAssistantHistoryRef.current.slice(-5),
+                {
+                  prompt: stored.state.prompt,
+                  answer: stored.state.answer,
+                  appliedSummary,
+                  relatedSettingIds: stored.state.relatedSettingIds,
+                  ts: Date.now(),
+                },
+              ];
+              notify(
+                validated.diffs.length === 1
+                  ? `Updated ${validated.diffs[0].title}`
+                  : `Updated ${validated.diffs.length} settings`
+              );
+            } catch (err) {
+              if (seq === saveSettingsSeqRef.current) {
+                setSettings(prevSettings);
+              }
+              notify(`Failed to apply settings: ${String(err)}`);
+            }
+            return;
+          }
+          if (helpAction.kind === "undoPatch") {
+            const settingsAssistMod = await import("./lib/settingsAssistant");
+            const stored = settingsAssistantCardsRef.current.get(
+              helpAction.cardId
+            );
+            const currentSettings = settingsRef.current;
+            if (!stored?.prevSettings || !currentSettings) return;
+            const restoreTarget = stored.prevSettings;
+            const seq = ++saveSettingsSeqRef.current;
+            setSettings(restoreTarget);
+            try {
+              const saved = await api.updateSettings(restoreTarget);
+              if (seq === saveSettingsSeqRef.current) {
+                setSettings(saved);
+              }
+              const nextState = {
+                ...stored.state,
+                applied: false,
+                undone: true,
+              };
+              settingsAssistantCardsRef.current.set(helpAction.cardId, {
+                state: nextState,
+                prevSettings: null,
+              });
+              const updatedCard = settingsAssistMod.buildSettingsAssistantCard(
+                helpAction.cardId,
+                nextState,
+                saved,
+                "done"
+              );
+              setCards((prev) =>
+                prev.map((c) => (c.id === helpAction.cardId ? updatedCard : c))
+              );
+              notify("Restored previous settings");
+            } catch (err) {
+              if (seq === saveSettingsSeqRef.current) {
+                setSettings(currentSettings);
+              }
+              notify(`Failed to undo settings: ${String(err)}`);
             }
             return;
           }
@@ -6162,7 +6482,10 @@ export default function App() {
                           <div className="space-y-1">
                             <MessageSquare className="mx-auto h-5 w-5 text-sky-400/85" />
                             <p className="text-[13px] font-medium text-slate-100">
-                              Ask about your screen or Dashcam memory
+                              Ask about your screen, Dashcam, or {BRAND.name} settings
+                            </p>
+                            <p className="text-[11px] leading-snug text-slate-400">
+                              Ask how features work, check what&apos;s supported, or say what to change in plain English.
                             </p>
                             <p className="text-[11.5px] text-slate-400">
                               <kbd className="rounded border border-white/15 bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
