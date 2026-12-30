@@ -3874,8 +3874,19 @@ fn sys_audio_thread_loop(
                 recent_ring.push_f32(&chunk_16k);
                 // Compute RMS over the full ~35ms resampled chunk so brief syllables aren't missed.
                 let rms = compute_rms(&chunk_16k);
-                if let Some(pcm_16k) = chunker.push(&chunk_16k, rms, TARGET_SAMPLE_RATE, 1) {
-                    emit_segment(pcm_16k, &mut epoch, &seg_pcm_tx);
+                let was_capturing = chunker.is_capturing();
+                let emitted = chunker.push(&chunk_16k, rms, TARGET_SAMPLE_RATE, 1);
+                let now_capturing = chunker.is_capturing();
+                if should_advance_vad_epoch_after_push(
+                    emitted.is_some(),
+                    was_capturing,
+                    now_capturing,
+                ) {
+                    if let Some(pcm_16k) = emitted {
+                        emit_segment(pcm_16k, &mut epoch, &seg_pcm_tx);
+                    } else {
+                        epoch = next_epoch(epoch);
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -4807,5 +4818,58 @@ mod tests {
         let (total_empty, tail_empty) = slice_ptt_tail_with_total(&[], 32_010, 4);
         assert_eq!(total_empty, 32_010);
         assert!(tail_empty.is_empty());
+    }
+
+    #[test]
+    fn sys_audio_dropped_short_burst_advances_vad_epoch_without_emitting() {
+        let mut chunker = RecordAudioChunker::new(0.0035, 20);
+        let loud = vec![0.08_f32; 560]; // ~35 ms at 16 kHz (below min utterance length)
+        let silent = vec![0.0_f32; 560];
+        let mut epoch: u64 = 1;
+        let mut emitted_count = 0usize;
+
+        // 1. Trigger capture briefly (too short to emit as a real speech segment).
+        for _ in 0..2 {
+            let was = chunker.is_capturing();
+            let emitted = chunker.push(&loud, 0.08, TARGET_SAMPLE_RATE, 1);
+            let now = chunker.is_capturing();
+            if should_advance_vad_epoch_after_push(emitted.is_some(), was, now) {
+                epoch = next_epoch(epoch);
+            }
+            if emitted.is_some() {
+                emitted_count += 1;
+            }
+        }
+        assert!(chunker.is_capturing());
+        assert_eq!(epoch, 1);
+
+        // 2. Feed silence until the sub-minimum burst drops: epoch MUST advance even though
+        //    `chunker.push` returns `None`, so downstream speaker attribution doesn't conflate
+        //    the next real utterance with the dropped burst.
+        for _ in 0..60 {
+            let was = chunker.is_capturing();
+            let emitted = chunker.push(&silent, 0.0, TARGET_SAMPLE_RATE, 1);
+            let now = chunker.is_capturing();
+            if should_advance_vad_epoch_after_push(emitted.is_some(), was, now) {
+                epoch = next_epoch(epoch);
+            }
+            if emitted.is_some() {
+                emitted_count += 1;
+            }
+        }
+        assert!(!chunker.is_capturing());
+        assert_eq!(emitted_count, 0);
+        assert_eq!(epoch, 2);
+
+        // 3. Continued silence while not capturing must NOT advance epoch again.
+        for _ in 0..10 {
+            let was = chunker.is_capturing();
+            let emitted = chunker.push(&silent, 0.0, TARGET_SAMPLE_RATE, 1);
+            let now = chunker.is_capturing();
+            if should_advance_vad_epoch_after_push(emitted.is_some(), was, now) {
+                epoch = next_epoch(epoch);
+            }
+        }
+        assert_eq!(epoch, 2);
     }
 }

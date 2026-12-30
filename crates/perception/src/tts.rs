@@ -7,7 +7,7 @@
 //!    (e.g. Kokoro-82M) with `<10 ms` atomic barge-in/stop and accurate echo-guard timing.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,11 @@ struct PcmAudioState {
     last_audio_at: Option<Instant>,
     /// Whether the stream is currently producing non-silent samples.
     actively_playing: bool,
+    /// Monotonic ID of the currently-active `hud-tts-audio-out` thread, coordinated under this
+    /// mutex so idle teardown and new sample enqueueing can never race and strand `samples`.
+    active_output_thread: Option<u64>,
+    /// Next output thread generation ID.
+    next_output_thread_id: u64,
 }
 
 impl PcmAudioState {
@@ -65,7 +70,31 @@ impl PcmAudioState {
             last_sample: 0.0,
             last_audio_at: None,
             actively_playing: false,
+            active_output_thread: None,
+            next_output_thread_id: 0,
         }
+    }
+
+    fn claim_output_thread(&mut self) -> Option<u64> {
+        if self.active_output_thread.is_some() {
+            return None;
+        }
+        self.next_output_thread_id = self.next_output_thread_id.wrapping_add(1).max(1);
+        let id = self.next_output_thread_id;
+        self.active_output_thread = Some(id);
+        Some(id)
+    }
+
+    /// Atomically transitions out of active-output state only if no audio or jobs arrived while
+    /// deciding to exit idle standby.
+    fn try_finish_idle_output_thread(&mut self, thread_id: u64, has_jobs: bool) -> bool {
+        if !self.samples.is_empty() || self.actively_playing || has_jobs {
+            return false;
+        }
+        if self.active_output_thread == Some(thread_id) {
+            self.active_output_thread = None;
+        }
+        true
     }
 }
 
@@ -94,7 +123,6 @@ fn runtime() -> &'static TtsRuntime {
         // Dedicated background Tokio worker thread so `speak_chunk` works from both sync and async
         // callers without depending on an outer Tokio runtime handle.
         let pcm_worker = pcm.clone();
-        let stream_active_worker = Arc::new(AtomicBool::new(false));
         std::thread::Builder::new()
             .name("hud-tts-worker".to_string())
             .spawn(move || {
@@ -127,13 +155,7 @@ fn runtime() -> &'static TtsRuntime {
                             continue;
                         }
 
-                        let ok = stream_openai_tts_to_pcm(
-                            &client,
-                            &job,
-                            &pcm_worker,
-                            &stream_active_worker,
-                        )
-                        .await;
+                        let ok = stream_openai_tts_to_pcm(&client, &job, &pcm_worker).await;
 
                         if !ok {
                             // Still current generation? Fall back cleanly to local macOS voice
@@ -163,30 +185,97 @@ fn runtime() -> &'static TtsRuntime {
     })
 }
 
-fn ensure_pcm_output_thread(pcm: &Arc<Mutex<PcmAudioState>>, active: &Arc<AtomicBool>) {
-    if active
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-    let pcm_clone = pcm.clone();
-    let active_clone = active.clone();
-    let _ = std::thread::Builder::new()
-        .name("hud-tts-audio-out".to_string())
-        .spawn(move || {
-            run_cpal_output_loop(pcm_clone, active_clone);
-        });
+fn ensure_pcm_output_thread(pcm: &Arc<Mutex<PcmAudioState>>) -> bool {
+    ensure_pcm_output_thread_with(pcm, |pcm_clone, thread_id| {
+        std::thread::Builder::new()
+            .name("hud-tts-audio-out".to_string())
+            .spawn(move || {
+                run_cpal_output_loop(pcm_clone, thread_id);
+            })
+            .map(|_| ())
+    })
 }
 
-fn run_cpal_output_loop(pcm: Arc<Mutex<PcmAudioState>>, active: Arc<AtomicBool>) {
-    struct ActiveReset(Arc<AtomicBool>);
-    impl Drop for ActiveReset {
+fn ensure_pcm_output_thread_with<F>(pcm: &Arc<Mutex<PcmAudioState>>, spawn: F) -> bool
+where
+    F: FnOnce(Arc<Mutex<PcmAudioState>>, u64) -> std::io::Result<()>,
+{
+    let Some(thread_id) = pcm.lock().claim_output_thread() else {
+        return true;
+    };
+    spawn_claimed_pcm_output_thread(pcm, thread_id, spawn)
+}
+
+fn push_pcm_samples_and_ensure_output_with<F>(
+    pcm: &Arc<Mutex<PcmAudioState>>,
+    samples: &[f32],
+    spawn: F,
+) -> bool
+where
+    F: FnOnce(Arc<Mutex<PcmAudioState>>, u64) -> std::io::Result<()>,
+{
+    let maybe_thread_id = {
+        let mut g = pcm.lock();
+        g.samples.extend(samples.iter().copied());
+        g.claim_output_thread()
+    };
+    match maybe_thread_id {
+        None => true,
+        Some(thread_id) => spawn_claimed_pcm_output_thread(pcm, thread_id, spawn),
+    }
+}
+
+fn push_pcm_samples_and_ensure_output(pcm: &Arc<Mutex<PcmAudioState>>, samples: &[f32]) -> bool {
+    push_pcm_samples_and_ensure_output_with(pcm, samples, |pcm_clone, thread_id| {
+        std::thread::Builder::new()
+            .name("hud-tts-audio-out".to_string())
+            .spawn(move || {
+                run_cpal_output_loop(pcm_clone, thread_id);
+            })
+            .map(|_| ())
+    })
+}
+
+fn spawn_claimed_pcm_output_thread<F>(
+    pcm: &Arc<Mutex<PcmAudioState>>,
+    thread_id: u64,
+    spawn: F,
+) -> bool
+where
+    F: FnOnce(Arc<Mutex<PcmAudioState>>, u64) -> std::io::Result<()>,
+{
+    if let Err(err) = spawn(pcm.clone(), thread_id) {
+        tracing::warn!(%err, "failed to spawn TTS audio output thread");
+        let mut g = pcm.lock();
+        if g.active_output_thread == Some(thread_id) {
+            g.active_output_thread = None;
+        }
+        g.samples.clear();
+        g.resample_pos = 0.0;
+        g.actively_playing = false;
+        return false;
+    }
+    true
+}
+
+fn run_cpal_output_loop(pcm: Arc<Mutex<PcmAudioState>>, thread_id: u64) {
+    struct OutputThreadReset {
+        pcm: Arc<Mutex<PcmAudioState>>,
+        thread_id: u64,
+    }
+    impl Drop for OutputThreadReset {
         fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
+            let mut g = self.pcm.lock();
+            if g.active_output_thread == Some(self.thread_id) {
+                g.active_output_thread = None;
+                g.actively_playing = false;
+            }
         }
     }
-    let _guard = ActiveReset(active);
+    let _guard = OutputThreadReset {
+        pcm: pcm.clone(),
+        thread_id,
+    };
 
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
@@ -262,18 +351,22 @@ fn run_cpal_output_loop(pcm: Arc<Mutex<PcmAudioState>>, active: Arc<AtomicBool>)
     let mut idle_since: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_millis(80));
-        let has_pending_audio = {
-            let g = pcm.lock();
-            !g.samples.is_empty() || g.actively_playing
-        };
         let has_jobs = TTS_RUNTIME
             .get()
             .is_some_and(|r| r.in_flight_jobs.load(Ordering::SeqCst) > 0);
+        let mut g = pcm.lock();
+        let has_pending_audio = !g.samples.is_empty() || g.actively_playing;
         if has_pending_audio || has_jobs {
             idle_since = None;
         } else {
             let since = *idle_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= OUTPUT_STREAM_IDLE_TIMEOUT {
+            if since.elapsed() >= OUTPUT_STREAM_IDLE_TIMEOUT
+                && g.try_finish_idle_output_thread(thread_id, has_jobs)
+            {
+                // `active_output_thread` is now cleared under `pcm.lock()`, so any subsequent
+                // producer immediately knows to spawn a fresh output thread instead of stranding
+                // samples during `drop(stream)`.
+                drop(g);
                 break;
             }
         }
@@ -370,7 +463,6 @@ async fn stream_openai_tts_to_pcm(
     client: &reqwest::Client,
     job: &NeuralTtsJob,
     pcm: &Arc<Mutex<PcmAudioState>>,
-    stream_active: &Arc<AtomicBool>,
 ) -> bool {
     let attempts = [
         ("gpt-4o-mini-tts", job.voice.as_str(), true),
@@ -424,7 +516,9 @@ async fn stream_openai_tts_to_pcm(
             continue;
         }
 
-        ensure_pcm_output_thread(pcm, stream_active);
+        if !ensure_pcm_output_thread(pcm) {
+            return false;
+        }
 
         let mut byte_stream = resp.bytes_stream();
         let mut carry: Option<u8> = None;
@@ -443,17 +537,18 @@ async fn stream_openai_tts_to_pcm(
             };
             decode_i16_le_chunk(&bytes, &mut carry, &mut decoded);
             if !decoded.is_empty() {
+                if !push_pcm_samples_and_ensure_output(pcm, &decoded) {
+                    return false;
+                }
                 pushed_any = true;
-                pcm.lock().samples.extend(decoded.iter().copied());
             }
         }
 
         if pushed_any {
             // Brief 60 ms natural breath pause between streamed sentence chunks.
             let silence_samples = (PCM_SOURCE_SAMPLE_RATE * 0.06) as usize;
-            pcm.lock()
-                .samples
-                .extend(std::iter::repeat_n(0.0f32, silence_samples));
+            let silence = vec![0.0f32; silence_samples];
+            let _ = push_pcm_samples_and_ensure_output(pcm, &silence);
             return true;
         }
     }
@@ -980,5 +1075,65 @@ mod tests {
         assert!(!cjk_chunks.is_empty());
         rest = cjk_chunker.finish();
         assert!(!rest.is_empty());
+    }
+
+    #[test]
+    fn pcm_output_thread_idle_exit_and_spawn_failure_never_strand_samples() {
+        let pcm = Arc::new(Mutex::new(PcmAudioState::new()));
+
+        // 1. Spawn failure resets active_output_thread and clears queued samples so `is_speaking()`
+        //    never wedges permanently true.
+        let spawned = push_pcm_samples_and_ensure_output_with(&pcm, &[0.25, -0.25], |_, _| {
+            Err(std::io::Error::other("simulated thread spawn failure"))
+        });
+        assert!(!spawned);
+        {
+            let g = pcm.lock();
+            assert!(g.active_output_thread.is_none());
+            assert!(g.samples.is_empty());
+            assert!(!g.actively_playing);
+        }
+
+        // 2. Claiming a thread and pushing samples while active does not spawn a duplicate thread.
+        let mut spawn_ids = Vec::new();
+        assert!(ensure_pcm_output_thread_with(&pcm, |_, id| {
+            spawn_ids.push(id);
+            Ok(())
+        }));
+        assert_eq!(spawn_ids.len(), 1);
+        let first_id = spawn_ids[0];
+
+        assert!(push_pcm_samples_and_ensure_output_with(
+            &pcm,
+            &[0.1, 0.2],
+            |_, id| {
+                spawn_ids.push(id);
+                Ok(())
+            }
+        ));
+        assert_eq!(spawn_ids.len(), 1, "active thread must be reused");
+
+        // 3. Idle exit refuses to tear down while samples remain queued.
+        assert!(!pcm.lock().try_finish_idle_output_thread(first_id, false));
+        assert_eq!(pcm.lock().active_output_thread, Some(first_id));
+
+        // 4. Once drained and idle, idle exit atomically clears `active_output_thread` so the next
+        //    pushed chunk spawns a fresh thread rather than stranding samples during stream drop.
+        pcm.lock().samples.clear();
+        assert!(pcm.lock().try_finish_idle_output_thread(first_id, false));
+        assert!(pcm.lock().active_output_thread.is_none());
+
+        assert!(push_pcm_samples_and_ensure_output_with(
+            &pcm,
+            &[0.3, 0.4],
+            |_, id| {
+                spawn_ids.push(id);
+                Ok(())
+            }
+        ));
+        assert_eq!(spawn_ids.len(), 2);
+        let second_id = spawn_ids[1];
+        assert_ne!(first_id, second_id);
+        assert_eq!(pcm.lock().active_output_thread, Some(second_id));
     }
 }

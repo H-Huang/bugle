@@ -883,11 +883,19 @@ pub fn spawn_return_auto_armed_to_standby(
         return;
     };
     session.stop_flag.store(true, Ordering::Relaxed);
+    let expected_gen = state.voice_session_gen.load(Ordering::SeqCst);
+    spawn_release_taken_session_to_standby(state, expected_gen);
+}
+
+/// Releases an already-taken Live Dictation session cleanly back into silent VAD standby (stopping
+/// any still-open CoreAudio recording stream, disarming contextual send hotkeys, and emitting
+/// `VoiceState::Idle` + Always-On status). Used both by `spawn_return_auto_armed_to_standby` and
+/// when a wake-word hot-pivot fails to start the replacement Ask listener after taking the slot.
+pub fn spawn_release_taken_session_to_standby(state: AppState, expected_gen: u64) {
     if !crate::is_voice_send_shortcut_needed(&state) {
         crate::set_cancel_auto_send_hotkey_armed(&state, false);
         crate::set_ask_send_hotkey_armed(&state, false);
     }
-    let expected_gen = state.voice_session_gen.load(Ordering::SeqCst);
 
     tauri::async_runtime::spawn(async move {
         if state.voice_session_gen.load(Ordering::SeqCst) != expected_gen

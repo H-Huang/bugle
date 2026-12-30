@@ -297,8 +297,10 @@ pub fn extract_local_user_name_from_ax(windows: &[AxWindowTexts]) -> Option<Stri
                     }
                 }
             }
-            // Google Meet / Teams / Slack / Zoom self badges: "Sam Taylor (You)" / "Sam Taylor (Me)"
-            let lower = trimmed.to_lowercase();
+            // Google Meet / Teams / Slack / Zoom self badges: "Sam Taylor (You)" / "Sam Taylor (Me)".
+            // Use ASCII lowercasing so byte indices match `trimmed` even for Unicode chars whose
+            // full lowercase expansion changes UTF-8 byte length (e.g. Turkish 'İ' -> "i\u{0307}").
+            let lower = trimmed.to_ascii_lowercase();
             for marker in [" (you)", " (me)", "(you)", "(me)"] {
                 if let Some(idx) = lower.find(marker) {
                     let candidate = trimmed[..idx].trim();
@@ -2739,6 +2741,38 @@ mod tests {
                 speaker_id: "spk-6".into(),
                 label: "Yosemite · Speaker 3".into(),
             }]
+        );
+    }
+
+    #[test]
+    fn extract_local_user_name_from_ax_handles_case_expanding_unicode_without_panicking() {
+        // Turkish capital dotted I ('İ', 2 UTF-8 bytes) expands to 3 bytes under `to_lowercase()`
+        // ("i\u{0307}"), which previously shifted byte indices and panicked or corrupted slicing.
+        let win_turkish_you = vec![AxWindowTexts {
+            title: "Zoom Meeting".into(),
+            texts: vec!["İrem Kaya (You)".into()],
+        }];
+        assert_eq!(
+            extract_local_user_name_from_ax(&win_turkish_you).as_deref(),
+            Some("İrem Kaya")
+        );
+
+        let win_turkish_me = vec![AxWindowTexts {
+            title: "Meet".into(),
+            texts: vec!["İstanbul İpek (ME)".into()],
+        }];
+        assert_eq!(
+            extract_local_user_name_from_ax(&win_turkish_me).as_deref(),
+            Some("İstanbul İpek")
+        );
+
+        let win_ascii = vec![AxWindowTexts {
+            title: "Meet".into(),
+            texts: vec!["Sam Taylor (You)".into()],
+        }];
+        assert_eq!(
+            extract_local_user_name_from_ax(&win_ascii).as_deref(),
+            Some("Sam Taylor")
         );
     }
 }
