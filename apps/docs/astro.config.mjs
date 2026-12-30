@@ -10,6 +10,9 @@ const brand = JSON.parse(
 export default defineConfig({
   site: brand.docsSite,
   base: brand.docsBasePath,
+  redirects: {
+    "/guides/quick-start": `${brand.docsBasePath}/`,
+  },
   integrations: [
     starlight({
       title: brand.name,
@@ -66,63 +69,71 @@ export default defineConfig({
         {
           label: "Start Here",
           items: [
-            { label: "Overview & Pipeline Map", link: "/" },
-            { label: "Interactive UI Showcase", slug: "guides/interactive-demo" },
-            { label: "Quick Start", slug: "guides/quick-start" },
+            { label: "Quick Start", link: "/" },
+            { label: "5-Minute Walkthrough", slug: "guides/interactive-demo" },
+            {
+              label: "Overview & Architecture Map",
+              slug: "architecture/overview-map",
+            },
           ],
         },
         {
-          label: "Speaking → Action Pipeline",
+          label: "Voice & Speech Engine",
           items: [
             {
-              label: "1. Mic & Audio Cleanup",
+              label: "Mic & Audio Cleanup",
               slug: "architecture/capture-and-dsp",
             },
             {
-              label: "2. Wake, Privacy & Safety",
+              label: "Wake Gates & Voice Lock",
               slug: "architecture/wake-gates-and-voice-lock",
             },
             {
-              label: "3. Context & Target Routing",
-              slug: "guides/voice-typing",
-            },
-            {
-              label: "4. Speech, Diff & Polish",
+              label: "Speech, Diff & Polish",
               slug: "architecture/streaming-stt-and-text",
             },
             {
-              label: "5. Turn Detection & Auto-Submit",
+              label: "Turn Detection & Auto-Submit",
               slug: "guides/auto-submit-and-keywords",
             },
-          ],
-        },
-        {
-          label: "Action Surfaces & Integrations",
-          items: [
-            {
-              label: "Ask HUD & Anchor Pill",
-              slug: "surfaces/ask-hud-and-anchor-pill",
-            },
-            {
-              label: "Record, Diarization & Dashcam",
-              slug: "surfaces/record-and-dashcam",
-            },
-            {
-              label: "Coding Agent MCP & Extensibility",
-              slug: "surfaces/mcp-and-extensibility",
-            },
-          ],
-        },
-        {
-          label: "Recipes & Reference",
-          items: [
             {
               label: "Environments & Mic Recipes",
               slug: "guides/environments-and-mics",
             },
             {
-              label: "Interactive Scenario Simulator",
+              label: "Interactive Pipeline Simulator",
               slug: "architecture/voice-pipeline",
+            },
+          ],
+        },
+        {
+          label: "Context & Screen Memory",
+          items: [
+            {
+              label: "Context & Target Routing",
+              slug: "guides/voice-typing",
+            },
+            {
+              label: "Record, Diarization & Dashcam",
+              slug: "surfaces/record-and-dashcam",
+            },
+          ],
+        },
+        {
+          label: "Local AI & HUD Surfaces",
+          items: [
+            {
+              label: "Ask HUD & Anchor Pill",
+              slug: "surfaces/ask-hud-and-anchor-pill",
+            },
+          ],
+        },
+        {
+          label: "Agent Bridge & Platform",
+          items: [
+            {
+              label: "Coding Agent MCP & Extensibility",
+              slug: "surfaces/mcp-and-extensibility",
             },
             {
               label: "Settings & Security Reference",

@@ -10,7 +10,34 @@ export type PipelineNodeId =
   | "record"
   | "mcp";
 
-export type JourneyId = "all" | "typing" | "ask" | "record" | "mcp";
+export type ComponentGroupId = "all" | "voice" | "context" | "ai" | "agent";
+
+export interface TechItem {
+  name: string;
+  runtime: string;
+  role: string;
+}
+
+export interface ComponentDocLink {
+  title: string;
+  tag: string;
+  href: string;
+  summary: string;
+}
+
+export interface ComponentGroup {
+  id: ComponentGroupId;
+  label: string;
+  shortLabel: string;
+  headline: string;
+  summary: string;
+  activeNodes: PipelineNodeId[];
+  activeEdges: string[];
+  pulsePaths: { id: string; d: string; dur: string; begin: string }[];
+  defaultSelected: string;
+  technologies: TechItem[];
+  docs: ComponentDocLink[];
+}
 
 interface SubPart {
   id: string;
@@ -27,10 +54,12 @@ interface SubPart {
 
 export interface PipelineNode {
   id: PipelineNodeId;
+  componentId: Exclude<ComponentGroupId, "all">;
   kind: "stage" | "surface";
   badge: string;
   shortLabel: string;
   microRole: string;
+  techTag: string;
   title: string;
   sidebarTitle: string;
   href: string;
@@ -39,24 +68,17 @@ export interface PipelineNode {
   subParts: SubPart[];
 }
 
-interface JourneyMode {
-  id: JourneyId;
-  label: string;
-  activeNodes: PipelineNodeId[];
-  activeEdges: string[];
-  pulsePaths: { id: string; d: string; dur: string; begin: string }[];
-  defaultSelected: string;
-}
-
 export const PIPELINE_STAGES: PipelineNode[] = [
   {
     id: "capture",
+    componentId: "voice",
     kind: "stage",
     badge: "01",
     shortLabel: "Mic",
-    microRole: "Level & denoise",
-    title: "1. Mic & Audio Cleanup",
-    sidebarTitle: "1. Mic & Audio Cleanup",
+    microRole: "cpal · DSP",
+    techTag: "cpal · 100 Hz HPF · +20 dB AGC",
+    title: "Mic & Audio Cleanup",
+    sidebarTitle: "Mic & Audio Cleanup",
     href: `${DOCS_BASE}/architecture/capture-and-dsp/`,
     summary:
       "Captures any laptop, Bluetooth, or USB/XLR mic at 16 kHz mono, removes room rumble, levels quiet microphones, and releases the OS mic completely on mute.",
@@ -90,33 +112,35 @@ export const PIPELINE_STAGES: PipelineNode[] = [
   },
   {
     id: "wake",
+    componentId: "voice",
     kind: "stage",
     badge: "02",
     shortLabel: "Guard",
-    microRole: "Wake & privacy",
-    title: "2. Wake, Privacy & Safety",
-    sidebarTitle: "2. Wake, Privacy & Safety",
+    microRole: "Silero · ANE",
+    techTag: "Silero VAD ONNX · CoreML ANE · AX",
+    title: "Wake Gates & Voice Lock",
+    sidebarTitle: "Wake Gates & Voice Lock",
     href: `${DOCS_BASE}/architecture/wake-gates-and-voice-lock/`,
     summary:
-      "Keeps Whisper asleep (~1% CPU, 0% GPU) until focus, proximity, sustained speech, and privacy rules all pass.",
+      "Keeps STT asleep (~1% CPU, 0% GPU) until focus, proximity, Silero VAD sustained speech, Owner Voice Lock, and privacy rules all pass.",
     source: "apps/desktop/src-tauri/src/always_on_voice.rs · crates/perception/src/privacy.rs",
     subParts: [
       {
         id: "wake-funnel",
         label: "4-Layer Acoustic Funnel",
-        tag: "<2 ms · ~1% CPU",
-        what: "Checks editable cursor + 30 s AFK & 18 s room-conversation cooldown → raw pre-AGC near-field SNR → Silero sustained-speech frames → opt-in Owner Voice Lock on Apple Neural Engine (~1.7 ms, wake + mid-session). Outside text inputs, runs a fast Whisper wake-word probe for 'Bugle' (configurable) after all 0%-GPU guards pass.",
-        why: "Measuring proximity *before* AGC prevents distant coworkers or YouTube speakers from getting boosted into waking the GPU.",
+        tag: "Silero ONNX · CoreML ANE",
+        what: "Checks editable cursor + 30 s AFK & 18 s room-conversation cooldown → raw pre-AGC near-field SNR → Silero VAD ONNX sustained-speech frames → opt-in Owner Voice Lock on Apple Neural Engine (~1.7 ms, wake + mid-session).",
+        why: "Measuring proximity *before* AGC prevents distant coworkers or laptop speakers from getting boosted into waking STT.",
         inputLabel: "Room audio",
         before: "Coworker talking 3 m away or laptop video",
         outputLabel: "Wake gate",
-        after: "Rejected before GPU; 300 ms pre-roll kept for you",
+        after: "Rejected before STT; 300 ms pre-roll kept for you",
         settingKey: "stt.ownerVoiceLockEnabled · stt.ownerVoiceLockThreshold",
       },
       {
         id: "wake-privacy",
         label: "Privacy Guard & Secure Input",
-        tag: "GPU Exclusion · AX",
+        tag: "ScreenCaptureKit · AX",
         what: "Blocks password boxes (AXSecureTextField + IsSecureEventInputEnabled), excludes sensitive apps & Incognito windows at the ScreenCaptureKit GPU layer, and scrubs secret tokens.",
         why: "Excluding windows at the GPU compositor layer guarantees private frames never touch RAM, OCR, Dashcam disk, or LLM prompts.",
         inputLabel: "Sensitive window",
@@ -129,12 +153,14 @@ export const PIPELINE_STAGES: PipelineNode[] = [
   },
   {
     id: "context",
+    componentId: "context",
     kind: "stage",
     badge: "03",
     shortLabel: "Context",
-    microRole: "Tiered & routed",
-    title: "3. Context & Target Routing",
-    sidebarTitle: "3. Context & Target Routing",
+    microRole: "AX · Vision OCR",
+    techTag: "dHash · macOS AX · Apple Vision OCR",
+    title: "Context & Target Routing",
+    sidebarTitle: "Context & Target Routing",
     href: `${DOCS_BASE}/guides/voice-typing/`,
     summary:
       "Uses a tiered capture & memory hierarchy plus App Adapters to understand your active desktop with minimal CPU and route speech without stealing focus.",
@@ -143,7 +169,7 @@ export const PIPELINE_STAGES: PipelineNode[] = [
       {
         id: "ctx-capture-tiers",
         label: "Capture Tiers (T0 → T2)",
-        tag: "<1 ms → 150 ms",
+        tag: "dHash · AX · Vision OCR",
         what: "Tier 0 checks window metadata + dHash diff (<1 ms, skips idle frames). Tier 1 reads the native macOS Accessibility tree (~20–50 ms). Tier 2 runs ScreenCaptureKit + Apple Vision OCR (~80–150 ms) only when AX text is sparse.",
         why: "Escalating lazily from cheapest to richest signal keeps background context near-zero overhead while still reading terminals, Electron apps, and canvas UIs.",
         inputLabel: "Desktop poll",
@@ -155,7 +181,7 @@ export const PIPELINE_STAGES: PipelineNode[] = [
       {
         id: "ctx-memory-tiers",
         label: "Memory Tiers (RAM → FTS5)",
-        tag: "3 min · Hours · Days",
+        tag: "RAM Ring · JPEG · SQLite FTS5",
         what: "Tier-1 RAM keeps ~3 min of Hot UI Moments (clicks/switches). Tier-2 Disk holds short-lived JPEG keyframes (hours). Tier-3 SQLite FTS5 indexes OCR, timelines, and transcripts for multi-day <5 ms search.",
         why: "Expiring bulky JPEGs early while keeping lightweight FTS5 text gives instant recall of last week's errors without bloating SSD storage.",
         inputLabel: "Captured frames",
@@ -180,37 +206,39 @@ export const PIPELINE_STAGES: PipelineNode[] = [
   },
   {
     id: "stt",
+    componentId: "voice",
     kind: "stage",
     badge: "04",
     shortLabel: "Speech",
-    microRole: "Dual-model STT",
-    title: "4. Speech, Diff & Polish",
-    sidebarTitle: "4. Speech, Diff & Polish",
+    microRole: "Parakeet · Whisper",
+    techTag: "Parakeet TDT ONNX · Whisper.cpp Metal",
+    title: "Speech, Diff & Polish",
+    sidebarTitle: "Speech, Diff & Polish",
     href: `${DOCS_BASE}/architecture/streaming-stt-and-text/`,
     summary:
-      "Combines Dual-Model Whisper streaming, prefix-locked diffing, and <1 ms deterministic cleanup so words feel instant yet land accurately.",
+      "Runs Parakeet TDT 0.6B v2 INT8 ONNX (default for English) or Whisper.cpp Metal (multilingual & fallback) with prefix-locked diffing and <1 ms deterministic cleanup.",
     source: "crates/dictation-core/src/engine.rs · crates/dictation-core/src/text_pipeline.rs",
     subParts: [
       {
         id: "stt-dual",
-        label: "Dual-Model Whisper",
-        tag: "Fast Draft + Heavy Polish",
-        what: "Streams greedy live partials on a fast model (base.en / base) while you speak, then runs the primary model (large-v3-turbo-q8_0, beam size 3) on pause & finalization — biased with screen & custom vocab terms.",
-        why: "Single heavy models lag behind fast speech while small models botch jargon; Dual-Model delivers snappy live feedback AND high-accuracy final phrasing.",
+        label: "Parakeet TDT & Whisper.cpp",
+        tag: "INT8 ONNX · Metal GPU",
+        what: "Defaults to NVIDIA Parakeet TDT 0.6B v2 (INT8 ONNX CPU, ~616 MB, shallow-fusion hotword biasing) for ultra-fast English dictation, with dual-model Whisper.cpp Metal (fast draft + beam-3 polish) for multilingual speech.",
+        why: "Parakeet TDT runs fast on P-core CPU without GPU contention or dual-model downloads, while Whisper.cpp covers 90+ languages with screen-context prompting.",
         inputLabel: "Live audio",
         before: "Fast continuous sentence with technical jargon",
-        outputLabel: "Two-pass STT",
-        after: "Instant draft live → beam-3 polish on pause",
-        settingKey: "stt.model · stt.streamingModel · stt.finalPassBeamSize",
+        outputLabel: "Biased STT",
+        after: "Low-latency streaming + accurate custom terms",
+        settingKey: "stt.engine · stt.model · stt.finalPassBeamSize",
       },
       {
         id: "stt-diff",
         label: "Prefix-Locked Diff & Rollover",
         tag: "LiveDictationEngine",
-        what: "Locks confirmed earlier words in place while only revising the trailing unstable tail, and smoothly rolls past Whisper's 30 s window (~25 s overlap merge).",
-        why: "Without prefix locking, tiny Whisper punctuation/word jitter on earlier words would trigger jarring runaway backspaces across your prompt.",
+        what: "Locks confirmed earlier words in place while only revising the trailing unstable tail, and smoothly rolls past long utterance windows with overlap merging.",
+        why: "Without prefix locking, tiny punctuation or word jitter on earlier words would trigger jarring runaway backspaces across your prompt.",
         inputLabel: "New partial",
-        before: "Whisper revises word #12 in a 20-word prompt",
+        before: "Decoder revises word #12 in a 20-word prompt",
         outputLabel: "Minimal edit",
         after: "Prefix locked; only trailing delta backspaced",
         settingKey: "stt.language",
@@ -219,7 +247,7 @@ export const PIPELINE_STAGES: PipelineNode[] = [
         id: "stt-cleanup",
         label: "<1 ms Cleanup & Smart Polish",
         tag: "Deterministic + Opt-In LLM",
-        what: "DictationTextPipeline strips standalone fillers ('um/uh') and rewrites custom vocabulary aliases in <1 ms; optional Smart Polish LLM triggers *only* when Whisper confidence is low.",
+        what: "DictationTextPipeline strips standalone fillers ('um/uh') and rewrites custom vocabulary aliases in <1 ms; optional Smart Polish LLM triggers *only* when transcription confidence is low.",
         why: "Keeping cleanup deterministic by default adds zero latency and never hallucinates rewrites, reserving LLM polish strictly for low-confidence rescues.",
         inputLabel: "Raw transcript",
         before: '"Um, check the, uh, orka clippy build"',
@@ -231,15 +259,17 @@ export const PIPELINE_STAGES: PipelineNode[] = [
   },
   {
     id: "submit",
+    componentId: "voice",
     kind: "stage",
     badge: "05",
     shortLabel: "Turn",
-    microRole: "Safe auto-send",
-    title: "5. Turn Detection & Auto-Submit",
-    sidebarTitle: "5. Turn Detection & Auto-Submit",
+    microRole: "Smart Turn ONNX",
+    techTag: "Smart Turn ONNX · CGEventPostToPid",
+    title: "Turn Detection & Auto-Submit",
+    sidebarTitle: "Turn Detection & Auto-Submit",
     href: `${DOCS_BASE}/guides/auto-submit-and-keywords/`,
     summary:
-      "Detects end-of-turn safely using per-app policy tiers, acoustic Smart Turn prosody, Switch-to-Submit, and grammar-guarded spoken keywords.",
+      "Detects end-of-turn safely using per-app policy tiers, Smart Turn ONNX prosody, Switch-to-Submit, and grammar-guarded spoken keywords.",
     source: "crates/dictation-core/src/turn_detector.rs · crates/dictation-core/src/auto_submit.rs",
     subParts: [
       {
@@ -285,12 +315,14 @@ export const PIPELINE_STAGES: PipelineNode[] = [
 export const ACTION_SURFACES: PipelineNode[] = [
   {
     id: "submit",
+    componentId: "voice",
     kind: "surface",
-    badge: "Surface",
+    badge: "Voice",
     shortLabel: "Type & Submit",
-    microRole: "AI tools & chat",
+    microRole: "Pane & PID Enter",
+    techTag: "Orca CLI · CGEventPostToPid",
     title: "Type & Auto-Submit",
-    sidebarTitle: "5. Turn Detection & Auto-Submit",
+    sidebarTitle: "Turn Detection & Auto-Submit",
     href: `${DOCS_BASE}/guides/auto-submit-and-keywords/`,
     summary:
       "The primary hands-free coding loop: stream polished speech directly into any editable app and dispatch Enter cleanly even after you walk away.",
@@ -324,10 +356,12 @@ export const ACTION_SURFACES: PipelineNode[] = [
   },
   {
     id: "ask",
+    componentId: "ai",
     kind: "surface",
-    badge: "Surface",
+    badge: "Local AI",
     shortLabel: "Ask HUD & Pill",
-    microRole: "Screen & highlight Q&A",
+    microRole: "Qwen3.5 Metal GGUF",
+    techTag: "Qwen3.5 GGUF · llama.cpp Metal · Tauri Overlay",
     title: "Ask HUD & Anchor Pill",
     sidebarTitle: "Ask HUD & Anchor Pill",
     href: `${DOCS_BASE}/surfaces/ask-hud-and-anchor-pill/`,
@@ -339,7 +373,7 @@ export const ACTION_SURFACES: PipelineNode[] = [
         id: "surf-ask-pill",
         label: "Ask HUD Wake Word & Anchor Pill",
         tag: '"Bugle" · Zero Focus Steal',
-        what: "Say your configurable Ask HUD Wake Word (default 'Bugle') from any app — hot-pivoting away from text boxes with 0 leaked keystrokes and a grammar guard — or press ⌥Space / highlight text for the floating Anchor Pill with 1.8 s Continue-to-Amend.",
+        what: "Say your configurable Ask HUD Wake Word (default 'Bugle') from any app — hot-pivoting away from text boxes with 0 leaked keystrokes — or highlight text for the floating ✨ Explain Anchor Pill.",
         why: "Separating wake-word Q&A from Focus-Armed typing lets you ask Bugle a question mid-workflow without switching windows or polluting your editor input.",
         inputLabel: "Wake word or selection",
         before: '"Bugle, why did this panic?" while cursor is in Orca',
@@ -350,8 +384,8 @@ export const ACTION_SURFACES: PipelineNode[] = [
       {
         id: "surf-ask-llm",
         label: "Local Metal LLM & Isolation",
-        tag: "Qwen3.5 · <untrusted_context>",
-        what: "Runs local SHA-256-verified Qwen3.5 Metal GGUF out of the box (or BYO OpenAI/Anthropic/Gemini/Ollama), scrubbing secrets and wrapping screen text in <untrusted_context> tags.",
+        tag: "Qwen3.5 GGUF · <untrusted_context>",
+        what: "Runs local SHA-256-verified Qwen3.5 Metal GGUF out of the box via llama.cpp (or BYO OpenAI/Anthropic/Gemini/Ollama), scrubbing secrets and wrapping screen text in <untrusted_context> tags.",
         why: "Webpages and logs can contain hidden prompt injections or API keys — framing screen data as untrusted and redacting secrets prevents hijacking or leaks.",
         inputLabel: "Captured screen",
         before: "Browser page containing untrusted text + env vars",
@@ -363,10 +397,12 @@ export const ACTION_SURFACES: PipelineNode[] = [
   },
   {
     id: "record",
+    componentId: "context",
     kind: "surface",
-    badge: "Surface",
+    badge: "Memory",
     shortLabel: "Record & Dashcam",
-    microRole: "Calls & local memory",
+    microRole: "CAM++ ANE · FTS5",
+    techTag: "ScreenCaptureKit · CAM++ CoreML ANE · SQLite FTS5",
     title: "Record, Diarization & Dashcam",
     sidebarTitle: "Record, Diarization & Dashcam",
     href: `${DOCS_BASE}/surfaces/record-and-dashcam/`,
@@ -377,9 +413,9 @@ export const ACTION_SURFACES: PipelineNode[] = [
       {
         id: "surf-rec-diarize",
         label: "Dual-Stream + ANE Diarization",
-        tag: "Mic + System · CAM++",
-        what: "Captures your mic ('Me') and remote system audio on separate channels, clustering remote voices with CAM++ 192-D CoreML embeddings on the Apple Neural Engine.",
-        why: "Separating mic from system output guarantees your voice is never mislabeled, and running CAM++ on ANE leaves Metal GPU free for Whisper.",
+        tag: "Mic + System · CAM++ 192-D",
+        what: "Captures your mic ('Me') and remote system audio on separate channels via ScreenCaptureKit, clustering remote voices with CAM++ 192-D CoreML embeddings on the Apple Neural Engine.",
+        why: "Separating mic from system output guarantees your voice is never mislabeled, and running CAM++ on ANE leaves Metal GPU free for inference.",
         inputLabel: "Meeting audio",
         before: "Your mic + Zoom/Meet multi-speaker output",
         outputLabel: "Labeled transcript",
@@ -389,7 +425,7 @@ export const ACTION_SURFACES: PipelineNode[] = [
       {
         id: "surf-rec-dashcam",
         label: "Local Dashcam & Egress Guard",
-        tag: "0600 SQLite · No Cloud",
+        tag: "0600 SQLite FTS5 · No Cloud",
         what: "Indexes non-excluded screens in local 0600 SQLite FTS5 with tiered retention (RAM hot moments → hourly JPEGs → multi-day text) and supports retroactive clip saving.",
         why: "Passive Dashcam audio is hard-blocked from cloud STT providers even if you use cloud STT for dictation, so background audio never uploads silently.",
         inputLabel: "Rolling history",
@@ -402,22 +438,24 @@ export const ACTION_SURFACES: PipelineNode[] = [
   },
   {
     id: "mcp",
+    componentId: "agent",
     kind: "surface",
-    badge: "Surface",
+    badge: "Agent",
     shortLabel: "Agent MCP",
-    microRole: "12 local agent tools",
+    microRole: "Stdio MCP · 12 tools",
+    techTag: "bugle-mcp Stdio · Attention Queue · 0600 Token",
     title: "Coding Agent MCP & Extensibility",
     sidebarTitle: "Coding Agent MCP & Extensibility",
     href: `${DOCS_BASE}/surfaces/mcp-and-extensibility/`,
     summary:
-      "Connects external coding agents to Bugle's live screen, timeline, transcripts, and HUD cards over local stdio MCP — plus JSON-extensible tools and adapters.",
+      "Connects external coding agents to Bugle's live screen, timeline, transcripts, and Attention Queue over local stdio MCP — plus SHA-256-pinned JSON tools and adapters.",
     source: "crates/mcp-server/ · apps/desktop/src-tauri/src/http_server.rs",
     subParts: [
       {
         id: "surf-mcp-tools",
-        label: "12 Local MCP Tools",
-        tag: "bugle-mcp",
-        what: "One-click setup for Claude Code, Cursor, Antigravity, and Orca exposes capture_screen, get_current_context, search_memory, get_timeline, get_transcript_window, save_clip, and push_hud_card.",
+        label: "12 Local MCP Tools & Attention Queue",
+        tag: "bugle-mcp · Auto-Next",
+        what: "One-click setup for Claude Code, Cursor, Antigravity, Codex, and Orca exposes capture_screen, get_current_context, search_memory, get_timeline, get_transcript_window, save_clip, and push_attention_item.",
         why: "Agents get fresh, non-focus-stealing desktop eyes and ears locally without uploading continuous screenshots to third-party services.",
         inputLabel: "Agent request",
         before: "capture_screen or search_memory('clippy error')",
@@ -453,55 +491,209 @@ const PATH_RECORD_DIRECT =
 const PATH_MCP_DIRECT =
   "M 142 148 H 314 V 240 Q 314 250 324 250 H 682";
 
-export const JOURNEY_MODES: JourneyMode[] = [
+export const COMPONENT_GROUPS: ComponentGroup[] = [
   {
     id: "all",
-    label: "All Flows",
-    activeNodes: ["capture", "wake", "context", "stt", "submit", "ask", "record", "mcp"],
-    activeEdges: ["s12", "s23", "s34", "s45", "bType", "bAsk", "bRecord", "bMcp"],
+    label: "All Components",
+    shortLabel: "All",
+    headline: "End-to-End Local Architecture",
+    summary:
+      "Every stage runs 100% locally in Rust + Tauri v2 across CPU, Metal GPU, and Apple Neural Engine. Pick a component tab above to isolate its pipeline path, tech stack, and dedicated docs.",
+    activeNodes: [
+      "capture",
+      "wake",
+      "context",
+      "stt",
+      "submit",
+      "ask",
+      "record",
+      "mcp",
+    ],
+    activeEdges: [
+      "s12",
+      "s23",
+      "s34",
+      "s45",
+      "bType",
+      "bAsk",
+      "bRecord",
+      "bMcp",
+    ],
     pulsePaths: [
       { id: "p-type", d: PATH_TYPE, dur: "3.8s", begin: "0s" },
       { id: "p-ask", d: PATH_ASK, dur: "3.8s", begin: "1.9s" },
       { id: "p-rec", d: PATH_RECORD_BUS, dur: "4.2s", begin: "0.95s" },
     ],
-    defaultSelected: "stage:context",
+    defaultSelected: "stage:stt",
+    technologies: [
+      { name: "Parakeet TDT 0.6B v2", runtime: "INT8 ONNX · CPU", role: "Default English STT" },
+      { name: "Whisper.cpp", runtime: "Metal GPU", role: "Multilingual & fallback STT" },
+      { name: "Silero VAD + Voice Lock", runtime: "ONNX · CoreML ANE", role: "0%-GPU wake gating" },
+      { name: "Smart Turn", runtime: "ONNX Prosody", role: "End-of-turn auto-submit" },
+      { name: "Qwen3.5 GGUF", runtime: "llama.cpp · Metal", role: "Local Ask & Explain LLM" },
+      { name: "CAM++ 192-D", runtime: "CoreML ANE", role: "Meeting speaker diarization" },
+      { name: "SQLite FTS5", runtime: "0600 Local DB", role: "Tiered Dashcam search" },
+      { name: "bugle-mcp", runtime: "Stdio MCP", role: "12 local coding-agent tools" },
+    ],
+    docs: [
+      {
+        title: "Voice & Speech Engine",
+        tag: "6 guides",
+        href: `${DOCS_BASE}/architecture/streaming-stt-and-text/`,
+        summary: "Mic DSP, Silero VAD, Owner Voice Lock, Parakeet TDT / Whisper, Smart Turn, and mic recipes.",
+      },
+      {
+        title: "Context & Screen Memory",
+        tag: "2 guides",
+        href: `${DOCS_BASE}/guides/voice-typing/`,
+        summary: "Tiered T0→T2 AX/OCR capture, App Adapters, CAM++ meeting diarization, and local SQLite FTS5 Dashcam.",
+      },
+      {
+        title: "Local AI & HUD Surfaces",
+        tag: "1 guide",
+        href: `${DOCS_BASE}/surfaces/ask-hud-and-anchor-pill/`,
+        summary: "Embedded Qwen3.5 Metal GGUF, floating ✨ Explain Anchor Pill, Ask HUD wake word, and prompt fencing.",
+      },
+      {
+        title: "Agent Bridge & Platform",
+        tag: "2 guides",
+        href: `${DOCS_BASE}/surfaces/mcp-and-extensibility/`,
+        summary: "12 stdio MCP tools, Attention Queue & Auto-Next, JSON extensibility, and security/settings reference.",
+      },
+    ],
   },
   {
-    id: "typing",
-    label: "Voice Type",
-    activeNodes: ["capture", "wake", "context", "stt", "submit"],
+    id: "voice",
+    label: "Voice & Speech Engine",
+    shortLabel: "Voice & Speech",
+    headline: "Voice & Speech Engine",
+    summary:
+      "Low-latency, always-on voice pipeline from raw mic capture to safe hands-free submission — staying at ~1% CPU until you actually speak into a valid target.",
+    activeNodes: ["capture", "wake", "stt", "submit"],
     activeEdges: ["s12", "s23", "s34", "s45", "bType"],
     pulsePaths: [
-      { id: "p-t1", d: PATH_TYPE, dur: "3.2s", begin: "0s" },
-      { id: "p-t2", d: PATH_TYPE, dur: "3.2s", begin: "1.6s" },
+      { id: "p-v1", d: PATH_TYPE, dur: "3.1s", begin: "0s" },
+      { id: "p-v2", d: PATH_TYPE, dur: "3.1s", begin: "1.55s" },
     ],
     defaultSelected: "stage:stt",
+    technologies: [
+      { name: "cpal + Rust DSP", runtime: "16 kHz · 100 Hz HPF", role: "Adaptive room floor & +20 dB AGC" },
+      { name: "Silero VAD", runtime: "ONNX · <2 ms", role: "Sustained speech detection" },
+      { name: "Owner Voice Lock", runtime: "CoreML · ANE (~1.7 ms)", role: "Speaker verification gate" },
+      { name: "Parakeet TDT 0.6B v2", runtime: "INT8 ONNX · CPU", role: "Default English STT (~616 MB)" },
+      { name: "Whisper.cpp", runtime: "Metal GPU", role: "Multilingual & fallback STT" },
+      { name: "Smart Turn", runtime: "ONNX Prosody", role: "End-of-turn + Switch-to-Submit" },
+    ],
+    docs: [
+      {
+        title: "Mic & Audio Cleanup",
+        tag: "Stage 01",
+        href: `${DOCS_BASE}/architecture/capture-and-dsp/`,
+        summary: "Hot-swap capture, AirPods stereo recovery, 100 Hz HPF, and adaptive AGC.",
+      },
+      {
+        title: "Wake Gates & Voice Lock",
+        tag: "Stage 02",
+        href: `${DOCS_BASE}/architecture/wake-gates-and-voice-lock/`,
+        summary: "4-layer acoustic funnel, Owner Voice Lock on ANE, and password/privacy blocks.",
+      },
+      {
+        title: "Speech, Diff & Polish",
+        tag: "Stage 04",
+        href: `${DOCS_BASE}/architecture/streaming-stt-and-text/`,
+        summary: "Parakeet TDT, Whisper.cpp, prefix-locked diffing, and <1 ms cleanup.",
+      },
+      {
+        title: "Turn Detection & Auto-Submit",
+        tag: "Stage 05",
+        href: `${DOCS_BASE}/guides/auto-submit-and-keywords/`,
+        summary: "Smart Turn rings, Switch-to-Submit, app tiers, and guarded spoken keywords.",
+      },
+      {
+        title: "Environments & Mic Recipes",
+        tag: "Recipes",
+        href: `${DOCS_BASE}/guides/environments-and-mics/`,
+        summary: "Copy-paste presets for quiet desks, open offices, AirPods, and USB/XLR mics.",
+      },
+      {
+        title: "Interactive Pipeline Simulator",
+        tag: "Simulator",
+        href: `${DOCS_BASE}/architecture/voice-pipeline/`,
+        summary: "Step through quiet mics, coworkers, and quoted keywords across every gate.",
+      },
+    ],
   },
   {
-    id: "ask",
-    label: "Ask Screen",
-    activeNodes: ["capture", "wake", "context", "stt", "submit", "ask"],
-    activeEdges: ["s12", "s23", "s34", "s45", "bAsk"],
+    id: "context",
+    label: "Context & Screen Memory",
+    shortLabel: "Context & Memory",
+    headline: "Context & Screen Memory",
+    summary:
+      "Lazy desktop awareness and strictly local rolling memory — escalating from <1 ms dHash checks to macOS Accessibility and Vision OCR, paired with dual-stream meeting diarization.",
+    activeNodes: ["wake", "context", "record"],
+    activeEdges: ["s23", "s34", "bRecordDirect"],
+    pulsePaths: [
+      { id: "p-c1", d: PATH_RECORD_DIRECT, dur: "3.4s", begin: "0s" },
+      { id: "p-c2", d: PATH_RECORD_DIRECT, dur: "3.4s", begin: "1.7s" },
+    ],
+    defaultSelected: "stage:context",
+    technologies: [
+      { name: "Tiered Capture (T0→T2)", runtime: "dHash · AX · Vision OCR", role: "Lazy <1 ms → 150 ms context" },
+      { name: "ScreenCaptureKit", runtime: "macOS GPU Layer", role: "Privacy-excluded screen & call audio" },
+      { name: "CAM++ 192-D", runtime: "CoreML · ANE", role: "Remote call speaker diarization" },
+      { name: "SQLite FTS5", runtime: "0600 Local DB · <5 ms", role: "RAM → JPEG → multi-day search" },
+    ],
+    docs: [
+      {
+        title: "Context & Target Routing",
+        tag: "Stage 03",
+        href: `${DOCS_BASE}/guides/voice-typing/`,
+        summary: "Tiered AX/OCR capture, App Adapters, and 5 non-focus-stealing voice routes.",
+      },
+      {
+        title: "Record, Diarization & Dashcam",
+        tag: "Surface",
+        href: `${DOCS_BASE}/surfaces/record-and-dashcam/`,
+        summary: "Bot-free call transcription, CAM++ ANE speaker labels, and local Dashcam clips.",
+      },
+    ],
+  },
+  {
+    id: "ai",
+    label: "Local AI & HUD Surfaces",
+    shortLabel: "Local AI & HUD",
+    headline: "Local AI & HUD Surfaces",
+    summary:
+      "On-device reasoning anchored directly to what you're looking at or highlighting — powered by an embedded Metal GGUF runtime with secret scrubbing and prompt-injection fencing.",
+    activeNodes: ["context", "ask"],
+    activeEdges: ["s34", "s45", "bAsk"],
     pulsePaths: [
       { id: "p-a1", d: PATH_ASK, dur: "3.2s", begin: "0s" },
       { id: "p-a2", d: PATH_ASK, dur: "3.2s", begin: "1.6s" },
     ],
     defaultSelected: "surface:ask",
-  },
-  {
-    id: "record",
-    label: "Call & Dashcam",
-    activeNodes: ["capture", "wake", "context", "stt", "record"],
-    activeEdges: ["s12", "s23", "s34", "bRecordDirect"],
-    pulsePaths: [
-      { id: "p-r1", d: PATH_RECORD_DIRECT, dur: "3.4s", begin: "0s" },
-      { id: "p-r2", d: PATH_RECORD_DIRECT, dur: "3.4s", begin: "1.7s" },
+    technologies: [
+      { name: "Qwen3.5 GGUF", runtime: "llama.cpp · Metal GPU", role: "SHA-256-verified embedded LLM" },
+      { name: "Anchor Pill Overlay", runtime: "Tauri v2 · Zero Focus Steal", role: "Highlight-to-Explain popover" },
+      { name: "Ask HUD Wake Word", runtime: "Hot-Pivot Guard", role: "Say 'Bugle' from any app" },
+      { name: "Prompt Fencing", runtime: "<untrusted_context>", role: "Secret redaction & injection barrier" },
     ],
-    defaultSelected: "surface:record",
+    docs: [
+      {
+        title: "Ask HUD & Anchor Pill",
+        tag: "Surface",
+        href: `${DOCS_BASE}/surfaces/ask-hud-and-anchor-pill/`,
+        summary: "Screen-grounded Q&A, floating ✨ Explain pill, local Qwen3.5 runtime, and BYO providers.",
+      },
+    ],
   },
   {
-    id: "mcp",
-    label: "Agent MCP",
+    id: "agent",
+    label: "Agent Bridge & Platform",
+    shortLabel: "Agent Bridge",
+    headline: "Agent Bridge & Platform",
+    summary:
+      "Connects Claude Code, Cursor, Codex, Antigravity, and Orca to Bugle's live screen & memory over scoped local stdio MCP, with Attention Queue triage and SHA-256-pinned extensibility.",
     activeNodes: ["wake", "context", "mcp"],
     activeEdges: ["s23", "bMcpDirect"],
     pulsePaths: [
@@ -509,19 +701,39 @@ export const JOURNEY_MODES: JourneyMode[] = [
       { id: "p-m2", d: PATH_MCP_DIRECT, dur: "2.8s", begin: "1.4s" },
     ],
     defaultSelected: "surface:mcp",
+    technologies: [
+      { name: "bugle-mcp", runtime: "Stdio MCP · 12 Tools", role: "Live screen, memory & HUD bridge" },
+      { name: "Attention Queue", runtime: "Auto-Next · Orca CLI", role: "Multi-agent approval & error triage" },
+      { name: "Scoped mcp-token", runtime: "0600 Rotatable Auth", role: "Isolated from host-control routes" },
+      { name: "Manifest Pinning", runtime: "SHA-256 JSON Tools", role: "Tamper-proof custom tools & adapters" },
+    ],
+    docs: [
+      {
+        title: "Coding Agent MCP & Extensibility",
+        tag: "Surface",
+        href: `${DOCS_BASE}/surfaces/mcp-and-extensibility/`,
+        summary: "1-click MCP setup, 12 agent tools, Attention Queue, and custom JSON adapters.",
+      },
+      {
+        title: "Settings & Security Reference",
+        tag: "Reference",
+        href: `${DOCS_BASE}/architecture/end-of-turn-and-settings/`,
+        summary: "Every setting in plain English plus local-first privacy, hashing, and permission guarantees.",
+      },
+    ],
   },
 ];
 
 export const MINI_NAV_STAGES = [
-  { id: "capture", label: "1. Mic", href: `${DOCS_BASE}/architecture/capture-and-dsp/`, color: "#38bdf8" },
-  { id: "wake", label: "2. Wake & Privacy", href: `${DOCS_BASE}/architecture/wake-gates-and-voice-lock/`, color: "#38bdf8" },
-  { id: "context", label: "3. Context", href: `${DOCS_BASE}/guides/voice-typing/`, color: "#38bdf8" },
-  { id: "stt", label: "4. Speech", href: `${DOCS_BASE}/architecture/streaming-stt-and-text/`, color: "#38bdf8" },
-  { id: "submit", label: "5. Submit", href: `${DOCS_BASE}/guides/auto-submit-and-keywords/`, color: "#38bdf8" },
+  { id: "capture", label: "Mic DSP", href: `${DOCS_BASE}/architecture/capture-and-dsp/`, color: "#38bdf8" },
+  { id: "wake", label: "Wake & Lock", href: `${DOCS_BASE}/architecture/wake-gates-and-voice-lock/`, color: "#38bdf8" },
+  { id: "context", label: "Context", href: `${DOCS_BASE}/guides/voice-typing/`, color: "#38bdf8" },
+  { id: "stt", label: "Speech STT", href: `${DOCS_BASE}/architecture/streaming-stt-and-text/`, color: "#38bdf8" },
+  { id: "submit", label: "Auto-Submit", href: `${DOCS_BASE}/guides/auto-submit-and-keywords/`, color: "#38bdf8" },
 ] as const;
 
 export const MINI_NAV_SURFACES = [
-  { id: "ask", label: "Ask HUD", href: `${DOCS_BASE}/surfaces/ask-hud-and-anchor-pill/`, color: "#38bdf8" },
+  { id: "ask", label: "Ask HUD & Pill", href: `${DOCS_BASE}/surfaces/ask-hud-and-anchor-pill/`, color: "#38bdf8" },
   { id: "record", label: "Record & Dashcam", href: `${DOCS_BASE}/surfaces/record-and-dashcam/`, color: "#38bdf8" },
   { id: "mcp", label: "Agent MCP", href: `${DOCS_BASE}/surfaces/mcp-and-extensibility/`, color: "#38bdf8" },
 ] as const;

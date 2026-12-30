@@ -1749,3 +1749,179 @@ starlight-toc a[aria-current="true"] {
     grid-template-columns: 1fr;
   }
 }
+
+
+/* ==========================================================================
+   Overview & Architecture Map — Component Tech Stack & Filtered Doc Directory
+   ========================================================================== */
+
+.hud-arch-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
+.hud-comp-techbar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 0.95rem 1.2rem 1.05rem;
+  border-top: 1px solid var(--schem-border);
+  background: color-mix(in srgb, var(--schem-surface) 72%, var(--schem-bg));
+}
+
+.hud-comp-techhead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.hud-comp-techlabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.78rem;
+  color: var(--schem-muted);
+}
+
+.hud-comp-techlabel strong {
+  color: var(--schem-ink);
+  font-weight: 700;
+}
+
+.hud-comp-techsep {
+  opacity: 0.45;
+}
+
+.hud-comp-reset {
+  appearance: none;
+  border: 1px solid var(--schem-border);
+  background: var(--schem-bg);
+  color: var(--schem-accent);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.22rem 0.55rem;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.hud-comp-reset:hover {
+  border-color: var(--schem-accent);
+  background: var(--schem-surface-hover);
+}
+
+.hud-comp-techdesc {
+  margin: 0;
+  font-size: 0.81rem;
+  line-height: 1.5;
+  color: var(--schem-muted);
+}
+
+.hud-comp-techgrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+  gap: 0.5rem;
+}
+
+.hud-comp-techcard {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.52rem 0.68rem;
+  border-radius: 9px;
+  border: 1px solid var(--schem-border);
+  background: var(--schem-bg);
+}
+
+.hud-comp-techtop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.3rem;
+}
+
+.hud-comp-techname {
+  font-size: 0.77rem;
+  font-weight: 700;
+  color: var(--schem-ink);
+}
+
+.hud-comp-techrt {
+  font-family: var(--sl-font-mono);
+  font-size: 0.64rem;
+  font-weight: 600;
+  color: var(--schem-accent);
+}
+
+.hud-comp-techrole {
+  font-size: 0.72rem;
+  color: var(--schem-muted);
+  line-height: 1.35;
+}
+
+.hud-comp-docs {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.hud-comp-docs-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.4rem 1rem;
+}
+
+.hud-comp-docs-head h3 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--sl-color-white);
+  letter-spacing: -0.015em;
+}
+
+.hud-comp-docs-sub {
+  font-size: 0.78rem;
+  color: var(--sl-color-gray-3);
+}
+
+.hud-comp-docgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+
+.hud-comp-docgrid[data-cols="1"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (max-width: 720px) {
+  .hud-comp-docgrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.hud-comp-docgrid .hud-doc-card h4 {
+  margin: 0.35rem 0 0.25rem;
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--sl-color-white);
+}
+
+/* Quick Start Next-Step 2-Column Grid */
+.hud-card-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+
+@media (max-width: 720px) {
+  .hud-card-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}

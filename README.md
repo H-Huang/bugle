@@ -11,7 +11,7 @@ Runs 100% on your machine — no API key, no meeting bots, and zero telemetry re
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-38bdf8.svg)](#install-on-your-computer)
 [![Website](https://img.shields.io/badge/Website%20%26%20Guide-Live-a78bfa.svg)](https://h-huang.github.io/bugle/)
 
-**[Interactive UI Demo ↗](https://h-huang.github.io/bugle/guide/guides/interactive-demo/)** · **[Install](#install-on-your-computer)** · **[What It Does](#what-it-does)** · **[Shortcuts](#shortcuts)** · **[User Guide ↗](https://h-huang.github.io/bugle/guide/)** · **[Contributing](CONTRIBUTING.md)**
+**[5-Minute Walkthrough ↗](https://h-huang.github.io/bugle/guide/guides/interactive-demo/)** · **[Install](#install-on-your-computer)** · **[What It Does](#what-it-does)** · **[Shortcuts](#shortcuts)** · **[User Guide ↗](https://h-huang.github.io/bugle/guide/)** · **[Contributing](CONTRIBUTING.md)**
 
 </div>
 

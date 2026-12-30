@@ -1,62 +1,56 @@
 ---
-title: Overview & Pipeline Map
-description: Visual interactive map of Bugle's local-first Speaking → Action pipeline, quick start, and drill-down docs.
+title: Quick Start
+description: Get local-first hands-free voice typing, screen memory, and coding agent workflows running in two minutes.
 ---
 
-import SpeakingToActionMap from "../../components/SpeakingToActionMap";
+import { Aside, Steps } from "@astrojs/starlight/components";
 
-Bugle turns your voice and screen context into action **100% locally**. Pick a flow or click any node on the map below to jump straight into its docs.
+**TL;DR:** Everything runs **100% locally** out of the box — no API key, no meeting bots, and zero telemetry required for voice typing, Smart Auto-Submit, or on-device explanations.
 
-<div class="hud-qs-ribbon not-content">
-  <div class="hud-qs-ribbon-left">
-    <a class="hud-qs-link" href="/bugle/guide/guides/quick-start/">2-Min Quick Start →</a>
-    <a class="hud-qs-link" href="/bugle/guide/guides/interactive-demo/">Interactive UI Showcase →</a>
-    <div class="hud-qs-ribbon-keys">
-      <span class="hud-qs-chip"><kbd>⌥ Space</kbd> Mute / Talk</span>
-      <span class="hud-qs-chip"><kbd>⌥ ↩</kbd> Send now</span>
-      <span class="hud-qs-chip"><kbd>Esc</kbd> Cancel ring</span>
-    </div>
-  </div>
-</div>
+<Steps>
 
-<SpeakingToActionMap client:load />
+1. **Install & open Bugle**
+   Download the installer from the [landing page](/bugle/) (or run the one-line macOS install command from the [README](https://github.com/H-Huang/bugle#quick-install-macos-prebuilt-release)) and launch the app.
 
-## Recipes, Simulator & Reference
+2. **Allow Microphone & Accessibility**
+   - **Microphone** — transcribes your voice locally with Parakeet TDT (English) or Whisper.
+   - **Accessibility** — checks that your cursor is inside a real text field (never passwords) before waking.
 
-<div class="hud-card-grid-3 not-content" style="margin: 1rem 0 2rem;">
-  <a class="hud-doc-card" href="/bugle/guide/guides/environments-and-mics/">
+3. **Click any text box and talk**
+   Click into Orca, Claude, Cursor, Slack, or the HUD chat bar and speak naturally. Words stream in live and polish when you pause.
+
+</Steps>
+
+## The Only 3 Shortcuts You Need
+
+| Shortcut | What it does |
+| --- | --- |
+| `⌥Space` | Mute / unmute Always-On *(or Push-to-Talk if Always-On is off)* |
+| `⌥↩` | Send the current dictated message right now |
+| `Esc` | Cancel an active auto-submit countdown |
+
+<Aside type="tip">
+  **Using AirPods?** Pin your MacBook or USB mic in **Settings → Voice** so Bluetooth headphones stay in full-quality stereo. See [Environments & Mic Recipes](/bugle/guide/guides/environments-and-mics/).
+</Aside>
+
+## Continue From Here
+
+<div class="hud-card-grid-2 not-content" style="margin: 1rem 0 2rem;">
+  <a class="hud-doc-card" href="/bugle/guide/guides/interactive-demo/">
     <div class="hud-doc-card-top">
-      <span class="hud-doc-icon" data-tone="amber">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
-      </span>
-      <span class="hud-doc-tag">Presets</span>
+      <span class="hud-doc-tag">Step 2 · Interactive</span>
     </div>
-    <h3>Environments &amp; Mic Recipes</h3>
-    <p>Copy-paste presets for quiet desks, open offices, AirPods, and USB mics.</p>
-    <span class="hud-doc-card-foot">Pick your setup →</span>
+    <h3>5-Minute Walkthrough</h3>
+    <p>Click through Bugle's real floating HUD, Smart Auto-Submit ring, Attention Queue, ✨ Explain pill, and Live Call Copilot right in your browser.</p>
+    <span class="hud-doc-card-foot">Start the walkthrough →</span>
   </a>
 
-  <a class="hud-doc-card" href="/bugle/guide/architecture/voice-pipeline/">
+  <a class="hud-doc-card" href="/bugle/guide/architecture/overview-map/">
     <div class="hud-doc-card-top">
-      <span class="hud-doc-icon" data-tone="purple">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-      </span>
-      <span class="hud-doc-tag">Simulator</span>
+      <span class="hud-doc-tag">Step 3 · Architecture</span>
     </div>
-    <h3>Interactive Scenario Simulator</h3>
-    <p>Step through quiet mics, coworkers, and quoted keywords across all stages.</p>
-    <span class="hud-doc-card-foot">Run scenarios →</span>
-  </a>
-
-  <a class="hud-doc-card" href="/bugle/guide/architecture/end-of-turn-and-settings/">
-    <div class="hud-doc-card-top">
-      <span class="hud-doc-icon">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="21" y2="21"/><line x1="4" x2="20" y1="14" y2="14"/><line x1="4" x2="20" y1="7" y2="7"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="14" r="2"/><circle cx="11" cy="21" r="2"/></svg>
-      </span>
-      <span class="hud-doc-tag">Reference</span>
-    </div>
-    <h3>Settings &amp; Security Reference</h3>
-    <p>Every voice knob in plain English, plus local-first security guarantees.</p>
-    <span class="hud-doc-card-foot">Browse reference →</span>
+    <h3>Overview &amp; Architecture Map</h3>
+    <p>Explore the local ML models, audio DSP, screen memory, and MCP technologies powering each component — and filter docs by component.</p>
+    <span class="hud-doc-card-foot">Explore architecture map →</span>
   </a>
 </div>
