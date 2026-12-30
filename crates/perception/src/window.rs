@@ -67,6 +67,8 @@ pub enum InteractionKind {
     /// User manually pressed Return / Keypad Enter without Shift (`x == 1.0` when Cmd+Return).
     /// Synthetic HUD submit keystrokes are filtered out natively.
     ManualReturn,
+    /// User scrolled the mouse wheel or trackpad (debounced natively).
+    Scroll,
 }
 
 impl InteractionKind {
@@ -79,6 +81,7 @@ impl InteractionKind {
             InteractionKind::RightClick => "right_click",
             InteractionKind::BackspaceOrUndo => "backspace_or_undo",
             InteractionKind::ManualReturn => "manual_return",
+            InteractionKind::Scroll => "scroll",
         }
     }
 }
@@ -88,6 +91,23 @@ pub struct InteractionEvent {
     pub kind: InteractionKind,
     pub x: f64,
     pub y: f64,
+}
+
+/// Endpoints and click count of the most recent global text-selection pointer gesture
+/// (drag, double/triple-click, or Shift+Click) in top-left Accessibility coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectionGesture {
+    pub down_x: f64,
+    pub down_y: f64,
+    pub up_x: f64,
+    pub up_y: f64,
+    pub click_count: i32,
+}
+
+impl SelectionGesture {
+    pub fn drag_distance(&self) -> f64 {
+        (self.up_x - self.down_x).hypot(self.up_y - self.down_y)
+    }
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
@@ -140,6 +160,15 @@ pub struct SelectedTextInfo {
     pub hit_bundle_id: Option<String>,
     #[serde(default)]
     pub hit_window_title: Option<String>,
+    /// `true` when the AX element holding this selection is an editable input, text area,
+    /// URL bar, code editor, or terminal (as opposed to read-only content).
+    #[serde(default)]
+    pub is_editable: bool,
+    /// For canvas/GPU terminals (`xterm.js` in Orca/VS Code/Cursor, Ghostty, Alacritty, Kitty)
+    /// that do not expose `AXSelectedText`, holds the target PID so exact selected text is
+    /// extracted lazily (via transient Copy + clipboard restore) ONLY if the user clicks Explain.
+    #[serde(default)]
+    pub deferred_copy_pid: Option<u32>,
 }
 
 /// Fast (<1ms on macOS) computer-wide activity probe across all displays:
@@ -346,6 +375,50 @@ pub fn inspect_focused_element_editable(pid: u32) -> Option<bool> {
     }
 }
 
+/// Returns the endpoints and click count of the most recent text-selection gesture on macOS.
+pub fn last_selection_gesture() -> Option<SelectionGesture> {
+    #[cfg(target_os = "macos")]
+    {
+        let (down_x, down_y, up_x, up_y, click_count) =
+            crate::macos_ffi::macos_last_selection_gesture()?;
+        Some(SelectionGesture {
+            down_x,
+            down_y,
+            up_x,
+            up_y,
+            click_count,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Fast (<3ms) check whether a drag/multi-click gesture occurred strictly inside a canvas or
+/// GPU-rendered terminal pane (`xterm.js` `xterm-screen` in Orca/VS Code/Cursor, or inner content
+/// area of Ghostty/Alacritty/Kitty/WezTerm). Never touches the clipboard.
+pub fn is_canvas_terminal_selection_surface(pid: u32, gesture: SelectionGesture) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        crate::macos_ffi::ax_canvas_terminal_selection_surface(
+            pid as i32,
+            gesture.down_x,
+            gesture.down_y,
+            gesture.up_x,
+            gesture.up_y,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, gesture);
+        false
+    }
+}
+
 /// Fast (<3ms) selected-text lookup for the focused element of `pid` (used by Highlight-to-Ask).
 /// Returns `None` on unsupported platforms, for password fields, or when selection is empty / too long.
 pub fn inspect_selected_text(pid: u32) -> Option<SelectedTextInfo> {
@@ -440,6 +513,7 @@ extern "C" fn on_macos_interaction(kind: u32, x: f64, y: f64) {
         5 => InteractionKind::RightClick,
         6 => InteractionKind::BackspaceOrUndo,
         7 => InteractionKind::ManualReturn,
+        8 => InteractionKind::Scroll,
         _ => return,
     };
     if let Some(tx) = INTERACTION_TX.get() {

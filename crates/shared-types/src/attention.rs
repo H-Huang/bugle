@@ -379,6 +379,7 @@ pub struct AttentionHistoryEntry {
 pub struct AttentionQueueState {
     items: Vec<AttentionItem>,
     history: std::collections::VecDeque<AttentionHistoryEntry>,
+    pending_persist: Vec<AttentionHistoryEntry>,
 }
 
 impl AttentionQueueState {
@@ -396,7 +397,7 @@ impl AttentionQueueState {
         if self.history.len() >= MAX_ATTENTION_HISTORY {
             self.history.pop_front();
         }
-        self.history.push_back(AttentionHistoryEntry {
+        let entry = AttentionHistoryEntry {
             ts: now,
             action: action.to_string(),
             item_id: item.id.clone(),
@@ -407,7 +408,17 @@ impl AttentionQueueState {
             title: item.title.clone(),
             preview: item.preview.clone(),
             detail,
-        });
+        };
+        if self.pending_persist.len() >= 256 {
+            self.pending_persist.remove(0);
+        }
+        self.pending_persist.push(entry.clone());
+        self.history.push_back(entry);
+    }
+
+    /// Drains newly recorded transition entries waiting to be persisted to `memory.db`.
+    pub fn drain_pending_history(&mut self) -> Vec<AttentionHistoryEntry> {
+        std::mem::take(&mut self.pending_persist)
     }
 
     /// Returns up to `limit` newest Attention Queue transitions (most recent first).

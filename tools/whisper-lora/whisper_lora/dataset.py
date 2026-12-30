@@ -6,7 +6,8 @@ import hashlib
 import json
 import os
 import platform
-from dataclasses import asdict, dataclass
+import re
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -153,6 +154,9 @@ def load_voice_dataset_manifest(
             quality = _normalize_quality(rec.get("labelQuality") or rec.get("label_quality"))
             speaker_id = rec.get("speakerId") or rec.get("speaker_id")
             app_category = str(rec.get("appCategory") or rec.get("app_category") or "")
+            # Never train on clips the user explicitly excluded in the Voice Dataset Inspector.
+            if rec.get("excludedFromTraining") or rec.get("excluded_from_training"):
+                continue
             # Never train on un-corrected `record_flag` mishears (known wrong text until fixed!).
             if app_category.startswith("record_flag") and quality != "gold_user_edit":
                 continue
@@ -235,6 +239,8 @@ def load_dev_recorder_clips(dev_recorder_dir: Path) -> list[VoiceSample]:
                 rec = json.loads(meta_path.read_text(encoding="utf-8"))
             except Exception:
                 continue
+            if rec.get("excludedFromTraining") or rec.get("excluded_from_training"):
+                continue
             text = (
                 rec.get("correctedText")
                 or rec.get("finalText")
@@ -270,6 +276,8 @@ def load_dev_recorder_clips(dev_recorder_dir: Path) -> list[VoiceSample]:
             try:
                 rec = json.loads(manifest_path.read_text(encoding="utf-8"))
             except Exception:
+                continue
+            if rec.get("excludedFromTraining") or rec.get("excluded_from_training"):
                 continue
             corrected = (rec.get("correctedText") or rec.get("userCorrectedText") or "").strip()
             if not corrected:
@@ -332,14 +340,181 @@ def load_custom_manifest(manifest_path: Path) -> list[VoiceSample]:
     return samples
 
 
+@dataclass(frozen=True)
+class SampleHygiene:
+    status: str  # "clean" | "needs_review" | "quarantined"
+    reasons: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    raw_duration_secs: float = 0.0
+    trimmed_duration_secs: float = 0.0
+    speech_rms: float = 0.0
+    peak_rms: float = 0.0
+    word_count: int = 0
+    words_per_sec: float = 0.0
+
+    def to_dict(self) -> dict:
+        return {
+            "status": self.status,
+            "reasons": list(self.reasons),
+            "warnings": list(self.warnings),
+            "raw_duration_secs": round(self.raw_duration_secs, 2),
+            "trimmed_duration_secs": round(self.trimmed_duration_secs, 2),
+            "speech_rms": round(self.speech_rms, 5),
+            "peak_rms": round(self.peak_rms, 5),
+            "word_count": self.word_count,
+            "words_per_sec": round(self.words_per_sec, 2),
+        }
+
+
+_NON_WORD_RE = re.compile(r"[^\w\s']+")
+_WHITESPACE_RE = re.compile(r"\s+")
+_SINGLE_LETTER_STUTTER_RE = re.compile(
+    r"(?<![a-zA-Z'])\b([b-hj-z])\s+\1[a-z]{2,}\b", re.IGNORECASE
+)
+_REPEATED_SENTENCE_RE = re.compile(
+    r"([a-z0-9']+(?:\s+[a-z0-9']+){3,})[.!?,;\s]+\1\b", re.IGNORECASE
+)
+
+
+def normalize_text_key(text: str) -> str:
+    cleaned = _NON_WORD_RE.sub(" ", text.lower())
+    return _WHITESPACE_RE.sub(" ", cleaned).strip()
+
+
+def audio_frame_count(path: str | Path) -> int | None:
+    """Returns exact sample frame count for fast cross-source raw-vs-processed dedup."""
+    try:
+        info = sf.info(str(path))
+        return int(info.frames) if info.frames > 0 else None
+    except Exception:
+        return None
+
+
+def audio_acoustic_fingerprint(path: str | Path) -> str | None:
+    """Computes a compact duration + 64-bin normalized RMS fingerprint for cross-source dedup.
+
+    Two WAV copies of the same utterance (e.g. `voice-dataset/clips/<uuid>.wav` and
+    `dev-recorder/clips/<ts>/processed.wav`) hash identically even when saved under
+    different filenames or metadata headers.
+    """
+    try:
+        audio, sr = load_audio_16k_mono(path)
+    except Exception:
+        return None
+    if len(audio) == 0 or sr <= 0:
+        return None
+    dur_bucket = int(round((len(audio) / float(sr)) * 10.0))  # 100 ms resolution
+    bins = 64
+    chunk = max(1, len(audio) // bins)
+    usable = audio[: chunk * bins]
+    if len(usable) < bins:
+        env = np.zeros(bins, dtype=np.uint8)
+    else:
+        framed = usable.reshape(bins, chunk)
+        rms = np.sqrt(np.mean(framed * framed, axis=1) + 1e-12)
+        peak = float(np.max(rms))
+        if peak > 1e-6:
+            env = np.clip(np.round((rms / peak) * 15.0), 0, 15).astype(np.uint8)
+        else:
+            env = np.zeros(bins, dtype=np.uint8)
+    digest = hashlib.sha256(f"{dur_bucket}:".encode("ascii") + env.tobytes()).hexdigest()[:16]
+    return f"{dur_bucket}:{digest}"
+
+
+def check_sample_hygiene(sample: VoiceSample) -> SampleHygiene:
+    """Fast, model-free audio/text sanity gate for local voice training clips."""
+    words = [w for w in normalize_text_key(sample.text).split() if w]
+    word_count = len(words)
+
+    try:
+        raw_audio, sr = load_audio_16k_mono(sample.audio_path)
+    except Exception:
+        return SampleHygiene(
+            status="quarantined",
+            reasons=("unreadable_audio",),
+            word_count=word_count,
+        )
+
+    raw_dur = float(len(raw_audio)) / float(sr) if sr > 0 else 0.0
+    trimmed = trim_silence(raw_audio, sr)
+    trim_dur = float(len(trimmed)) / float(sr) if sr > 0 else 0.0
+
+    if len(trimmed) > 0:
+        speech_rms = float(np.sqrt(np.mean(trimmed * trimmed) + 1e-12))
+        frame_len = max(1, int(sr * 0.03))
+        n_frames = len(trimmed) // frame_len
+        if n_frames > 0:
+            frames = trimmed[: n_frames * frame_len].reshape(n_frames, frame_len)
+            peak_rms = float(np.max(np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)))
+        else:
+            peak_rms = speech_rms
+    else:
+        speech_rms = 0.0
+        peak_rms = 0.0
+
+    wps = float(word_count) / max(trim_dur, 0.1) if word_count > 0 else 0.0
+
+    reasons: list[str] = []
+    warnings: list[str] = []
+
+    if trim_dur < MIN_SPEECH_SECS or speech_rms < 0.0015 or peak_rms < 0.005:
+        reasons.append("silent_or_empty_audio")
+    if raw_dur > 31.0 and trim_dur >= 29.5:
+        reasons.append("unaligned_ring_buffer")
+    if 29.95 <= raw_dur <= 30.05 and word_count >= 20 and wps > 3.8:
+        reasons.append("exact_cap_truncation")
+    if word_count >= 4 and wps > 6.0:
+        reasons.append("implausible_speaking_rate_high")
+    if word_count >= 4 and trim_dur >= 12.0 and wps < 0.35:
+        reasons.append("implausible_speaking_rate_low")
+
+    if "..." in sample.text or "…" in sample.text:
+        warnings.append("ellipsis_in_transcript")
+    if _SINGLE_LETTER_STUTTER_RE.search(sample.text) or _REPEATED_SENTENCE_RE.search(
+        normalize_text_key(sample.text)
+    ):
+        warnings.append("stutter_or_duplicate_fragment")
+
+    if reasons:
+        status = "quarantined"
+    elif warnings:
+        status = "needs_review"
+    else:
+        status = "clean"
+
+    return SampleHygiene(
+        status=status,
+        reasons=tuple(reasons),
+        warnings=tuple(warnings),
+        raw_duration_secs=raw_dur,
+        trimmed_duration_secs=trim_dur,
+        speech_rms=speech_rms,
+        peak_rms=peak_rms,
+        word_count=word_count,
+        words_per_sec=wps,
+    )
+
+
+def _source_priority(source: str) -> int:
+    if source == "voice_dataset":
+        return 3
+    if source == "dev_recorder_clip":
+        return 1
+    if source == "dev_recorder_flag":
+        return 0
+    return 2
+
+
 def collect_samples(
     hud_dir: Path | None = None,
     include_dev_recorder: bool = False,
     include_system_audio: bool = False,
     extra_manifests: Sequence[Path] = (),
     min_pseudo_prob: float = 0.70,
+    filter_hygiene: bool = True,
+    deduplicate: bool = True,
 ) -> list[VoiceSample]:
-    """Collects deduplicated usable training samples across all configured local sources."""
+    """Collects deduplicated, hygiene-checked training samples across local sources."""
     root = hud_dir or default_computer_hud_dir()
     collected: list[VoiceSample] = []
     collected.extend(
@@ -354,15 +529,84 @@ def collect_samples(
     for manifest in extra_manifests:
         collected.extend(load_custom_manifest(manifest))
 
-    # Deduplicate by resolved audio path, keeping higher-quality labels if duplicates exist.
-    priority = {"gold_user_edit": 3, "silver_llm_polish": 2, "pseudo_large_model": 1}
+    if not deduplicate:
+        if not filter_hygiene:
+            return sorted(collected, key=lambda s: s.clip_id)
+        return sorted(
+            [s for s in collected if check_sample_hygiene(s).status != "quarantined"],
+            key=lambda s: s.clip_id,
+        )
+
+    # Deduplicate across sources so identical recordings in `voice-dataset/` and `dev-recorder/`
+    # never leak across train/val or train simultaneously on raw + edited labels.
+    quality_priority = {"gold_user_edit": 3, "silver_llm_polish": 2, "pseudo_large_model": 1}
+
+    def _rank(s: VoiceSample) -> tuple[int, int, str]:
+        return (quality_priority.get(s.quality, 0), _source_priority(s.source), s.clip_id)
+
+    # Pass 1: exact resolved audio path.
     by_path: dict[str, VoiceSample] = {}
     for sample in collected:
         key = str(Path(sample.audio_path).resolve())
         prev = by_path.get(key)
-        if prev is None or priority[sample.quality] > priority[prev.quality]:
+        if prev is None or _rank(sample) > _rank(prev):
             by_path[key] = sample
-    return sorted(by_path.values(), key=lambda s: s.clip_id)
+
+    # Pass 2: cross-source acoustic & transcript deduplication, plus exact same-source duplicates.
+    # Sort highest-priority first so canonical `voice_dataset` / `gold_user_edit` samples win.
+    ordered = sorted(by_path.values(), key=_rank, reverse=True)
+    kept: list[VoiceSample] = []
+    seen_audio_by_source: dict[str, set[str]] = {}
+    seen_frames_by_source: dict[int, set[str]] = {}
+    seen_audio_text: set[tuple[str, str]] = set()
+    seen_text_by_source: dict[str, set[str]] = {}
+    seen_spaceless_by_source: dict[str, set[str]] = {}
+
+    for sample in ordered:
+        text_key = normalize_text_key(sample.text)
+        spaceless_key = text_key.replace(" ", "") if len(text_key) >= 20 else ""
+        fp = audio_acoustic_fingerprint(sample.audio_path)
+        frames = audio_frame_count(sample.audio_path)
+
+        # Same recording captured by another source (handles both exact PCM copies and
+        # raw-vs-processed pairs that share the exact sample frame count).
+        if fp is not None:
+            prior_sources = seen_audio_by_source.get(fp)
+            if prior_sources and any(src != sample.source for src in prior_sources):
+                continue
+            if (fp, text_key) in seen_audio_text:
+                continue
+        if frames is not None and frames >= WHISPER_SAMPLE_RATE:
+            prior_frame_sources = seen_frames_by_source.get(frames)
+            if prior_frame_sources and any(src != sample.source for src in prior_frame_sources):
+                continue
+
+        # Same utterance text captured by another source (e.g. 60s dev_recorder_flag ring vs
+        # bounded voice_dataset clip, even if a missing-space typo was later fixed in one copy).
+        if text_key:
+            prior_text_sources = seen_text_by_source.get(text_key)
+            if prior_text_sources and any(src != sample.source for src in prior_text_sources):
+                continue
+        if spaceless_key:
+            prior_compact_sources = seen_spaceless_by_source.get(spaceless_key)
+            if prior_compact_sources and any(src != sample.source for src in prior_compact_sources):
+                continue
+
+        if filter_hygiene and check_sample_hygiene(sample).status == "quarantined":
+            continue
+
+        kept.append(sample)
+        if fp is not None:
+            seen_audio_by_source.setdefault(fp, set()).add(sample.source)
+            seen_audio_text.add((fp, text_key))
+        if frames is not None and frames >= WHISPER_SAMPLE_RATE:
+            seen_frames_by_source.setdefault(frames, set()).add(sample.source)
+        if text_key:
+            seen_text_by_source.setdefault(text_key, set()).add(sample.source)
+        if spaceless_key:
+            seen_spaceless_by_source.setdefault(spaceless_key, set()).add(sample.source)
+
+    return sorted(kept, key=lambda s: s.clip_id)
 
 
 def summarize_samples(samples: Iterable[VoiceSample]) -> DatasetSummary:
@@ -374,7 +618,7 @@ def split_train_val(
     val_ratio: float = 0.15,
     seed: str = "whisper-lora-v1",
 ) -> tuple[list[VoiceSample], list[VoiceSample]]:
-    """Deterministic quality-stratified split so held-out eval never leaks into training."""
+    """Deterministic quality-stratified split grouped by normalized text to prevent leakage."""
     if len(samples) <= 1:
         return list(samples), []
 
@@ -386,20 +630,30 @@ def split_train_val(
     val: list[VoiceSample] = []
 
     for quality, items in sorted(buckets.items()):
-        ordered = sorted(
-            items,
-            key=lambda s: hashlib.sha256(f"{seed}:{s.clip_id}".encode("utf-8")).hexdigest(),
-        )
-        n = len(ordered)
-        if n == 1:
-            train.extend(ordered)
-            continue
-        n_val = max(1, int(round(n * val_ratio)))
-        n_val = min(n_val, n - 1)
-        val.extend(ordered[:n_val])
-        train.extend(ordered[n_val:])
+        # Group identical normalized texts (e.g. repeated enrollment prompts) so train and val
+        # never share the exact same sentence.
+        groups: dict[str, list[VoiceSample]] = {}
+        for s in items:
+            gkey = normalize_text_key(s.text) or s.clip_id
+            groups.setdefault(gkey, []).append(s)
 
-    # If every bucket had size 1 so val ended up empty, hold out the last sample.
+        ordered_groups = sorted(
+            groups.items(),
+            key=lambda kv: hashlib.sha256(f"{seed}:{quality}:{kv[0]}".encode("utf-8")).hexdigest(),
+        )
+        n_groups = len(ordered_groups)
+        if n_groups == 1:
+            for _, gitems in ordered_groups:
+                train.extend(gitems)
+            continue
+        n_val_groups = max(1, int(round(n_groups * val_ratio)))
+        n_val_groups = min(n_val_groups, n_groups - 1)
+        for _, gitems in ordered_groups[:n_val_groups]:
+            val.extend(gitems)
+        for _, gitems in ordered_groups[n_val_groups:]:
+            train.extend(gitems)
+
+    # If every bucket had 1 group so val ended up empty, hold out the last sample.
     if not val and len(train) >= 2:
         val.append(train.pop())
 

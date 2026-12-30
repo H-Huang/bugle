@@ -15,6 +15,8 @@ const mockApi = vi.hoisted(() => ({
   queryMyDataTimeline: vi.fn(),
   clearMyDataStore: vi.fn(),
   openMyDataPath: vi.fn(),
+  openLocalDataExplorer: vi.fn(),
+  openVoiceDatasetInspector: vi.fn(),
   getMyDataFrictionAnalytics: vi.fn(),
   queryMyDataDbTable: vi.fn(),
   setFrictionSignalStatus: vi.fn(),
@@ -209,6 +211,8 @@ describe("MyDataTab", () => {
       ),
     });
     mockApi.openMyDataPath.mockResolvedValue(undefined);
+    mockApi.openLocalDataExplorer.mockResolvedValue(undefined);
+    mockApi.openVoiceDatasetInspector.mockResolvedValue(undefined);
     mockApi.getMyDataFrictionAnalytics.mockResolvedValue({
       dbPath:
         "/Users/test/Library/Application Support/computer-hud/dashcam/memory.db",
@@ -581,9 +585,23 @@ describe("MyDataTab", () => {
       });
     });
 
-    await user.click(screen.getByRole("button", { name: /Open Data Folder/i }));
+    await user.click(screen.getByRole("button", { name: /Open Data Explorer/i }));
+    expect(mockApi.openLocalDataExplorer).toHaveBeenCalledWith("overview");
+    expect(mockApi.openMyDataPath).not.toHaveBeenCalled();
+
+    // Clicking a store's Inspect button opens the explorer on that store's section.
+    const inspectButtons = screen.getAllByRole("button", { name: /^Inspect$/i });
+    await user.click(inspectButtons[0]);
+    expect(mockApi.openLocalDataExplorer).toHaveBeenCalledWith("voice");
+
+    // Clicking the compact secondary folder icon still reveals the raw path on disk.
+    await user.click(
+      screen.getByRole("button", {
+        name: /Reveal Voice Training Dataset.*folder/i,
+      })
+    );
     expect(mockApi.openMyDataPath).toHaveBeenCalledWith(
-      SAMPLE_OVERVIEW.dataRootDir
+      SAMPLE_OVERVIEW.stores[0].path
     );
   });
 

@@ -364,7 +364,9 @@ pub fn extract_correction_new_terms(raw_text: &str, corrected_text: &str) -> Vec
             continue;
         }
         let tok = best_form[&lower];
-        if is_noise_learned_term(tok) {
+        if is_noise_learned_term(tok)
+            || dictation_core::is_missing_space_edit_typo(tok, raw_text, corrected_text)
+        {
             continue;
         }
         let raw_n = raw_counts.get(&lower).copied().unwrap_or(0);
@@ -724,5 +726,20 @@ mod tests {
             "Let's commit all of the current changes in the worktree.",
         );
         assert_eq!(removed, vec!["ParcTree".to_string()]);
+
+        // Missing-space typos from inline card edits must never enter auto-learned vocabulary,
+        // while real technical compounds introduced by edits still promote immediately.
+        let typo_terms = extract_correction_new_terms(
+            "Let's come in and push the current changes.",
+            "Let's commitand push the current changes.",
+        );
+        assert!(!typo_terms.iter().any(|t| t.eq_ignore_ascii_case("commitand")));
+
+        let real_terms = extract_correction_new_terms(
+            "Open the work tree in Type Script.",
+            "Open the worktree in TypeScript.",
+        );
+        assert!(real_terms.iter().any(|t| t == "worktree"));
+        assert!(real_terms.iter().any(|t| t == "TypeScript"));
     }
 }

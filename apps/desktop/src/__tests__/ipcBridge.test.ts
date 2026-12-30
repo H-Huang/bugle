@@ -9,6 +9,7 @@ const scaleFactorMock = vi.fn();
 const setPositionMock = vi.fn();
 const setSizeMock = vi.fn();
 const onMovedMock = vi.fn();
+let currentWindowLabel: string | undefined = "anchor-pill";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
@@ -43,6 +44,7 @@ vi.mock("@tauri-apps/api/window", () => ({
     size: { width: 3024, height: 1964 },
   }),
   getCurrentWindow: () => ({
+    label: currentWindowLabel,
     outerPosition: outerPositionMock,
     innerSize: innerSizeMock,
     scaleFactor: scaleFactorMock,
@@ -58,6 +60,7 @@ import { mockApi } from "../test/mockHudApp";
 describe("Frontend IPC bridge (`src/lib/ipc.ts`) & `mockHudApp` parity", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    currentWindowLabel = "anchor-pill";
     invokeMock.mockResolvedValue(undefined);
     listenMock.mockResolvedValue(() => {});
     writeTextMock.mockResolvedValue(undefined);
@@ -102,6 +105,11 @@ describe("Frontend IPC bridge (`src/lib/ipc.ts`) & `mockHudApp` parity", () => {
 
     await api.restartApp();
     expect(invokeMock).toHaveBeenCalledWith("restart_app");
+
+    await api.anchorPillReopenCard("explain-card-42");
+    expect(invokeMock).toHaveBeenCalledWith("anchor_pill_reopen_card", {
+      cardId: "explain-card-42",
+    });
   });
 
   it("syncs window position on startup without issuing a competing `setPosition` jump", async () => {
@@ -122,5 +130,46 @@ describe("Frontend IPC bridge (`src/lib/ipc.ts`) & `mockHudApp` parity", () => {
     invokeMock.mockRejectedValueOnce(new Error("non-tauri env"));
     await api.copyToClipboard("fallback text");
     expect(writeTextMock).toHaveBeenCalledWith("fallback text");
+  });
+
+  it("scopes anchor-pill and voice event listeners to the current window label", async () => {
+    await api.onAnchorPillState(() => {});
+    await api.onAnchorPillDelta(() => {});
+    await api.onAnchorPillVoice(() => {});
+    await api.onPromptBarVoice(() => {});
+
+    expect(listenMock).toHaveBeenNthCalledWith(
+      1,
+      "anchor-pill-state",
+      expect.any(Function),
+      { target: "anchor-pill" }
+    );
+    expect(listenMock).toHaveBeenNthCalledWith(
+      2,
+      "anchor-pill-delta",
+      expect.any(Function),
+      { target: "anchor-pill" }
+    );
+    expect(listenMock).toHaveBeenNthCalledWith(
+      3,
+      "anchor-pill-voice",
+      expect.any(Function),
+      { target: "anchor-pill" }
+    );
+    expect(listenMock).toHaveBeenNthCalledWith(
+      4,
+      "prompt-bar-voice",
+      expect.any(Function),
+      { target: "anchor-pill" }
+    );
+
+    // Fallback when running without a window label (e.g. non-Tauri preview).
+    listenMock.mockClear();
+    currentWindowLabel = undefined;
+    await api.onAnchorPillDelta(() => {});
+    expect(listenMock).toHaveBeenCalledWith(
+      "anchor-pill-delta",
+      expect.any(Function)
+    );
   });
 });

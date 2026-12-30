@@ -62,6 +62,10 @@ pub struct VoiceClipRecord {
     /// replay. Cleared automatically if the clip is later upgraded to `GoldUserEdit`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub excluded_from_pseudo: bool,
+    /// Explicit user decision (e.g. from the Voice Training Data Inspector) to exclude this clip
+    /// from local model training regardless of label tier, without permanently deleting the WAV.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub excluded_from_training: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclusion_reason: Option<String>,
 }
@@ -134,6 +138,41 @@ pub struct VoiceDatasetStore {
     /// Running estimate of total clip bytes on disk (`u64::MAX` = uninitialized) so
     /// `prune_to_budget_locked` skips O(N) manifest reads + `stat()` loops while under budget.
     cached_clip_bytes: AtomicU64,
+}
+
+/// Reads a `.wav` file as standard base64 after verifying its canonical path lives strictly
+/// inside one of `allowed_roots` (prevents arbitrary local file disclosure via IPC).
+pub fn read_wav_file_base64_within_roots(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<String> {
+    use base64::Engine as _;
+
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    if !ext_ok {
+        anyhow::bail!("Only .wav audio clips may be read");
+    }
+    let canonical_target = path
+        .canonicalize()
+        .with_context(|| format!("audio clip not found: {}", path.display()))?;
+    let inside_allowed = allowed_roots.iter().any(|root| {
+        root.canonicalize()
+            .ok()
+            .is_some_and(|cr| canonical_target.starts_with(&cr))
+    });
+    if !inside_allowed {
+        anyhow::bail!("Refused to read audio file outside local Bugle dataset roots");
+    }
+    let meta = fs::metadata(&canonical_target)?;
+    // Cap at 16 MB (~8.5 min of 16 kHz mono WAV) to prevent unbounded memory use.
+    if meta.len() > 16 * 1024 * 1024 {
+        anyhow::bail!("Audio clip exceeds 16 MB playback limit");
+    }
+    let bytes = fs::read(&canonical_target)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 impl Default for VoiceDatasetStore {
@@ -642,7 +681,9 @@ impl VoiceDatasetStore {
                 let safe_aliases =
                     dictation_core::extract_safe_correction_aliases(heard, intended);
                 upsert_learned_aliases(&mut profile.aliases, safe_aliases, now);
-                // Purge any misheard terms that the user replaced (e.g. "ParcTree" -> "worktree").
+                // Purge any misheard terms that the user replaced (e.g. `"ParcTree"` -> `"worktree"`
+                // or a prior missing-space typo `"commitand"` -> `"commit and"`) from vocabulary,
+                // deterministic aliases, and older few-shot correction examples.
                 let removed_misheard =
                     crate::voice_prompt::extract_removed_misheard_terms(heard, intended);
                 if !removed_misheard.is_empty() {
@@ -655,6 +696,13 @@ impl VoiceDatasetStore {
                         !removed_misheard
                             .iter()
                             .any(|r| a.intended.eq_ignore_ascii_case(r))
+                    });
+                    profile.corrections.retain(|c| {
+                        !removed_misheard.iter().any(|r| {
+                            c.intended
+                                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_')
+                                .any(|tok| tok.eq_ignore_ascii_case(r))
+                        })
                     });
                 }
             }
@@ -767,6 +815,90 @@ impl VoiceDatasetStore {
         Ok(true)
     }
 
+    /// Lists all saved voice dataset clip records, newest first.
+    pub fn list_clips(&self) -> Vec<VoiceClipRecord> {
+        let _io = self.io_lock.lock();
+        let mut records = self.read_manifest_locked();
+        records.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+        records
+    }
+
+    /// Updates a clip's corrected transcript and/or explicit `excluded_from_training` status
+    /// from the Voice Training Data Inspector. Editing the transcript upgrades the clip to
+    /// `GoldUserEdit` and clears stale `excluded_from_pseudo` flags.
+    pub fn update_clip_review(
+        &self,
+        clip_id: &str,
+        user_corrected_text: Option<String>,
+        excluded_from_training: Option<bool>,
+        exclusion_reason: Option<String>,
+    ) -> Result<Option<VoiceClipRecord>> {
+        let cid = clip_id.trim();
+        if cid.is_empty() {
+            return Ok(None);
+        }
+        let _io = self.io_lock.lock();
+        let mut records = self.read_manifest_locked();
+        let Some(rec) = records.iter_mut().find(|r| r.id == cid) else {
+            return Ok(None);
+        };
+
+        if let Some(text) = user_corrected_text {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                rec.user_corrected_text = Some(trimmed.to_string());
+                rec.label_quality = VoiceLabelQuality::GoldUserEdit;
+                rec.excluded_from_pseudo = false;
+                if excluded_from_training != Some(true) {
+                    rec.exclusion_reason = None;
+                }
+            }
+        }
+
+        if let Some(excl) = excluded_from_training {
+            rec.excluded_from_training = excl;
+            if excl {
+                rec.exclusion_reason = exclusion_reason
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Some("user_excluded".to_string()));
+            } else {
+                rec.excluded_from_pseudo = false;
+                rec.exclusion_reason = None;
+            }
+        }
+
+        let updated = rec.clone();
+        self.write_manifest_locked(&records)?;
+        Ok(Some(updated))
+    }
+
+    /// Deletes a clip from `manifest.jsonl` and removes its WAV file on disk.
+    pub fn delete_clip(&self, clip_id: &str) -> Result<bool> {
+        let cid = clip_id.trim();
+        if cid.is_empty() {
+            return Ok(false);
+        }
+        let _io = self.io_lock.lock();
+        let mut records = self.read_manifest_locked();
+        let Some(idx) = records.iter().position(|r| r.id == cid) else {
+            return Ok(false);
+        };
+        let removed = records.remove(idx);
+        let audio_path = Path::new(&removed.audio_path);
+        let full_path = if audio_path.is_absolute() {
+            audio_path.to_path_buf()
+        } else {
+            self.root_dir.join(audio_path)
+        };
+        if full_path.is_file() {
+            let _ = fs::remove_file(&full_path);
+        }
+        self.cached_clip_bytes.store(u64::MAX, Ordering::Relaxed);
+        self.write_manifest_locked(&records)?;
+        Ok(true)
+    }
+
     /// Saves a single 16 kHz mono WAV clip + appends its metadata record to `manifest.jsonl`,
     /// enforcing the rolling `max_storage_mb` budget. Returns `Ok(Some(clip_id))` when saved.
     pub fn save_clip(&self, input: NewVoiceClipInput) -> Result<Option<String>> {
@@ -827,6 +959,7 @@ impl VoiceDatasetStore {
             app_category: input.app_category,
             sync_status: VoiceSyncStatus::LocalOnly,
             excluded_from_pseudo: false,
+            excluded_from_training: false,
             exclusion_reason: None,
         };
 
@@ -906,6 +1039,7 @@ impl VoiceDatasetStore {
             app_category: VOICE_ENROLLMENT_APP_CATEGORY.to_string(),
             sync_status: VoiceSyncStatus::LocalOnly,
             excluded_from_pseudo: false,
+            excluded_from_training: false,
             exclusion_reason: None,
         };
 
@@ -1616,6 +1750,106 @@ mod tests {
         assert!(!rec_a_after.excluded_from_pseudo);
         assert!(rec_a_after.exclusion_reason.is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn correcting_away_a_stale_term_purges_prior_few_shot_corrections_too() {
+        let (dir, store) = temp_store();
+        store
+            .record_user_correction(
+                None,
+                "Let's come in and push the current changes.",
+                "Let's commitand push the current changes.",
+                &[],
+            )
+            .unwrap();
+        // Missing-space typo must not produce a deterministic alias.
+        assert!(
+            !store
+                .top_learned_pipeline_entries(16)
+                .iter()
+                .any(|e| e.to_ascii_lowercase().contains("commitand"))
+        );
+
+        // Explicitly correcting `"commitand"` -> `"commit and"` must also scrub any earlier
+        // few-shot correction whose `intended` contained `"commitand"`.
+        store
+            .record_user_correction(
+                None,
+                "Also commitand push these changes.",
+                "Also commit and push these changes.",
+                &[],
+            )
+            .unwrap();
+        let profile = store.profile_cache.lock();
+        assert!(
+            !profile
+                .corrections
+                .iter()
+                .any(|c| c.intended.to_ascii_lowercase().contains("commitand")),
+            "stale correction containing removed term must be purged from few-shot memory"
+        );
+        drop(profile);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_update_review_and_delete_clip_roundtrip() {
+        let (dir, store) = temp_store();
+        let pcm = vec![0.1_f32; 24_000];
+        let id = store
+            .save_clip(NewVoiceClipInput {
+                pcm_16k: pcm,
+                speaker_id: "local-user".to_string(),
+                language: "en".to_string(),
+                streaming_model: None,
+                final_model: "parakeet-tdt-0.6b-v2".to_string(),
+                beam_size: 1,
+                raw_streaming_text: None,
+                raw_final_text: "Lets commitand push.".to_string(),
+                polished_text: None,
+                avg_token_prob: Some(0.95),
+                min_token_prob: Some(0.8),
+                initial_prompt_used: None,
+                app_category: "code".to_string(),
+                max_storage_mb: 100,
+            })
+            .unwrap()
+            .expect("saved clip id");
+
+        let listed = store.list_clips();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id);
+        assert!(!listed[0].excluded_from_training);
+
+        let edited = store
+            .update_clip_review(
+                &id,
+                Some("Let's commit and push.".to_string()),
+                Some(true),
+                Some("truncated".to_string()),
+            )
+            .unwrap()
+            .expect("updated clip");
+        assert_eq!(edited.label_quality, VoiceLabelQuality::GoldUserEdit);
+        assert_eq!(
+            edited.user_corrected_text.as_deref(),
+            Some("Let's commit and push.")
+        );
+        assert!(edited.excluded_from_training);
+        assert_eq!(edited.exclusion_reason.as_deref(), Some("truncated"));
+
+        let restored = store
+            .update_clip_review(&id, None, Some(false), None)
+            .unwrap()
+            .expect("restored clip");
+        assert!(!restored.excluded_from_training);
+        assert!(restored.exclusion_reason.is_none());
+
+        assert!(store.delete_clip(&id).unwrap());
+        assert!(store.list_clips().is_empty());
+        assert!(!store.delete_clip(&id).unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 }

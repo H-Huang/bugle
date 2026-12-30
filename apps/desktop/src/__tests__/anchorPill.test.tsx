@@ -130,6 +130,13 @@ describe("AnchorPillApp", () => {
     expect(screen.getByText("“Merkle DAG”")).toBeInTheDocument();
   });
 
+  it("dismisses collapsed Highlight-to-Explain pill via inline close button", () => {
+    render(<AnchorPillApp initialPayload={HIGHLIGHT_PAYLOAD} />);
+
+    fireEvent.click(screen.getByLabelText("Dismiss explain pill"));
+    expect(mockedApi.anchorPillDismiss).toHaveBeenCalledTimes(1);
+  });
+
   it("submits inline follow-up questions, sends to HUD, and dismisses on Escape", async () => {
     const expanded: AnchorPillPayload = {
       ...AMBIENT_PAYLOAD,

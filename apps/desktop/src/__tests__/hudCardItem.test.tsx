@@ -786,4 +786,53 @@ describe("HudCardItem Ask HUD visibility", () => {
       "Missed the trailing phrase"
     );
   });
+
+  it("renders an Open in Explain window button only for completed anchor-pill cards", () => {
+    const onReopenExplain = vi.fn();
+    const explainCard = makeCard({
+      id: "explain-card-1",
+      source: "anchor-pill",
+      title: "Explain",
+      subtitle: 'Explain "Raft quorum"',
+      status: "done",
+      markdown:
+        '> “Raft quorum”\n\n- **How it works:** Majority agreement.\n- **Takeaway:** Prevents split-brain.',
+    });
+
+    const { rerender } = render(
+      <HudCardItem
+        card={explainCard}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+        onReopenExplain={onReopenExplain}
+      />
+    );
+
+    const reopenBtn = screen.getByRole("button", {
+      name: "Open in Explain window",
+    });
+    fireEvent.click(reopenBtn);
+    expect(onReopenExplain).toHaveBeenCalledWith("explain-card-1");
+
+    // Non-anchor cards (e.g. dictation or Ask HUD) must not show the Explain pop-out button.
+    rerender(
+      <HudCardItem
+        card={makeCard({
+          id: "dict-card-2",
+          source: "live-dictation",
+          title: "Live Dictation",
+          status: "done",
+          markdown: "Normal dictated text",
+        })}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+        onReopenExplain={onReopenExplain}
+      />
+    );
+    expect(
+      screen.queryByRole("button", { name: "Open in Explain window" })
+    ).toBeNull();
+  });
 });

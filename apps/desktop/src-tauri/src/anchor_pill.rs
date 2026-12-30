@@ -13,7 +13,7 @@ use perception::configure_anchor_window;
 use perception::show_anchor_window_without_focus;
 use perception::{
     activate_app_by_pid, extract_window_ax_text, inspect_selected_text, inspect_text_at_position,
-    DefaultOcrEngine, DefaultScreenCapturer, OcrEngine, SelectedTextInfo,
+    DefaultOcrEngine, DefaultScreenCapturer, OcrEngine, SelectedTextInfo, SelectionGesture,
 };
 use serde::{Deserialize, Serialize};
 use shared_types::{
@@ -35,10 +35,15 @@ const AMBIENT_COLLAPSED_H: f64 = 46.0;
 const AMBIENT_EXPANDED_W: f64 = 424.0;
 const AMBIENT_EXPANDED_H: f64 = 408.0;
 
-const HIGHLIGHT_COLLAPSED_W: f64 = 112.0;
+const HIGHLIGHT_COLLAPSED_W: f64 = 132.0;
 const HIGHLIGHT_COLLAPSED_H: f64 = 42.0;
 const HIGHLIGHT_EXPANDED_W: f64 = 424.0;
 const HIGHLIGHT_EXPANDED_H: f64 = 408.0;
+
+const HIGHLIGHT_SETTLE_GRACE_MS: u64 = 320;
+const HIGHLIGHT_AUTOHIDE_SECS: u64 = 5;
+const HIGHLIGHT_NEAR_POINT_MARGIN: f64 = 96.0;
+const HIGHLIGHT_HOVER_PAD: f64 = 16.0;
 
 const DISMISS_COOLDOWN: Duration = Duration::from_secs(300);
 const SELECTION_DISMISS_COOLDOWN: Duration = Duration::from_secs(20);
@@ -66,6 +71,8 @@ pub struct AnchorPillRuntime {
     pub user_moved_origin: Option<(f64, f64)>,
     /// Timestamp of the last programmatic window move so `WindowEvent::Moved` ignores our own moves.
     pub last_programmatic_move_at: Option<Instant>,
+    /// Timestamp of the last programmatic window show so transient focus blips don't close it immediately.
+    pub last_programmatic_show_at: Option<Instant>,
     pub dismissed_contexts: HashMap<String, Instant>,
     pub dismissed_selection: Option<(String, Instant)>,
     pub ambient_cache: HashMap<String, CachedAmbientSuggestion>,
@@ -80,12 +87,16 @@ pub struct AnchorPillRuntime {
     pub dwell_task: Option<tauri::async_runtime::JoinHandle<()>>,
     pub ask_task: Option<tauri::async_runtime::JoinHandle<()>>,
     pub preload_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    pub highlight_autohide_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    /// Timestamp of the most recent external keyboard, scroll, or outside-pill click event.
+    /// Cancels in-flight highlight grace timers so highlight-to-copy/edit never flashes the pill.
+    pub last_user_input_at: Option<Instant>,
     pub active_cancel: Option<Arc<AtomicBool>>,
     pub ambient_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl AnchorPillRuntime {
-    /// Bumps the generation counter, aborts pending dwell/ask tasks, and signals
+    /// Bumps the generation counter, aborts pending dwell/ask/autohide tasks, and signals
     /// in-flight LLM cancellations. Returns the new generation.
     fn cancel_inflight_tasks(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
@@ -93,6 +104,9 @@ impl AnchorPillRuntime {
             h.abort();
         }
         if let Some(h) = self.ask_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.highlight_autohide_task.take() {
             h.abort();
         }
         if let Some(flag) = self.active_cancel.take() {
@@ -358,24 +372,161 @@ pub fn compute_right_click_rect(sel: &SelectedTextInfo, expanded: bool) -> (f64,
     }
 }
 
+/// Returns `true` when `(px, py)` lies within `rect = (x, y, w, h)` expanded by `pad` pixels.
+fn point_in_rect_padded(px: f64, py: f64, rect: (f64, f64, f64, f64), pad: f64) -> bool {
+    let (x, y, w, h) = rect;
+    px >= x - pad && px <= x + w + pad && py >= y - pad && py <= y + h + pad
+}
+
 /// Returns `true` when `(px, py)` lies within `rect = (x, y, w, h)` (with a small 6px hit-slop).
 pub fn point_in_rect(px: f64, py: f64, rect: (f64, f64, f64, f64)) -> bool {
-    let (x, y, w, h) = rect;
-    let pad = 6.0;
-    px >= x - pad && px <= x + w + pad && py >= y - pad && py <= y + h + pad
+    point_in_rect_padded(px, py, rect, 6.0)
+}
+
+fn selection_is_near_point_with_margin(
+    sel: &SelectedTextInfo,
+    ax_x: f64,
+    ax_y: f64,
+    margin: f64,
+) -> bool {
+    if !sel.has_bounds || sel.width <= 1.0 || sel.height <= 1.0 {
+        return true;
+    }
+    ax_x >= sel.x - margin
+        && ax_x <= sel.x + sel.width + margin
+        && ax_y >= sel.y - margin
+        && ax_y <= sel.y + sel.height + margin
 }
 
 /// Returns `true` when an AX selection is near the right-click point (or has no known bounds),
 /// preventing a stale selection elsewhere on the page from hijacking a right-click on a new word.
 pub fn selection_is_near_point(sel: &SelectedTextInfo, ax_x: f64, ax_y: f64) -> bool {
-    if !sel.has_bounds || sel.width <= 1.0 || sel.height <= 1.0 {
+    selection_is_near_point_with_margin(sel, ax_x, ax_y, 140.0)
+}
+
+/// Returns `true` when settings permit showing the Explain pill for a highlight or right-click.
+pub fn should_allow_highlight_trigger(cfg: &AnchorPillSettings, is_right_click: bool) -> bool {
+    if !cfg.enabled {
+        return false;
+    }
+    if is_right_click {
+        cfg.right_click_to_ask
+    } else {
+        cfg.highlight_to_ask
+    }
+}
+
+/// Returns `true` when `text` looks like meaningful readable content worth offering "Explain" on
+/// (as opposed to stray punctuation drags or bare single-token URLs selected for copying).
+pub fn selection_text_is_explainable(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.len() < 2 || trimmed.len() > 420 {
+        return false;
+    }
+    if trimmed.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+        return false;
+    }
+    if !trimmed.chars().any(char::is_whitespace) {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:")
+            || lower.starts_with("file://")
+            || lower.starts_with("www.")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Smart Reading Mode eligibility gate for highlight-triggered Explain pills:
+/// - Skips editable inputs, text areas, URL bars, and code editors (`sel.is_editable`).
+/// - Skips stale selections far from the pointer (e.g. scrollbar, tab, or window-titlebar drags).
+/// - Skips non-readable selections (stray punctuation or bare URLs), except deferred canvas-terminal
+///   selections whose text is extracted lazily only when the user clicks Explain.
+pub fn is_reading_selection_eligible(sel: &SelectedTextInfo, ax_x: f64, ax_y: f64) -> bool {
+    if sel.is_editable {
+        return false;
+    }
+    if !selection_is_near_point_with_margin(sel, ax_x, ax_y, HIGHLIGHT_NEAR_POINT_MARGIN) {
+        return false;
+    }
+    if sel.deferred_copy_pid.is_some() && sel.text.trim().is_empty() {
         return true;
     }
-    let margin = 140.0;
-    ax_x >= sel.x - margin
-        && ax_x <= sel.x + sel.width + margin
-        && ax_y >= sel.y - margin
-        && ax_y <= sel.y + sel.height + margin
+    selection_text_is_explainable(&sel.text)
+}
+
+/// Builds a deferred `SelectedTextInfo` anchored to a drag or multi-click gesture inside a
+/// canvas/GPU terminal (`xterm.js` in Orca/VS Code/Cursor, Ghostty, Alacritty, Kitty, WezTerm).
+/// Requires either a multi-click (`>= 2`) or a deliberate drag (`>= 12px`) so accidental click
+/// jiggles never trigger the Explain chip. Text is extracted lazily only on click.
+pub fn build_deferred_canvas_terminal_selection(
+    pid: u32,
+    gesture: SelectionGesture,
+) -> Option<SelectedTextInfo> {
+    if pid == 0 {
+        return None;
+    }
+    if gesture.click_count < 2 && gesture.drag_distance() < 12.0 {
+        return None;
+    }
+    let min_x = gesture.down_x.min(gesture.up_x);
+    let min_y = gesture.down_y.min(gesture.up_y);
+    let width = (gesture.up_x - gesture.down_x).abs().max(24.0);
+    let height = (gesture.up_y - gesture.down_y).abs().max(18.0);
+    Some(SelectedTextInfo {
+        text: String::new(),
+        has_bounds: true,
+        x: min_x,
+        y: min_y,
+        width,
+        height,
+        mouse_x: gesture.up_x,
+        mouse_y: gesture.up_y,
+        is_editable: false,
+        deferred_copy_pid: Some(pid),
+        ..Default::default()
+    })
+}
+
+/// Normalizes lazily-copied terminal selection text (preserving readability up to 420 chars)
+/// and rejects empty or non-explainable selections.
+pub fn normalize_deferred_copied_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2 {
+        return None;
+    }
+    let bounded: String = if trimmed.chars().count() > 420 {
+        trimmed.chars().take(420).collect::<String>().trim_end().to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if !selection_text_is_explainable(&bounded) {
+        return None;
+    }
+    Some(bounded)
+}
+
+/// Returns `true` if keyboard, scroll, or outside-click user input occurred strictly after `started_at`.
+/// Combines in-process interaction timestamps with the OS HID keyboard/scroll idle clock (which works
+/// on macOS even when Input Monitoring is not granted).
+pub fn user_input_occurred_since(
+    started_at: Instant,
+    last_recorded_input: Option<Instant>,
+    os_keyboard_or_scroll_idle_secs: Option<f64>,
+) -> bool {
+    if last_recorded_input.is_some_and(|t| t > started_at) {
+        return true;
+    }
+    if let Some(idle_secs) = os_keyboard_or_scroll_idle_secs {
+        let elapsed = started_at.elapsed().as_secs_f64();
+        if idle_secs.is_finite() && idle_secs >= 0.0 && idle_secs + 0.015 < elapsed {
+            return true;
+        }
+    }
+    false
 }
 
 const THINK_OPEN_TAGS: &[(&str, &str)] = &[
@@ -876,7 +1027,14 @@ fn position_and_show_anchor_window(
     let Some(win) = app.get_webview_window(ANCHOR_PILL_WINDOW_LABEL) else {
         return;
     };
-    state.anchor_pill.lock().last_programmatic_move_at = Some(Instant::now());
+    {
+        let mut rt = state.anchor_pill.lock();
+        let now = Instant::now();
+        rt.last_programmatic_move_at = Some(now);
+        if show_now {
+            rt.last_programmatic_show_at = Some(now);
+        }
+    }
     let (x, y, w, h) = rect;
 
     #[cfg(target_os = "macos")]
@@ -911,14 +1069,15 @@ pub fn hide_anchor_window(app: &AppHandle) {
 }
 
 fn emit_anchor_state(app: &AppHandle, payload: &AnchorPillPayload) {
-    let _ = app.emit_to("main", "anchor-pill-state", payload);
-    let _ = app.emit_to(ANCHOR_PILL_WINDOW_LABEL, "anchor-pill-state", payload);
+    // Emit once to all subscribed windows (main HUD + anchor-pill). Calling `emit_to`
+    // separately per label delivers duplicate events in Tauri v2 to any listener registered
+    // with `EventTarget::Any` (default `listen()`).
+    let _ = app.emit("anchor-pill-state", payload);
 }
 
 fn emit_anchor_delta(app: &AppHandle, id: &str, delta: &str) {
     let body = serde_json::json!({ "id": id, "delta": delta });
-    let _ = app.emit_to("main", "anchor-pill-delta", &body);
-    let _ = app.emit_to(ANCHOR_PILL_WINDOW_LABEL, "anchor-pill-delta", &body);
+    let _ = app.emit("anchor-pill-delta", &body);
 }
 
 pub fn emit_anchor_voice(app: &AppHandle, payload: &AnchorPillVoicePayload) {
@@ -954,22 +1113,70 @@ pub fn is_dictation_target_active(state: &AppState, app: Option<&AppHandle>) -> 
     )
 }
 
+/// Pure predicate: returns `true` when clicking at `(ax_x, ax_y)` lies outside the active
+/// Highlight/Explain pill or popover and should close it.
+pub fn should_dismiss_on_outside_pointer_down(
+    current: Option<&AnchorPillPayload>,
+    last_pill_rect: Option<(f64, f64, f64, f64)>,
+    ax_x: f64,
+    ax_y: f64,
+) -> bool {
+    if last_pill_rect.is_some_and(|r| point_in_rect(ax_x, ax_y, r)) {
+        return false;
+    }
+    current.is_some_and(|p| p.mode == AnchorPillMode::Highlight)
+}
+
+/// Pure predicate: returns `true` when an expanded Highlight/Explain window should close on
+/// losing focus or when the user clicks into the main HUD window, ignoring a brief grace period
+/// right after programmatic window presentation.
+fn should_dismiss_on_focus_loss(
+    current: Option<&AnchorPillPayload>,
+    last_programmatic_show_at: Option<Instant>,
+) -> bool {
+    if last_programmatic_show_at.is_some_and(|ts| ts.elapsed() < Duration::from_millis(250)) {
+        return false;
+    }
+    current.is_some_and(|p| p.mode == AnchorPillMode::Highlight && p.expanded)
+}
+
 /// Tracks OS focus transitions of the secondary `anchor-pill` window.
 pub fn on_anchor_window_focus_changed(state: &AppState, focused: bool) {
-    let should_handoff = {
+    let (should_handoff, should_hide) = {
         let mut rt = state.anchor_pill.lock();
         rt.window_focused = focused;
         if !focused {
             rt.input_focused = false;
         }
-        focused
+        let handoff = focused
             && rt
                 .current
                 .as_ref()
-                .is_some_and(|p| p.mode != AnchorPillMode::Hidden && p.expanded)
+                .is_some_and(|p| p.mode != AnchorPillMode::Hidden && p.expanded);
+        let hide = !focused
+            && should_dismiss_on_focus_loss(rt.current.as_ref(), rt.last_programmatic_show_at);
+        (handoff, hide)
     };
     if should_handoff {
         crate::maybe_handoff_active_recording_to_anchor_pill(state);
+    } else if should_hide {
+        if let Some(app) = state.app_handle.lock().clone() {
+            clear_and_hide_with_options(state, &app, false, false);
+        }
+    }
+}
+
+/// Called when the main HUD window gains OS focus (macOS global mouse monitors ignore same-PID
+/// clicks, so clicking out of the Explain popover into the main HUD closes the popover here).
+pub fn on_main_window_focused(state: &AppState) {
+    let should_hide = {
+        let rt = state.anchor_pill.lock();
+        should_dismiss_on_focus_loss(rt.current.as_ref(), rt.last_programmatic_show_at)
+    };
+    if should_hide {
+        if let Some(app) = state.app_handle.lock().clone() {
+            clear_and_hide_with_options(state, &app, false, false);
+        }
     }
 }
 
@@ -1096,7 +1303,7 @@ pub fn build_anchor_history_card(
 
     let markdown = match selected {
         Some(sel) => format!("> “{}”\n\n{}", truncate_clean(sel, 240), answer),
-        None => answer,
+        None => answer.clone(),
     };
 
     let status = if payload.error.is_some() {
@@ -1126,6 +1333,13 @@ pub fn build_anchor_history_card(
             }),
         );
         obj.insert("activeQuestion".to_string(), serde_json::json!(question));
+        obj.insert("answerMarkdown".to_string(), serde_json::json!(answer));
+        if !payload.context_badge.trim().is_empty() {
+            obj.insert(
+                "contextBadge".to_string(),
+                serde_json::json!(payload.context_badge.trim()),
+            );
+        }
         if let Some(sel) = selected {
             obj.insert(
                 "selectedText".to_string(),
@@ -1135,6 +1349,172 @@ pub fn build_anchor_history_card(
     }
     card.metadata = meta;
     Some(card)
+}
+
+/// Strips the single leading `> “...”\n\n` quote paragraph prepended by `build_anchor_history_card`
+/// so older history cards without `metadata.answerMarkdown` reopen without duplicating the quote.
+fn strip_leading_history_quote(markdown: &str, selected_text: Option<&str>) -> String {
+    let trimmed = markdown.trim();
+    if let Some(rest) = trimmed.strip_prefix("> ") {
+        if let Some((quote_line, after)) = rest.split_once("\n\n") {
+            let q = quote_line.trim();
+            let looks_like_quote = (q.starts_with('“') && q.ends_with('”'))
+                || (q.starts_with('"') && q.ends_with('"'));
+            if looks_like_quote || selected_text.is_some() {
+                let body = after.trim();
+                if !body.is_empty() {
+                    return body.to_string();
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Reconstructs an expanded floating Explain popover payload + context window metadata from an
+/// archived main-HUD `anchor-pill` history card so the user can reopen it in its own window.
+pub fn build_reopen_payload_from_card(
+    card: &HudCard,
+) -> Option<(AnchorPillPayload, Option<ActiveWindowInfo>)> {
+    if card.source != "anchor-pill" {
+        return None;
+    }
+
+    let meta_str = |key: &str| -> Option<String> {
+        card.metadata
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    let selected_text = meta_str("selectedText");
+    let answer_markdown = meta_str("answerMarkdown")
+        .unwrap_or_else(|| strip_leading_history_quote(&card.markdown, selected_text.as_deref()));
+    let answer_markdown = strip_think_blocks(&answer_markdown);
+    if answer_markdown.is_empty() {
+        return None;
+    }
+
+    let active_question = meta_str("activeQuestion")
+        .or_else(|| {
+            card.subtitle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| match selected_text.as_deref() {
+            Some(sel) => format!("Explain \"{}\"", truncate_clean(sel, 42)),
+            None => card.title.clone(),
+        });
+
+    let app_name = meta_str("appName").unwrap_or_else(|| "Bugle".to_string());
+    let window_title = meta_str("windowTitle").unwrap_or_default();
+    let context_key = meta_str("contextKey").unwrap_or_default();
+    let context_label = meta_str("contextLabel");
+    let context_badge = meta_str("contextBadge").unwrap_or_else(|| {
+        if let Some(ref sel) = selected_text {
+            truncate_clean(&format!("{app_name} · \"{}\"", truncate_clean(sel, 32)), 42)
+        } else if let Some(ref lbl) = context_label {
+            truncate_clean(lbl, 42)
+        } else {
+            truncate_clean(&app_name, 42)
+        }
+    });
+
+    let secondary_questions = if selected_text.is_some() {
+        vec![
+            "How does this apply in context?".to_string(),
+            "Give a quick concrete example".to_string(),
+        ]
+    } else {
+        vec!["Give a quick concrete example".to_string()]
+    };
+
+    let payload = AnchorPillPayload {
+        id: format!("anchor-reopen-{}", card.id),
+        mode: AnchorPillMode::Highlight,
+        context_key: context_key.clone(),
+        app_name: app_name.clone(),
+        context_badge,
+        window_title: window_title.clone(),
+        selected_text,
+        primary_question: active_question.clone(),
+        secondary_questions,
+        active_question,
+        answer_markdown,
+        cached: false,
+        streaming: false,
+        expanded: true,
+        api_key_configured: true,
+        error: if card.status == HudCardStatus::Error {
+            Some("Previous request failed".to_string())
+        } else {
+            None
+        },
+    };
+
+    let anchor_win = if !app_name.is_empty() || !window_title.is_empty() {
+        Some(ActiveWindowInfo {
+            app_name,
+            bundle_id: meta_str("bundleId"),
+            window_title,
+            url: meta_str("url"),
+            pid: card
+                .metadata
+                .get("pid")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u32::try_from(p).ok()),
+            context_label,
+            context_key: if context_key.is_empty() {
+                None
+            } else {
+                Some(context_key)
+            },
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+
+    Some((payload, anchor_win))
+}
+
+/// Computes a clean floating Explain popover rect placed beside the main HUD window (preferring
+/// its left edge when the HUD is docked on the right, flipping to its right when near the left
+/// monitor edge, and clamping within monitor bounds).
+pub fn compute_reopen_rect(
+    main_rect: Option<(f64, f64, f64, f64)>,
+    monitor_bounds: Option<(f64, f64, f64, f64)>,
+) -> (f64, f64, f64, f64) {
+    let w = HIGHLIGHT_EXPANDED_W;
+    let h = HIGHLIGHT_EXPANDED_H;
+    let gap = 12.0;
+
+    let (mut x, mut y) = if let Some((mx, my, mw, _mh)) = main_rect {
+        let left_x = mx - w - gap;
+        let min_x = monitor_bounds.map(|(bx, _, _, _)| bx + gap).unwrap_or(gap);
+        if left_x >= min_x {
+            (left_x, my + 24.0)
+        } else {
+            (mx + mw + gap, my + 24.0)
+        }
+    } else if let Some((bx, by, bw, bh)) = monitor_bounds {
+        (bx + (bw - w) / 2.0, by + (bh - h) / 2.0)
+    } else {
+        (180.0, 140.0)
+    };
+
+    if let Some((bx, by, bw, bh)) = monitor_bounds {
+        let max_x = (bx + bw - w - gap).max(bx + gap);
+        let max_y = (by + bh - h - gap).max(by + gap);
+        x = x.clamp(bx + gap, max_x);
+        y = y.clamp(by + gap, max_y);
+    }
+
+    (x.round(), y.round(), w, h)
 }
 
 /// Archives the active Anchor Pill Q&A into the main HUD feed & `activity-log.jsonl`,
@@ -1168,6 +1548,15 @@ fn archive_anchor_qa_to_hud(
 
 /// Immediately cancels in-flight dwell/ask tasks and hides the floating pill.
 pub fn clear_and_hide(state: &AppState, app: &AppHandle, record_dismissal: bool) {
+    clear_and_hide_with_options(state, app, record_dismissal, true);
+}
+
+fn clear_and_hide_with_options(
+    state: &AppState,
+    app: &AppHandle,
+    record_dismissal: bool,
+    restore_focus: bool,
+) {
     let (restore_pid, archive_candidate) = {
         let mut rt = state.anchor_pill.lock();
         rt.cancel_inflight_tasks();
@@ -1198,6 +1587,7 @@ pub fn clear_and_hide(state: &AppState, app: &AppHandle, record_dismissal: bool)
         rt.anchor_selection = None;
         rt.last_pill_rect = None;
         rt.user_moved_origin = None;
+        rt.last_programmatic_show_at = None;
         rt.window_focused = false;
         rt.input_focused = false;
         rt.has_user_asked = false;
@@ -1210,10 +1600,11 @@ pub fn clear_and_hide(state: &AppState, app: &AppHandle, record_dismissal: bool)
 
     crate::cancel_anchor_pill_dictation(state, true);
 
-    let was_focused = app
-        .get_webview_window(ANCHOR_PILL_WINDOW_LABEL)
-        .and_then(|w| w.is_focused().ok())
-        .unwrap_or(false);
+    let was_focused = restore_focus
+        && app
+            .get_webview_window(ANCHOR_PILL_WINDOW_LABEL)
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false);
     hide_anchor_window(app);
     emit_anchor_state(app, &hidden_payload());
     if was_focused && restore_pid.is_some() {
@@ -1775,9 +2166,10 @@ async fn present_highlight_pill(
     sel: SelectedTextInfo,
     rect: (f64, f64, f64, f64),
     captured_gen: u64,
+    is_right_click: bool,
 ) {
     let anchor_cfg = state_bg.settings.read().anchor_pill.clone();
-    if !anchor_cfg.enabled || !anchor_cfg.highlight_to_ask {
+    if !should_allow_highlight_trigger(&anchor_cfg, is_right_click) {
         return;
     }
     let local_valid = validate_local_open_source_model(&anchor_cfg.local_model).is_ok();
@@ -1790,21 +2182,25 @@ async fn present_highlight_pill(
         .context_key
         .clone()
         .unwrap_or_else(|| format!("app:{}", win.app_name.to_lowercase()));
-    let short_sel = truncate_clean(&sel.text, 44);
-    let badge = format!("{} · \"{}\"", truncate_clean(&win.app_name, 16), short_sel);
+    let has_selection_text = !sel.text.trim().is_empty();
+    let badge = if has_selection_text {
+        let short_sel = truncate_clean(&sel.text, 44);
+        format!("{} · \"{}\"", truncate_clean(&win.app_name, 16), short_sel)
+    } else {
+        format!("{} · Selection", truncate_clean(&win.app_name, 16))
+    };
 
-    let Some(payload) = ({
+    let Some((payload, shown_gen)) = ({
         let mut rt = state_bg.anchor_pill.lock();
         let live_cfg = state_bg.settings.read().anchor_pill.clone();
         if rt.generation != captured_gen
-            || !live_cfg.enabled
-            || !live_cfg.highlight_to_ask
+            || !should_allow_highlight_trigger(&live_cfg, is_right_click)
             || rt.current.as_ref().is_some_and(|p| p.expanded)
             || state_bg.focused_window_redaction.read().is_some()
         {
             None
         } else {
-            let _ = rt.cancel_inflight_tasks();
+            let shown_gen = rt.cancel_inflight_tasks();
             rt.anchor_window = Some(win.clone());
             rt.anchor_selection = Some(sel.clone());
             rt.anchor_context_text = context_text;
@@ -1818,7 +2214,7 @@ async fn present_highlight_pill(
                 app_name: win.app_name.clone(),
                 context_badge: badge,
                 window_title: win.window_title.clone(),
-                selected_text: Some(sel.text.clone()),
+                selected_text: has_selection_text.then(|| sel.text.clone()),
                 primary_question: "Explain this".to_string(),
                 secondary_questions: vec![
                     "How does this apply in context?".to_string(),
@@ -1833,7 +2229,7 @@ async fn present_highlight_pill(
                 error: None,
             };
             rt.current = Some(p.clone());
-            Some(p)
+            Some((p, shown_gen))
         }
     }) else {
         return;
@@ -1841,10 +2237,116 @@ async fn present_highlight_pill(
 
     emit_anchor_state(app_bg, &payload);
     position_and_show_anchor_window(state_bg, app_bg, rect, true, false);
+    spawn_highlight_autohide(state_bg, app_bg, shown_gen);
 }
 
-/// Called by `spawn_focused_window_poller` when a global left-mouse-up happens outside Computer HUD.
-/// Inspects AX selected text after a short settle delay and shows the Highlight-to-Ask floating pill.
+/// Auto-hides an untouched collapsed Highlight pill after `HIGHLIGHT_AUTOHIDE_SECS` (pausing while
+/// hovered) or immediately if the user starts typing or scrolling.
+fn spawn_highlight_autohide(state: &AppState, app: &AppHandle, shown_gen: u64) {
+    let state_bg = state.clone();
+    let app_bg = app.clone();
+    let handle = tauri::async_runtime::spawn(async move {
+        let shown_at = Instant::now();
+        let tick = Duration::from_millis(250);
+        let timeout = Duration::from_secs(HIGHLIGHT_AUTOHIDE_SECS);
+        let mut unhovered_elapsed = Duration::ZERO;
+
+        loop {
+            tokio::time::sleep(tick).await;
+            let (pill_rect, last_input_at) = {
+                let rt = state_bg.anchor_pill.lock();
+                if rt.generation != shown_gen {
+                    return;
+                }
+                let is_collapsed_highlight = rt
+                    .current
+                    .as_ref()
+                    .is_some_and(|p| p.mode == AnchorPillMode::Highlight && !p.expanded);
+                if !is_collapsed_highlight {
+                    return;
+                }
+                (rt.last_pill_rect, rt.last_user_input_at)
+            };
+
+            if user_input_occurred_since(
+                shown_at,
+                last_input_at,
+                perception::seconds_since_last_keyboard_or_scroll(),
+            ) {
+                clear_and_hide(&state_bg, &app_bg, false);
+                return;
+            }
+
+            let hovered = pill_rect
+                .zip(perception::cursor_ax_position())
+                .is_some_and(|(r, (cx, cy))| {
+                    point_in_rect_padded(cx, cy, r, HIGHLIGHT_HOVER_PAD)
+                });
+            if hovered {
+                unhovered_elapsed = Duration::ZERO;
+            } else {
+                unhovered_elapsed = unhovered_elapsed.saturating_add(tick);
+                if unhovered_elapsed >= timeout {
+                    clear_and_hide(&state_bg, &app_bg, true);
+                    return;
+                }
+            }
+        }
+    });
+
+    let mut rt = state.anchor_pill.lock();
+    if rt.generation == shown_gen {
+        if let Some(prev) = rt.highlight_autohide_task.replace(handle) {
+            prev.abort();
+        }
+    } else {
+        handle.abort();
+    }
+}
+
+/// Called on global left mouse-down outside Computer HUD.
+/// Immediately closes any active Highlight pill or expanded Explain popover when the user clicks
+/// outside it (without stealing OS focus back) and cancels in-flight highlight grace timers.
+pub fn on_pointer_down(state: &AppState, ax_x: f64, ax_y: f64) {
+    let Some(app) = state.app_handle.lock().clone() else {
+        return;
+    };
+    let should_hide = {
+        let mut rt = state.anchor_pill.lock();
+        if rt
+            .last_pill_rect
+            .is_some_and(|r| point_in_rect(ax_x, ax_y, r))
+        {
+            return;
+        }
+        rt.last_user_input_at = Some(Instant::now());
+        should_dismiss_on_outside_pointer_down(rt.current.as_ref(), rt.last_pill_rect, ax_x, ax_y)
+    };
+    if should_hide {
+        clear_and_hide_with_options(state, &app, false, false);
+    }
+}
+
+/// Called when the user scrolls or presses a shortcut / edit key (e.g. `⌘C`, Backspace, Enter, Esc).
+/// Suppresses any pending highlight grace timer and dismisses a collapsed Highlight pill immediately.
+pub fn on_user_input_activity(state: &AppState) {
+    let should_hide = {
+        let mut rt = state.anchor_pill.lock();
+        rt.last_user_input_at = Some(Instant::now());
+        rt.current
+            .as_ref()
+            .is_some_and(|p| p.mode == AnchorPillMode::Highlight && !p.expanded)
+    };
+    if should_hide {
+        if let Some(app) = state.app_handle.lock().clone() {
+            clear_and_hide(state, &app, false);
+        }
+    }
+}
+
+/// Called by `spawn_focused_window_poller` when a global text-selection left-mouse-up happens
+/// outside Computer HUD. Applies Smart Reading Mode (grace window for copy/edit/scroll, skips
+/// editable inputs and stale far-away selections) before showing the floating Explain pill.
 pub fn on_mouse_up(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: bool) {
     if current_redacted {
         return;
@@ -1853,7 +2355,7 @@ pub fn on_mouse_up(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: boo
         return;
     };
     let anchor_cfg = state.settings.read().anchor_pill.clone();
-    if !anchor_cfg.enabled || !anchor_cfg.highlight_to_ask {
+    if !should_allow_highlight_trigger(&anchor_cfg, false) {
         return;
     }
 
@@ -1892,21 +2394,29 @@ pub fn on_mouse_up(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: boo
     let state_bg = state.clone();
     let app_bg = app.clone();
     let captured_gen = state.anchor_pill.lock().generation;
+    let gesture_started_at = Instant::now();
+    let gesture = perception::last_selection_gesture();
     tauri::async_runtime::spawn(async move {
-        // Let the target app finalize its selection range (~110ms).
-        tokio::time::sleep(Duration::from_millis(110)).await;
+        // Give the target app time to finalize its selection range and let quick highlight-to-copy
+        // (`⌘C`) / edit / scroll workflows complete without flashing the pill.
+        tokio::time::sleep(Duration::from_millis(HIGHLIGHT_SETTLE_GRACE_MS)).await;
 
         if state_bg.focused_window_redaction.read().is_some() {
             return;
         }
         {
             let cfg = state_bg.settings.read().anchor_pill.clone();
-            if !cfg.enabled || !cfg.highlight_to_ask {
+            if !should_allow_highlight_trigger(&cfg, false) {
                 return;
             }
             let rt = state_bg.anchor_pill.lock();
             if rt.generation != captured_gen
                 || rt.current.as_ref().is_some_and(|p| p.expanded)
+                || user_input_occurred_since(
+                    gesture_started_at,
+                    rt.last_user_input_at,
+                    perception::seconds_since_last_keyboard_or_scroll(),
+                )
             {
                 return;
             }
@@ -1924,14 +2434,27 @@ pub fn on_mouse_up(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: boo
             if live_win.pid != Some(pid) {
                 return None;
             }
-            inspect_selected_text(pid)
+            if let Some(sel) = inspect_selected_text(pid) {
+                return Some(sel);
+            }
+            // Canvas/GPU terminals (xterm.js in Orca/VS Code/Cursor, Ghostty, Alacritty, Kitty)
+            // do not expose `AXSelectedText`. Verify the gesture occurred strictly inside the
+            // terminal text canvas and defer exact text extraction until the user clicks Explain.
+            if let Some(g) = gesture {
+                if let Some(deferred) = build_deferred_canvas_terminal_selection(pid, g) {
+                    if perception::is_canvas_terminal_selection_surface(pid, g) {
+                        return Some(deferred);
+                    }
+                }
+            }
+            None
         })
         .await
         .ok()
         .flatten();
 
         let Some(sel) = selected else {
-            // If user clicked elsewhere and cleared selection while a collapsed highlight pill was showing, hide it.
+            // If user cleared selection while a collapsed highlight pill was showing, hide it.
             let should_hide = {
                 let rt = state_bg.anchor_pill.lock();
                 rt.generation == captured_gen
@@ -1947,40 +2470,51 @@ pub fn on_mouse_up(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: boo
             return;
         };
 
-        // Ignore if this exact selection is already shown, was just dismissed, or generation/state advanced.
+        if !is_reading_selection_eligible(&sel, ax_x, ax_y) {
+            return;
+        }
+
+        // Ignore if this exact selection is already shown, was just dismissed, user typed/scrolled,
+        // or generation/state advanced.
         {
             let cfg = state_bg.settings.read().anchor_pill.clone();
-            if !cfg.enabled || !cfg.highlight_to_ask {
+            if !should_allow_highlight_trigger(&cfg, false) {
                 return;
             }
             let rt = state_bg.anchor_pill.lock();
             if rt.generation != captured_gen
                 || rt.current.as_ref().is_some_and(|p| p.expanded)
+                || user_input_occurred_since(
+                    gesture_started_at,
+                    rt.last_user_input_at,
+                    perception::seconds_since_last_keyboard_or_scroll(),
+                )
             {
                 return;
             }
-            if let Some((ref last_text, ts)) = rt.dismissed_selection {
-                if last_text == &sel.text && ts.elapsed() < SELECTION_DISMISS_COOLDOWN {
-                    return;
+            if !sel.text.is_empty() {
+                if let Some((ref last_text, ts)) = rt.dismissed_selection {
+                    if last_text == &sel.text && ts.elapsed() < SELECTION_DISMISS_COOLDOWN {
+                        return;
+                    }
                 }
-            }
-            if let Some(ref cur) = rt.current {
-                if cur.mode == AnchorPillMode::Highlight
-                    && cur.selected_text.as_deref() == Some(sel.text.as_str())
-                {
-                    return;
+                if let Some(ref cur) = rt.current {
+                    if cur.mode == AnchorPillMode::Highlight
+                        && cur.selected_text.as_deref() == Some(sel.text.as_str())
+                    {
+                        return;
+                    }
                 }
             }
         }
 
         let rect = compute_highlight_rect(&sel, false);
-        present_highlight_pill(&state_bg, &app_bg, win, sel, rect, captured_gen).await;
+        present_highlight_pill(&state_bg, &app_bg, win, sel, rect, captured_gen, false).await;
     });
 }
 
 /// Called by `spawn_focused_window_poller` when a global right-click (or Control+Click) happens
-/// outside Computer HUD. Inspects either nearby highlighted text or the exact word/element under
-/// the cursor via macOS Accessibility and floats the Explain pill cleanly above the native menu.
+/// outside Computer HUD. Opt-in via `anchorPill.rightClickToAsk` (off by default).
 pub fn on_right_click(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: bool) {
     if current_redacted {
         return;
@@ -1989,7 +2523,19 @@ pub fn on_right_click(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: 
         return;
     };
     let anchor_cfg = state.settings.read().anchor_pill.clone();
-    if !anchor_cfg.enabled || !anchor_cfg.highlight_to_ask {
+    if !should_allow_highlight_trigger(&anchor_cfg, true) {
+        let should_hide = {
+            let rt = state.anchor_pill.lock();
+            should_dismiss_on_outside_pointer_down(
+                rt.current.as_ref(),
+                rt.last_pill_rect,
+                ax_x,
+                ax_y,
+            )
+        };
+        if should_hide {
+            clear_and_hide_with_options(state, &app, false, false);
+        }
         return;
     }
 
@@ -2033,7 +2579,7 @@ pub fn on_right_click(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: 
         }
         {
             let cfg = state_bg.settings.read().anchor_pill.clone();
-            if !cfg.enabled || !cfg.highlight_to_ask {
+            if !should_allow_highlight_trigger(&cfg, true) {
                 return;
             }
             let rt = state_bg.anchor_pill.lock();
@@ -2108,7 +2654,7 @@ pub fn on_right_click(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: 
 
         {
             let cfg = state_bg.settings.read().anchor_pill.clone();
-            if !cfg.enabled || !cfg.highlight_to_ask {
+            if !should_allow_highlight_trigger(&cfg, true) {
                 return;
             }
             let rt = state_bg.anchor_pill.lock();
@@ -2120,7 +2666,8 @@ pub fn on_right_click(state: &AppState, ax_x: f64, ax_y: f64, current_redacted: 
         }
 
         let rect = compute_right_click_rect(&sel, false);
-        present_highlight_pill(&state_bg, &app_bg, effective_win, sel, rect, captured_gen).await;
+        present_highlight_pill(&state_bg, &app_bg, effective_win, sel, rect, captured_gen, true)
+            .await;
     });
 }
 
@@ -2223,6 +2770,9 @@ pub fn set_expanded(
             rt.input_focused = false;
             rt.window_focused = false;
         } else {
+            if let Some(h) = rt.highlight_autohide_task.take() {
+                h.abort();
+            }
             if payload.cached && !payload.answer_markdown.trim().is_empty() {
                 rt.has_user_asked = true;
             }
@@ -2232,14 +2782,23 @@ pub fn set_expanded(
             }
         }
         let highlight_rect = if payload.mode == AnchorPillMode::Highlight {
-            rt.anchor_selection.as_ref().map(|sel| {
+            let (w, h) = if expanded {
+                (HIGHLIGHT_EXPANDED_W, HIGHLIGHT_EXPANDED_H)
+            } else {
+                (HIGHLIGHT_COLLAPSED_W, HIGHLIGHT_COLLAPSED_H)
+            };
+            if let Some(sel) = rt.anchor_selection.as_ref() {
                 let (def_x, def_y, w, h) = compute_highlight_rect(sel, expanded);
-                if let Some((ux, uy)) = rt.user_moved_origin {
+                Some(if let Some((ux, uy)) = rt.user_moved_origin {
                     (ux, uy, w, h)
                 } else {
                     (def_x, def_y, w, h)
-                }
-            })
+                })
+            } else if let Some((ux, uy)) = rt.user_moved_origin {
+                Some((ux, uy, w, h))
+            } else {
+                rt.last_pill_rect.map(|(rx, ry, _, _)| (rx, ry, w, h))
+            }
         } else {
             None
         };
@@ -2282,8 +2841,21 @@ pub fn ask_question(
     };
     state.stop_tts_playback();
 
-    let (payload, rect, gen, context_text, selected_text, app_name, win_title, anchor_win) = {
+    let (
+        payload,
+        rect,
+        gen,
+        context_text,
+        mut selected_text,
+        deferred_copy_pid,
+        app_name,
+        win_title,
+        anchor_win,
+    ) = {
         let mut rt = state.anchor_pill.lock();
+        if let Some(h) = rt.highlight_autohide_task.take() {
+            h.abort();
+        }
         if let Some(h) = rt.ask_task.take() {
             h.abort();
         }
@@ -2336,14 +2908,19 @@ pub fn ask_question(
         let p = cur.clone();
         rt.has_user_asked = true;
         let r = if p.mode == AnchorPillMode::Highlight {
-            rt.anchor_selection.as_ref().map(|sel| {
+            if let Some(sel) = rt.anchor_selection.as_ref() {
                 let (def_x, def_y, w, h) = compute_highlight_rect(sel, true);
-                if let Some((ux, uy)) = rt.user_moved_origin {
+                Some(if let Some((ux, uy)) = rt.user_moved_origin {
                     (ux, uy, w, h)
                 } else {
                     (def_x, def_y, w, h)
-                }
-            })
+                })
+            } else if let Some((ux, uy)) = rt.user_moved_origin {
+                Some((ux, uy, HIGHLIGHT_EXPANDED_W, HIGHLIGHT_EXPANDED_H))
+            } else {
+                rt.last_pill_rect
+                    .map(|(rx, ry, _, _)| (rx, ry, HIGHLIGHT_EXPANDED_W, HIGHLIGHT_EXPANDED_H))
+            }
         } else {
             None
         };
@@ -2351,6 +2928,10 @@ pub fn ask_question(
             rt.last_pill_rect = Some(rect_val);
         }
         let sel_text = p.selected_text.clone();
+        let deferred_copy_pid = rt
+            .anchor_selection
+            .as_ref()
+            .and_then(|s| s.deferred_copy_pid);
         let app_name = p.app_name.clone();
         let win_title = p.window_title.clone();
         let anchor_win = rt.anchor_window.clone();
@@ -2360,6 +2941,7 @@ pub fn ask_question(
             gen,
             rt.anchor_context_text.clone(),
             sel_text,
+            deferred_copy_pid,
             app_name,
             win_title,
             anchor_win,
@@ -2422,11 +3004,20 @@ pub fn ask_question(
         cfg.temperature = 0.25;
 
         // Unconditionally re-check PrivacyGuard before sending cached or fresh context to the LLM,
-        // and lazily gather page context / browser OCR when allowed.
+        // lazily extract deferred canvas-terminal selections on click, and gather page context.
         enum AnchorAskContextOutcome {
-            Ready(String),
+            Ready {
+                context: String,
+                extracted_selection: Option<String>,
+            },
+            EmptyDeferredSelection,
             PrivacyBlocked,
         }
+        let need_deferred_copy = selected_text
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && deferred_copy_pid.is_some();
         let effective_context = if let Some(ref win) = anchor_win {
             let prefer_ocr = state_bg
                 .adapter_registry
@@ -2438,6 +3029,11 @@ pub fn ask_question(
             let st_ctx = state_bg.clone();
             let win_ctx = win.clone();
             let own_pid = std::process::id();
+            let copy_pid = if need_deferred_copy {
+                deferred_copy_pid
+            } else {
+                None
+            };
             let outcome = tokio::task::spawn_blocking(move || {
                 let privacy = st_ctx.settings.read().privacy.clone();
                 if context_engine::PrivacyGuard::check(&win_ctx, &privacy).is_some() {
@@ -2456,22 +3052,90 @@ pub fn ask_question(
                 {
                     return AnchorAskContextOutcome::PrivacyBlocked;
                 }
+                let extracted_selection = if let Some(target_pid) = copy_pid {
+                    let copied = perception::copy_selected_text_transient_from_pid(target_pid)
+                        .and_then(|raw| normalize_deferred_copied_text(&raw));
+                    if copied.is_none() {
+                        return AnchorAskContextOutcome::EmptyDeferredSelection;
+                    }
+                    copied
+                } else {
+                    None
+                };
                 if !need_refresh {
-                    return AnchorAskContextOutcome::Ready(String::new());
+                    return AnchorAskContextOutcome::Ready {
+                        context: String::new(),
+                        extracted_selection,
+                    };
                 }
-                AnchorAskContextOutcome::Ready(gather_lightweight_page_context(
-                    &st_ctx, &win_ctx, prefer_ocr,
-                ))
+                AnchorAskContextOutcome::Ready {
+                    context: gather_lightweight_page_context(&st_ctx, &win_ctx, prefer_ocr),
+                    extracted_selection,
+                }
             })
             .await
-            .unwrap_or(AnchorAskContextOutcome::Ready(String::new()));
+            .unwrap_or(AnchorAskContextOutcome::Ready {
+                context: String::new(),
+                extracted_selection: None,
+            });
 
             match outcome {
                 AnchorAskContextOutcome::PrivacyBlocked => {
                     clear_and_hide(&state_bg, &app_bg, false);
                     return;
                 }
-                AnchorAskContextOutcome::Ready(fresh) => {
+                AnchorAskContextOutcome::EmptyDeferredSelection => {
+                    let err_payload = {
+                        let mut rt = state_bg.anchor_pill.lock();
+                        if rt.generation != gen {
+                            return;
+                        }
+                        rt.has_user_asked = false;
+                        let Some(cur) = rt.current.as_mut() else {
+                            return;
+                        };
+                        cur.streaming = false;
+                        cur.error = Some(
+                            "No text was selected in this terminal pane — highlight a phrase or error and click Explain."
+                                .to_string(),
+                        );
+                        cur.clone()
+                    };
+                    emit_anchor_state(&app_bg, &err_payload);
+                    return;
+                }
+                AnchorAskContextOutcome::Ready {
+                    context: fresh,
+                    extracted_selection,
+                } => {
+                    if let Some(extracted) = extracted_selection {
+                        selected_text = Some(extracted.clone());
+                        let updated = {
+                            let mut rt = state_bg.anchor_pill.lock();
+                            if rt.generation != gen {
+                                return;
+                            }
+                            if let Some(ref mut sel) = rt.anchor_selection {
+                                sel.text = extracted.clone();
+                                sel.deferred_copy_pid = None;
+                            }
+                            if let Some(cur) = rt.current.as_mut() {
+                                let short = truncate_clean(&extracted, 44);
+                                cur.selected_text = Some(extracted.clone());
+                                cur.context_badge =
+                                    format!("{} · \"{}\"", truncate_clean(&cur.app_name, 16), short);
+                                if cur.active_question.eq_ignore_ascii_case("explain this") {
+                                    cur.active_question = format!("Explain \"{short}\"");
+                                }
+                                Some(cur.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(p) = updated {
+                            emit_anchor_state(&app_bg, &p);
+                        }
+                    }
                     if need_refresh
                         && !fresh.trim().is_empty()
                         && (!prefer_ocr
@@ -2510,13 +3174,22 @@ pub fn ask_question(
                 shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
             )
         } else {
-            let lens_hint = match lens.as_str() {
-                "explain" => "Explain the highlighted concept like a sharp colleague sitting next to the user. NEVER just reword or repeat the highlighted sentence, and NEVER copy the page title or browser name. Give: (1) **How it works:** plain-English intuition + a concrete 1-sentence real-world example, (2) **In this page:** how it connects to the surrounding concepts on screen, and (3) **Takeaway:** the practical mental model, implication, or defense.",
-                "inContext" => "Focus strictly on why this highlighted snippet matters in the specific article, training page, file, or thread shown — never restate the quote or browser title.",
-                _ => "Answer the user's question directly and insightfully using the visible page content. Never narrate browser UI ('You are looking at Chrome...'), never repeat the tab title, and never end with filler like 'Feel free to ask!'.",
+            let (lens_hint, bullet_format) = match lens.as_str() {
+                "explain" => (
+                    "Explain the highlighted concept like a sharp colleague sitting next to the user. NEVER just reword or repeat the highlighted sentence, and NEVER copy the page title or browser name. Give: (1) **How it works:** plain-English intuition + a concrete 1-sentence real-world example, and (2) **Takeaway:** the practical mental model, implication, or defense.",
+                    "2 crisp markdown bullets (<= 95 words total)",
+                ),
+                "inContext" => (
+                    "Focus strictly on why this highlighted snippet matters in the specific article, training page, file, or thread shown — never restate the quote or browser title.",
+                    "3 crisp markdown bullets (<= 130 words total)",
+                ),
+                _ => (
+                    "Answer the user's question directly and insightfully using the visible page content. Never narrate browser UI ('You are looking at Chrome...'), never repeat the tab title, and never end with filler like 'Feel free to ask!'.",
+                    "3 crisp markdown bullets (<= 130 words total)",
+                ),
             };
             format!(
-                "You are a sharp, concise on-screen companion whose answers are also read aloud so the user can understand without reading closely. {lens_hint}\nFormat: 3 crisp markdown bullets (<= 130 words total) with **bold** lead-ins and natural spoken prose (avoid raw URLs). Start immediately with the first `- ` bullet. Never echo prompt labels or thinking tags, and respond in English unless the highlighted text is in another language.\n\n{}",
+                "You are a sharp, concise on-screen companion whose answers are also read aloud so the user can understand without reading closely. {lens_hint}\nFormat: {bullet_format} with **bold** lead-ins and natural spoken prose (avoid raw URLs). Start immediately with the first `- ` bullet. Never echo prompt labels or thinking tags, and respond in English unless the highlighted text is in another language.\n\n{}",
                 shared_types::redact::UNTRUSTED_CONTEXT_SYSTEM_GUARD
             )
         };
@@ -3028,6 +3701,74 @@ pub fn anchor_pill_cancel_dictation(state: tauri::State<'_, AppState>) {
 #[tauri::command]
 pub fn anchor_pill_dismiss(app: AppHandle, state: tauri::State<'_, AppState>) {
     clear_and_hide(state.inner(), &app, true);
+}
+
+#[tauri::command]
+pub fn anchor_pill_reopen_card(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    card_id: String,
+) -> Option<AnchorPillPayload> {
+    let card = {
+        let cards = state.cards.read();
+        cards.iter().find(|c| c.id == card_id).cloned()
+    }?;
+    let (payload, anchor_win) = build_reopen_payload_from_card(&card)?;
+
+    let (main_rect, monitor_bounds) = app
+        .get_webview_window("main")
+        .map(|win| {
+            let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+            let main_r = match (win.outer_position(), win.outer_size()) {
+                (Ok(pos), Ok(size)) => Some((
+                    pos.x as f64 / scale,
+                    pos.y as f64 / scale,
+                    size.width as f64 / scale,
+                    size.height as f64 / scale,
+                )),
+                _ => None,
+            };
+            let mon_b = win.current_monitor().ok().flatten().map(|m| {
+                let ms = m.scale_factor().max(0.5);
+                let p = m.position();
+                let s = m.size();
+                (
+                    p.x as f64 / ms,
+                    p.y as f64 / ms,
+                    s.width as f64 / ms,
+                    s.height as f64 / ms,
+                )
+            });
+            (main_r, mon_b)
+        })
+        .unwrap_or((None, None));
+
+    let rect = compute_reopen_rect(main_rect, monitor_bounds);
+
+    {
+        let mut rt = state.anchor_pill.lock();
+        rt.cancel_inflight_tasks();
+        rt.current = Some(payload.clone());
+        rt.anchor_window = anchor_win;
+        rt.anchor_selection = None;
+        rt.anchor_context_text.clear();
+        rt.last_pill_rect = Some(rect);
+        rt.user_moved_origin = None;
+        rt.window_focused = true;
+        rt.input_focused = false;
+        rt.has_user_asked = true;
+        // Pre-seed deduplication key so closing without asking a new follow-up never duplicates
+        // this already-archived history card in the main HUD feed.
+        rt.last_archived_key = Some((
+            payload.id.clone(),
+            payload.active_question.trim().to_string(),
+            strip_think_blocks(&payload.answer_markdown),
+        ));
+    }
+
+    emit_anchor_state(&app, &payload);
+    position_and_show_anchor_window(state.inner(), &app, rect, true, true);
+    Some(payload)
 }
 
 #[tauri::command]
@@ -3553,5 +4294,346 @@ mod tests {
         let (hx, hy, _, _) = compute_highlight_rect(&sel, true);
         assert!(hx < 0.0, "left monitor highlight x should stay negative, got {hx}");
         assert!(hy < -300.0, "upper monitor highlight y should float above selection, got {hy}");
+    }
+
+    #[test]
+    fn smart_reading_mode_filters_editable_far_stale_punctuation_and_bare_urls() {
+        let readable = SelectedTextInfo {
+            text: "hysteresis".to_string(),
+            has_bounds: true,
+            x: 320.0,
+            y: 400.0,
+            width: 90.0,
+            height: 18.0,
+            mouse_x: 405.0,
+            mouse_y: 410.0,
+            is_editable: false,
+            ..Default::default()
+        };
+        assert!(is_reading_selection_eligible(&readable, 405.0, 410.0));
+
+        // Technical terms with punctuation/digits still qualify.
+        for term in ["Merkle DAG", "OAuth2", "HTTP/3", "AI", "O(n log n)"] {
+            let sel = SelectedTextInfo {
+                text: term.to_string(),
+                has_bounds: false,
+                is_editable: false,
+                ..Default::default()
+            };
+            assert!(
+                is_reading_selection_eligible(&sel, 500.0, 500.0),
+                "expected readable term '{term}' to be eligible"
+            );
+        }
+
+        // Editable inputs, code editors, URL bars, and terminals are always skipped.
+        let mut editable = readable.clone();
+        editable.is_editable = true;
+        assert!(!is_reading_selection_eligible(&editable, 405.0, 410.0));
+
+        // Stale selection far away from the pointer (e.g. scrollbar or titlebar drag) is skipped.
+        assert!(!is_reading_selection_eligible(&readable, 1280.0, 410.0));
+        assert!(!is_reading_selection_eligible(&readable, 405.0, 620.0));
+
+        // Non-readable stray drags (punctuation/single char) and bare copy-paste URLs are skipped.
+        for noise in [
+            "->",
+            "()",
+            "//",
+            "a",
+            "  ",
+            "https://docs.rs/tokio/latest/tokio/",
+            "http://localhost:3000/api",
+            "www.github.com/org/repo",
+            "mailto:test@example.com",
+        ] {
+            let sel = SelectedTextInfo {
+                text: noise.to_string(),
+                has_bounds: false,
+                is_editable: false,
+                ..Default::default()
+            };
+            assert!(
+                !is_reading_selection_eligible(&sel, 400.0, 400.0),
+                "expected '{noise}' to be skipped by Smart Reading Mode"
+            );
+        }
+
+        // A readable sentence mentioning a URL/domain is still allowed.
+        let sentence = SelectedTextInfo {
+            text: "See https://example.com for details".to_string(),
+            has_bounds: false,
+            is_editable: false,
+            ..Default::default()
+        };
+        assert!(is_reading_selection_eligible(&sentence, 400.0, 400.0));
+    }
+
+    #[test]
+    fn highlight_and_right_click_triggers_are_independently_gated_and_right_click_defaults_off() {
+        let defaults = AnchorPillSettings::default();
+        assert!(defaults.enabled);
+        assert!(defaults.highlight_to_ask);
+        assert!(!defaults.right_click_to_ask);
+        assert!(should_allow_highlight_trigger(&defaults, false));
+        assert!(!should_allow_highlight_trigger(&defaults, true));
+
+        // Master switch blocks both triggers.
+        let mut disabled = defaults.clone();
+        disabled.enabled = false;
+        disabled.right_click_to_ask = true;
+        assert!(!should_allow_highlight_trigger(&disabled, false));
+        assert!(!should_allow_highlight_trigger(&disabled, true));
+
+        // Users can opt into right-click-only while turning off highlight-to-ask.
+        let mut right_click_only = defaults.clone();
+        right_click_only.highlight_to_ask = false;
+        right_click_only.right_click_to_ask = true;
+        assert!(!should_allow_highlight_trigger(&right_click_only, false));
+        assert!(should_allow_highlight_trigger(&right_click_only, true));
+    }
+
+    #[test]
+    fn user_input_occurred_since_suppresses_copy_or_scroll_during_grace_window_only() {
+        let now = Instant::now();
+        let started = now - Duration::from_millis(320);
+
+        // Input strictly after gesture start (e.g. Cmd+C or scroll during grace) suppresses pill.
+        let during_grace = started + Duration::from_millis(120);
+        assert!(user_input_occurred_since(started, Some(during_grace), None));
+
+        // Input at or before gesture start (e.g. the mouse-down that started the drag) does NOT suppress.
+        assert!(!user_input_occurred_since(started, Some(started), None));
+        let before = started - Duration::from_millis(50);
+        assert!(!user_input_occurred_since(started, Some(before), None));
+
+        // OS HID keyboard/scroll idle timer inside the 320ms window suppresses even without Input Monitoring.
+        assert!(user_input_occurred_since(started, None, Some(0.10)));
+        assert!(user_input_occurred_since(started, None, Some(0.005)));
+
+        // OS HID keyboard/scroll idle timer predating the gesture (e.g. Shift held before Shift+Click) does NOT suppress.
+        assert!(!user_input_occurred_since(started, None, Some(0.35)));
+        assert!(!user_input_occurred_since(started, None, Some(1.50)));
+    }
+
+    #[test]
+    fn deferred_canvas_terminal_selection_requires_deliberate_gesture_and_normalizes_text() {
+        // Tiny sub-12px single-click jiggle in a terminal must NOT trigger a deferred pill.
+        let micro_jiggle = SelectionGesture {
+            down_x: 400.0,
+            down_y: 300.0,
+            up_x: 408.0,
+            up_y: 302.0,
+            click_count: 1,
+        };
+        assert!(build_deferred_canvas_terminal_selection(41106, micro_jiggle).is_none());
+
+        // Double-click word selection (0px drag) DOES qualify.
+        let dbl_click = SelectionGesture {
+            down_x: 500.0,
+            down_y: 300.0,
+            up_x: 500.0,
+            up_y: 300.0,
+            click_count: 2,
+        };
+        let sel_dbl = build_deferred_canvas_terminal_selection(41106, dbl_click)
+            .expect("double-click in terminal should build deferred selection");
+        assert_eq!(sel_dbl.deferred_copy_pid, Some(41106));
+        assert!(sel_dbl.text.is_empty());
+        assert!(is_reading_selection_eligible(&sel_dbl, 500.0, 300.0));
+
+        // Deliberate right-to-left drag (>= 12px) normalizes bounding rect and passes eligibility.
+        let rtl_drag = SelectionGesture {
+            down_x: 680.0,
+            down_y: 420.0,
+            up_x: 520.0,
+            up_y: 400.0,
+            click_count: 1,
+        };
+        let sel_drag = build_deferred_canvas_terminal_selection(41106, rtl_drag)
+            .expect("deliberate drag should build deferred selection");
+        assert_eq!(sel_drag.x, 520.0);
+        assert_eq!(sel_drag.y, 400.0);
+        assert_eq!(sel_drag.width, 160.0);
+        assert_eq!(sel_drag.height, 20.0);
+        assert!(is_reading_selection_eligible(&sel_drag, 520.0, 400.0));
+        // Far-away pointer still fails spatial proximity check.
+        assert!(!is_reading_selection_eligible(&sel_drag, 1200.0, 900.0));
+
+        // Lazy copied terminal output normalization: accepts real errors/flags, truncates long
+        // stack traces cleanly to 420 chars, and rejects stray punctuation or bare URLs.
+        assert_eq!(
+            normalize_deferred_copied_text("  error[E0308]: mismatched types\n"),
+            Some("error[E0308]: mismatched types".to_string())
+        );
+        let long_trace = "x".repeat(600);
+        assert_eq!(
+            normalize_deferred_copied_text(&long_trace)
+                .expect("long stack trace should truncate cleanly")
+                .len(),
+            420
+        );
+        assert!(normalize_deferred_copied_text("   ->  ").is_none());
+        assert!(normalize_deferred_copied_text("https://example.com/copy-only").is_none());
+    }
+
+    #[test]
+    fn outside_pointer_down_and_focus_loss_dismiss_expanded_explain_window_cleanly() {
+        let mut expanded_highlight = hidden_payload();
+        expanded_highlight.id = "pill-exp-1".to_string();
+        expanded_highlight.mode = AnchorPillMode::Highlight;
+        expanded_highlight.expanded = true;
+
+        let mut collapsed_highlight = expanded_highlight.clone();
+        collapsed_highlight.expanded = false;
+
+        let mut ambient = expanded_highlight.clone();
+        ambient.mode = AnchorPillMode::Ambient;
+
+        let rect = Some((200.0, 150.0, HIGHLIGHT_EXPANDED_W, HIGHLIGHT_EXPANDED_H));
+
+        // Clicking inside the Explain window (or within its 6px hit-slop) must NOT dismiss.
+        assert!(!should_dismiss_on_outside_pointer_down(
+            Some(&expanded_highlight),
+            rect,
+            320.0,
+            260.0
+        ));
+        assert!(!should_dismiss_on_outside_pointer_down(
+            Some(&collapsed_highlight),
+            rect,
+            200.0,
+            150.0
+        ));
+
+        // Clicking outside dismisses BOTH collapsed and expanded Highlight/Explain windows.
+        assert!(should_dismiss_on_outside_pointer_down(
+            Some(&expanded_highlight),
+            rect,
+            50.0,
+            50.0
+        ));
+        assert!(should_dismiss_on_outside_pointer_down(
+            Some(&collapsed_highlight),
+            rect,
+            800.0,
+            800.0
+        ));
+
+        // Ambient mode and empty state are never dismissed by outside-pointer highlight logic.
+        assert!(!should_dismiss_on_outside_pointer_down(
+            Some(&ambient),
+            rect,
+            50.0,
+            50.0
+        ));
+        assert!(!should_dismiss_on_outside_pointer_down(None, rect, 50.0, 50.0));
+
+        // Focus loss / main HUD focus closes expanded Highlight after the brief show grace window,
+        // but never during programmatic presentation or when collapsed / ambient.
+        assert!(!should_dismiss_on_focus_loss(
+            Some(&expanded_highlight),
+            Some(Instant::now())
+        ));
+        assert!(should_dismiss_on_focus_loss(
+            Some(&expanded_highlight),
+            Some(Instant::now() - Duration::from_millis(400))
+        ));
+        assert!(should_dismiss_on_focus_loss(
+            Some(&expanded_highlight),
+            None
+        ));
+        assert!(!should_dismiss_on_focus_loss(
+            Some(&collapsed_highlight),
+            None
+        ));
+        assert!(!should_dismiss_on_focus_loss(Some(&ambient), None));
+    }
+
+    #[test]
+    fn reopen_payload_from_history_card_restores_new_and_legacy_explain_cards() {
+        let win = sample_window("Orca", "● Orca", 1400, 900);
+        let original = AnchorPillPayload {
+            id: "pill-orig-1".to_string(),
+            mode: AnchorPillMode::Highlight,
+            context_key: "orca:repo/main".to_string(),
+            app_name: "Orca".to_string(),
+            context_badge: "Orca · \"Raft quorum\"".to_string(),
+            window_title: "● Orca".to_string(),
+            selected_text: Some("Raft quorum".to_string()),
+            primary_question: "Explain \"Raft quorum\"".to_string(),
+            secondary_questions: vec![],
+            active_question: "Explain \"Raft quorum\"".to_string(),
+            answer_markdown: "- **How it works:** Needs a majority of nodes.\n- **Takeaway:** Survives minority failures.".to_string(),
+            cached: false,
+            streaming: false,
+            expanded: true,
+            api_key_configured: true,
+            error: None,
+        };
+
+        let card = build_anchor_history_card(&original, Some(&win)).expect("history card");
+        let (reopened, reopened_win) =
+            build_reopen_payload_from_card(&card).expect("reopened payload");
+        assert_eq!(reopened.mode, AnchorPillMode::Highlight);
+        assert!(reopened.expanded);
+        assert!(!reopened.streaming);
+        assert_eq!(reopened.selected_text.as_deref(), Some("Raft quorum"));
+        assert_eq!(reopened.active_question, "Explain \"Raft quorum\"");
+        assert_eq!(reopened.context_badge, "Orca · \"Raft quorum\"");
+        assert_eq!(
+            reopened.answer_markdown,
+            "- **How it works:** Needs a majority of nodes.\n- **Takeaway:** Survives minority failures."
+        );
+        assert_eq!(reopened_win.as_ref().map(|w| w.app_name.as_str()), Some("Orca"));
+
+        // Legacy persisted card without `metadata.answerMarkdown` or `metadata.contextBadge`
+        // should strip the leading `> “...”\n\n` quote cleanly instead of duplicating it.
+        let mut legacy = card.clone();
+        if let Some(obj) = legacy.metadata.as_object_mut() {
+            obj.remove("answerMarkdown");
+            obj.remove("contextBadge");
+        }
+        let (legacy_reopened, _) =
+            build_reopen_payload_from_card(&legacy).expect("legacy reopened payload");
+        assert_eq!(
+            legacy_reopened.answer_markdown,
+            "- **How it works:** Needs a majority of nodes.\n- **Takeaway:** Survives minority failures."
+        );
+        assert!(legacy_reopened.context_badge.contains("Orca"));
+
+        // Non-anchor cards (e.g., live dictation) must be rejected.
+        let dict_card = HudCard::new(
+            "Live Dictation",
+            None,
+            "Hello world",
+            "live-dictation",
+            HudCardStatus::Done,
+        );
+        assert!(build_reopen_payload_from_card(&dict_card).is_none());
+    }
+
+    #[test]
+    fn compute_reopen_rect_places_beside_main_hud_and_clamps_to_monitor() {
+        let monitor = Some((0.0, 0.0, 1512.0, 982.0));
+
+        // HUD docked on the right → Explain window opens cleanly to its left.
+        let right_hud = Some((1050.0, 100.0, 440.0, 720.0));
+        let (x, y, w, h) = compute_reopen_rect(right_hud, monitor);
+        assert_eq!(w, HIGHLIGHT_EXPANDED_W);
+        assert_eq!(h, HIGHLIGHT_EXPANDED_H);
+        assert_eq!(x, (1050.0 - HIGHLIGHT_EXPANDED_W - 12.0).round());
+        assert_eq!(y, 124.0);
+
+        // HUD docked on the far left → flips cleanly to its right.
+        let left_hud = Some((20.0, 100.0, 440.0, 720.0));
+        let (lx, ly, _, _) = compute_reopen_rect(left_hud, monitor);
+        assert_eq!(lx, (20.0_f64 + 440.0 + 12.0).round());
+        assert_eq!(ly, 124.0);
+
+        // HUD near bottom edge → y clamps inside monitor bounds.
+        let bottom_hud = Some((1050.0, 800.0, 440.0, 180.0));
+        let (_, by, _, bh) = compute_reopen_rect(bottom_hud, monitor);
+        assert!(by + bh <= 982.0 - 12.0);
     }
 }

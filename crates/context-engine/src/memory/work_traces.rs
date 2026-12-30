@@ -10,9 +10,10 @@
 //! - Future opt-in training / sharing (`share_state`: `'local'` | `'approved'` | `'excluded'`,
 //!   URL stripped to domain only, zero query tokens)
 
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use shared_types::ActiveWindowInfo;
+use shared_types::{ActiveWindowInfo, AttentionHistoryEntry, AttentionPriority};
 use uuid::Uuid;
 
 /// Idle gap (ms) after which a new interaction starts a fresh `work_episode` (5 minutes).
@@ -74,6 +75,8 @@ pub struct WorkEventRow {
     pub window_title: Option<String>,
     pub context_label: Option<String>,
     pub url_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_path: Option<String>,
     pub trigger_action: Option<String>,
     pub summary: String,
     pub ref_table: Option<String>,
@@ -125,6 +128,7 @@ pub(crate) fn init_work_traces_schema(conn: &Connection) -> rusqlite::Result<()>
             window_title TEXT,
             context_label TEXT,
             url_domain TEXT,
+            url_path TEXT,
             trigger_action TEXT,
             summary TEXT NOT NULL,
             ref_table TEXT,
@@ -136,9 +140,27 @@ pub(crate) fn init_work_traces_schema(conn: &Connection) -> rusqlite::Result<()>
         CREATE INDEX IF NOT EXISTS idx_work_events_ts
             ON work_events(ts_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_work_events_kind
-            ON work_events(kind, ts_ms DESC);",
+            ON work_events(kind, ts_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS attention_events (
+            id TEXT PRIMARY KEY,
+            ts_ms INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            dedupe_key TEXT NOT NULL,
+            source_label TEXT NOT NULL,
+            priority TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            title TEXT NOT NULL,
+            preview TEXT NOT NULL,
+            detail TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_attention_events_ts
+            ON attention_events(ts_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_attention_events_action
+            ON attention_events(action, ts_ms DESC);",
     )?;
-    // Idempotent migration for existing `memory.db` files created before `user_id` existed.
+    // Idempotent migrations for existing `memory.db` files.
     let has_user_id: bool = conn
         .prepare("PRAGMA table_info(work_episodes)")?
         .query_map([], |r| r.get::<_, String>(1))?
@@ -146,6 +168,14 @@ pub(crate) fn init_work_traces_schema(conn: &Connection) -> rusqlite::Result<()>
         .any(|col| col == "user_id");
     if !has_user_id {
         conn.execute("ALTER TABLE work_episodes ADD COLUMN user_id TEXT", [])?;
+    }
+    let has_url_path: bool = conn
+        .prepare("PRAGMA table_info(work_events)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .flatten()
+        .any(|col| col == "url_path");
+    if !has_url_path {
+        conn.execute("ALTER TABLE work_events ADD COLUMN url_path TEXT", [])?;
     }
     Ok(())
 }
@@ -177,6 +207,31 @@ pub fn extract_url_domain(raw_url: Option<&str>) -> Option<String> {
         None
     } else {
         Some(clean)
+    }
+}
+
+/// Extracts a scrubbed `host/path` identifier from a URL (stripping scheme, credentials, query
+/// parameters, and fragment, and running secret/PII redaction) so concrete artifacts like PRs,
+/// Linear issues, or job pages can be tracked without ever storing query tokens.
+pub fn extract_scrubbed_url_path(raw_url: Option<&str>) -> Option<String> {
+    let domain = extract_url_domain(raw_url)?;
+    let trimmed = raw_url?.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let before_query = without_scheme.split(['?', '#']).next().unwrap_or("");
+    let (_, raw_path) = before_query.split_once('/')?;
+    let clean_path = raw_path.trim().trim_matches('/');
+    if clean_path.is_empty() {
+        return None;
+    }
+    let scrubbed_path = shared_types::redact::redact_secrets_and_pii(clean_path);
+    let combined = format!("{domain}/{scrubbed_path}");
+    if combined.chars().count() <= 200 {
+        Some(combined)
+    } else {
+        Some(combined.chars().take(200).collect())
     }
 }
 
@@ -295,6 +350,7 @@ fn parse_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkEventRow> {
         ref_table: r.get(12)?,
         ref_id: r.get(13)?,
         metadata,
+        url_path: r.get(15)?,
     })
 }
 
@@ -329,6 +385,7 @@ pub(crate) fn record_work_event(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let url_domain = extract_url_domain(input.url.as_deref());
+    let url_path = extract_scrubbed_url_path(input.url.as_deref());
     let inferred_project = infer_workspace_project(input);
     let summary = clip_summary(&input.summary);
     let is_meta_attachment = matches!(input.kind.as_str(), "friction" | "flag");
@@ -512,8 +569,8 @@ pub(crate) fn record_work_event(
     conn.execute(
         "INSERT INTO work_events (
             id, episode_id, seq, ts_ms, kind, source, app_name, window_title,
-            context_label, url_domain, trigger_action, summary, ref_table, ref_id, metadata_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            context_label, url_domain, url_path, trigger_action, summary, ref_table, ref_id, metadata_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             event_id,
             episode_id,
@@ -525,6 +582,7 @@ pub(crate) fn record_work_event(
             window_title,
             context_label,
             url_domain,
+            url_path,
             trigger_action,
             summary,
             input.ref_table,
@@ -610,7 +668,8 @@ pub(crate) fn load_approved_episode_details(
         std::collections::HashMap::with_capacity(episodes.len());
     let mut stmt = conn.prepare(
         "SELECT e.id, e.episode_id, e.seq, e.ts_ms, e.kind, e.source, e.app_name, e.window_title,
-                e.context_label, e.url_domain, e.trigger_action, e.summary, e.ref_table, e.ref_id, e.metadata_json
+                e.context_label, e.url_domain, e.trigger_action, e.summary, e.ref_table, e.ref_id, e.metadata_json,
+                e.url_path
          FROM work_events e
          INNER JOIN work_episodes ep ON ep.id = e.episode_id
          WHERE ep.share_state = 'approved'
@@ -645,14 +704,16 @@ pub(crate) fn list_work_events(
     let pattern = like_pattern(query);
     let mut stmt = conn.prepare(
         "SELECT id, episode_id, seq, ts_ms, kind, source, app_name, window_title,
-                context_label, url_domain, trigger_action, summary, ref_table, ref_id, metadata_json
+                context_label, url_domain, trigger_action, summary, ref_table, ref_id, metadata_json,
+                url_path
          FROM work_events
          WHERE (?1 IS NULL
                 OR app_name LIKE ?1 ESCAPE '\\'
                 OR kind LIKE ?1 ESCAPE '\\'
                 OR summary LIKE ?1 ESCAPE '\\'
                 OR COALESCE(context_label, '') LIKE ?1 ESCAPE '\\'
-                OR COALESCE(url_domain, '') LIKE ?1 ESCAPE '\\')
+                OR COALESCE(url_domain, '') LIKE ?1 ESCAPE '\\'
+                OR COALESCE(url_path, '') LIKE ?1 ESCAPE '\\')
          ORDER BY ts_ms DESC, seq DESC
          LIMIT ?2",
     )?;
@@ -681,7 +742,8 @@ pub(crate) fn get_work_episode_detail(
 
     let mut stmt = conn.prepare(
         "SELECT id, episode_id, seq, ts_ms, kind, source, app_name, window_title,
-                context_label, url_domain, trigger_action, summary, ref_table, ref_id, metadata_json
+                context_label, url_domain, trigger_action, summary, ref_table, ref_id, metadata_json,
+                url_path
          FROM work_events
          WHERE episode_id = ?1
          ORDER BY seq ASC, ts_ms ASC",
@@ -722,8 +784,82 @@ pub(crate) fn update_work_episode_share_state(
     Ok(changed > 0)
 }
 
-/// Prunes aged `'local'` / `'excluded'` episodes and their events older than `cutoff_ts_ms`,
-/// preserving `'approved'` training/workflow episodes permanently.
+/// Persists a batch of Attention Queue lifecycle transitions into `attention_events`.
+pub(crate) fn record_attention_events(
+    conn: &Connection,
+    entries: &[AttentionHistoryEntry],
+) -> rusqlite::Result<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let mut stmt = conn.prepare(
+        "INSERT INTO attention_events (
+            id, ts_ms, action, item_id, dedupe_key, source_label, priority,
+            reason, title, preview, detail
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?;
+    let mut inserted = 0usize;
+    for entry in entries {
+        let id = format!("att-{}", Uuid::new_v4().simple());
+        let priority_str = match entry.priority {
+            AttentionPriority::Blocked => "blocked",
+            AttentionPriority::Urgent => "urgent",
+            AttentionPriority::Ready => "ready",
+            AttentionPriority::Info => "info",
+        };
+        let preview = clip_summary(&shared_types::redact::redact_secrets_and_pii(&entry.preview));
+        stmt.execute(params![
+            id,
+            entry.ts.timestamp_millis(),
+            entry.action,
+            entry.item_id,
+            entry.dedupe_key,
+            entry.source_label,
+            priority_str,
+            entry.reason,
+            entry.title,
+            preview,
+            entry.detail,
+        ])?;
+        inserted += 1;
+    }
+    Ok(inserted)
+}
+
+/// Reads the most recent persisted Attention Queue transitions (newest first).
+pub(crate) fn list_attention_events(
+    conn: &Connection,
+    limit: usize,
+) -> rusqlite::Result<Vec<AttentionHistoryEntry>> {
+    let clamped = limit.clamp(1, 500) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT ts_ms, action, item_id, dedupe_key, source_label, priority,
+                reason, title, preview, detail
+         FROM attention_events
+         ORDER BY ts_ms DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![clamped], |r| {
+        let ts_ms: i64 = r.get(0)?;
+        let priority_raw: String = r.get(5)?;
+        Ok(AttentionHistoryEntry {
+            ts: DateTime::<Utc>::from_timestamp_millis(ts_ms).unwrap_or_else(Utc::now),
+            action: r.get(1)?,
+            item_id: r.get(2)?,
+            dedupe_key: r.get(3)?,
+            source_label: r.get(4)?,
+            priority: AttentionPriority::from_str_loose(&priority_raw),
+            reason: r.get(6)?,
+            title: r.get(7)?,
+            preview: r.get(8)?,
+            detail: r.get(9)?,
+        })
+    })?;
+    Ok(rows.flatten().collect())
+}
+
+/// Prunes aged `'local'` / `'excluded'` episodes, their events, and aged `attention_events`
+/// older than `cutoff_ts_ms`, preserving `'approved'` training/workflow episodes permanently.
 pub(crate) fn prune_work_traces(
     conn: &Connection,
     cutoff_ts_ms: i64,
@@ -739,6 +875,10 @@ pub(crate) fn prune_work_traces(
     let pruned_episodes = conn.execute(
         "DELETE FROM work_episodes
          WHERE share_state != 'approved' AND ended_at_ms < ?1",
+        params![cutoff_ts_ms],
+    )?;
+    let _ = conn.execute(
+        "DELETE FROM attention_events WHERE ts_ms < ?1",
         params![cutoff_ts_ms],
     )?;
     Ok((pruned_episodes, pruned_events))

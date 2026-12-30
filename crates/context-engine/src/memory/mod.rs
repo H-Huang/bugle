@@ -36,6 +36,6 @@ pub use transcript_sessions::{
     DEFAULT_TRANSCRIPT_SESSIONS_RETENTION_DAYS,
 };
 pub use work_traces::{
-    extract_url_domain, WorkEpisodeDetail, WorkEpisodeRow, WorkEventInput, WorkEventRow,
-    EPISODE_IDLE_GAP_MS,
+    extract_scrubbed_url_path, extract_url_domain, WorkEpisodeDetail, WorkEpisodeRow,
+    WorkEventInput, WorkEventRow, EPISODE_IDLE_GAP_MS,
 };

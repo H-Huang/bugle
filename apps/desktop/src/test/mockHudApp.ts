@@ -159,6 +159,15 @@ export const mockApi = {
   deleteWhisperModel: vi.fn(),
   getVoiceDatasetStats: vi.fn(),
   openVoiceDatasetFolder: vi.fn(),
+  openLocalDataExplorer: vi.fn(),
+  onDataExplorerSection: vi.fn(),
+  openVoiceDatasetInspector: vi.fn(),
+  getVoiceDatasetInspectorState: vi.fn(),
+  runVoiceDatasetAudit: vi.fn(),
+  readVoiceInspectorWav: vi.fn(),
+  updateVoiceInspectorClip: vi.fn(),
+  deleteVoiceInspectorClip: vi.fn(),
+  bulkExcludeQuarantinedClips: vi.fn(),
   clearVoiceDataset: vi.fn(),
   clearLearnedVocabulary: vi.fn(),
   submitVoiceCorrection: vi.fn(),
@@ -249,6 +258,7 @@ export const mockApi = {
   anchorPillSetExpanded: vi.fn(),
   anchorPillAsk: vi.fn(),
   anchorPillDismiss: vi.fn(),
+  anchorPillReopenCard: vi.fn(),
   anchorPillSendToHud: vi.fn(),
   onAnchorPillState: vi.fn(),
   onAnchorPillDelta: vi.fn(),
@@ -368,6 +378,7 @@ export function resetHudAppMocks() {
   mockApi.anchorPillSetExpanded.mockResolvedValue(null);
   mockApi.anchorPillAsk.mockResolvedValue(null);
   mockApi.anchorPillDismiss.mockResolvedValue(undefined);
+  mockApi.anchorPillReopenCard.mockResolvedValue(null);
   mockApi.anchorPillSendToHud.mockResolvedValue(undefined);
   mockApi.onAnchorPillState.mockResolvedValue(() => {});
   mockApi.onAnchorPillDelta.mockResolvedValue(() => {});

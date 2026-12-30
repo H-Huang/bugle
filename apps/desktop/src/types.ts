@@ -694,6 +694,7 @@ export interface VoiceAppRoutingConfig {
 export interface AnchorPillSettings {
   enabled: boolean;
   highlightToAsk: boolean;
+  rightClickToAsk?: boolean;
   ambientPill: boolean;
   dwellMs: number;
   preAnswer: boolean;
@@ -1942,4 +1943,66 @@ export interface TraceExportResult {
   manifestPath: string;
   jsonlPath: string;
   manifest: TraceExportManifest;
+}
+
+export type VoiceInspectorClipStatus =
+  | "clean"
+  | "needs_review"
+  | "quarantined"
+  | "duplicate"
+  | "excluded"
+  | "unaudited";
+
+export interface VoiceInspectorHygiene {
+  status: string;
+  reasons: string[];
+  warnings: string[];
+  rawDurationSecs: number;
+  trimmedDurationSecs: number;
+  speechRms: number;
+  peakRms: number;
+  wordCount: number;
+  wordsPerSec: number;
+}
+
+export interface VoiceInspectorClip {
+  clipId: string;
+  source: "voice_dataset" | "dev_recorder_clip" | "dev_recorder_flag" | string;
+  audioPath: string;
+  quality: "gold_user_edit" | "silver_llm_polish" | "pseudo_large_model" | string;
+  status: VoiceInspectorClipStatus;
+  duplicateOf?: string | null;
+  timestamp?: string | null;
+  appCategory?: string | null;
+  durationSecs: number;
+  rawText?: string | null;
+  referenceText: string;
+  baseHypothesis?: string | null;
+  wer?: number | null;
+  cer?: number | null;
+  excludedFromTraining: boolean;
+  excludedFromPseudo: boolean;
+  exclusionReason?: string | null;
+  reasons: string[];
+  warnings: string[];
+  hygiene?: VoiceInspectorHygiene | null;
+}
+
+export interface VoiceInspectorCounts {
+  total: number;
+  ready: number;
+  gold: number;
+  needsReview: number;
+  quarantined: number;
+  excluded: number;
+  duplicates: number;
+}
+
+export interface VoiceInspectorState {
+  auditedAt?: string | null;
+  auditModel?: string | null;
+  trainerAvailable: boolean;
+  includeDevRecorder: boolean;
+  counts: VoiceInspectorCounts;
+  clips: VoiceInspectorClip[];
 }

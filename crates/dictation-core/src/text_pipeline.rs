@@ -237,6 +237,50 @@ fn trim_alias_outer_punct(s: &str) -> &str {
     })
 }
 
+/// Returns `true` when `candidate` is a plain all-lowercase missing-space typo created by
+/// accidentally deleting a space next to an adjacent clause/determiner glue word during a manual
+/// edit (e.g. `"come in and"` -> `"commitand"`, `"push the"` -> `"pushthe"`, `"the changes"` ->
+/// `"thechanges"`). Genuine technical compounds (`"worktree"`, `"TypeScript"`, `"plugin"`,
+/// `"auto-next"`, `"GitLab"`) and common English words are never flagged.
+pub fn is_missing_space_edit_typo(candidate: &str, raw_text: &str, corrected_text: &str) -> bool {
+    const NON_COMPOUND_GLUE_WORDS: &[&str] = &[
+        "and", "are", "could", "from", "have", "our", "should", "that", "the", "them", "they",
+        "this", "was", "were", "will", "with", "would", "your",
+    ];
+
+    let trimmed = trim_alias_outer_punct(candidate);
+    if trimmed.len() < 6
+        || !trimmed.bytes().all(|b| b.is_ascii_lowercase())
+        || is_common_english_word(trimmed)
+    {
+        return false;
+    }
+
+    let raw_tokens = split_match_tokens(raw_text);
+    let corr_tokens = split_match_tokens(corrected_text);
+    if raw_tokens.len() <= corr_tokens.len() {
+        return false;
+    }
+
+    for &glue in NON_COMPOUND_GLUE_WORDS {
+        let matches_boundary = trimmed
+            .strip_suffix(glue)
+            .is_some_and(|rest| rest.len() >= 3)
+            || trimmed
+                .strip_prefix(glue)
+                .is_some_and(|rest| rest.len() >= 3);
+        if !matches_boundary {
+            continue;
+        }
+        let raw_n = raw_tokens.iter().filter(|t| t.as_str() == glue).count();
+        let corr_n = corr_tokens.iter().filter(|t| t.as_str() == glue).count();
+        if raw_n > corr_n {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when `(heard -> intended)` learned from an explicit user edit is safe to run
 /// deterministically in [`DictationTextPipeline`] without risking false rewrites on ordinary
 /// English prose.
@@ -264,6 +308,15 @@ pub fn is_safe_learned_alias(heard: &str, intended: &str) -> bool {
         || heard_tokens.len() > 4
         || intended_tokens.is_empty()
         || intended_tokens.len() > 4
+    {
+        return false;
+    }
+
+    // Never turn a missing-space typo from a manual edit (e.g. `"come in and"` -> `"commitand"`,
+    // `"push the"` -> `"pushthe"`) into a deterministic rewrite alias.
+    if intended_tokens
+        .iter()
+        .any(|t| is_missing_space_edit_typo(t, heard, intended))
     {
         return false;
     }
@@ -3035,5 +3088,54 @@ mod tests {
             pipe.apply("Two mikes on stage."),
             "Two mikes on stage."
         );
+    }
+
+    #[test]
+    fn missing_space_edit_typos_never_become_learned_aliases_while_real_compounds_stay_allowed() {
+        // Real regression (`flag-20261229-212951` / `flag-20261229-220655`):
+        // deleting a space next to a glue word during an inline edit must never poison aliases.
+        for (heard, intended) in [
+            ("come in and", "commitand"),
+            ("push the", "pushthe"),
+            ("the changes", "thechanges"),
+            ("work with", "workwith"),
+            ("come from", "comefrom"),
+        ] {
+            assert!(
+                !is_safe_learned_alias(heard, intended),
+                "missing-space edit `{heard}` -> `{intended}` must not become a learned alias"
+            );
+            assert!(
+                extract_safe_correction_aliases(
+                    &format!("Let's {heard} now."),
+                    &format!("Let's {intended} now.")
+                )
+                .is_empty(),
+                "extract_safe_correction_aliases must reject missing-space edit `{heard}` -> `{intended}`"
+            );
+        }
+
+        // Genuine technical compounds and mishearings remain allowed.
+        for (heard, intended) in [
+            ("type script", "TypeScript"),
+            ("work tree", "worktree"),
+            ("work for you Triad", "worktree add"),
+            ("code base", "codebase"),
+            ("auto-necks", "auto-next"),
+            ("Goodlam", "GitLab"),
+        ] {
+            assert!(
+                is_safe_learned_alias(heard, intended),
+                "legitimate alias `{heard}` -> `{intended}` must stay allowed"
+            );
+        }
+
+        // Common compounds (`plugin`, `command`) are never flagged as missing-space typos.
+        assert!(!is_missing_space_edit_typo("plugin", "plug in", "plugin"));
+        assert!(!is_missing_space_edit_typo(
+            "command",
+            "run come and push",
+            "run command push"
+        ));
     }
 }

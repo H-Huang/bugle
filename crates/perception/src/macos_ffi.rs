@@ -127,6 +127,21 @@ extern "C" {
     fn hud_ax_focused_context(pid: i32) -> *mut c_char;
     fn hud_ax_is_focused_element_editable(pid: i32) -> i32;
     fn hud_ax_selected_text(pid: i32) -> *mut c_char;
+    fn hud_ax_canvas_terminal_selection_surface(
+        pid: i32,
+        down_x: f64,
+        down_y: f64,
+        up_x: f64,
+        up_y: f64,
+    ) -> bool;
+    fn hud_macos_copy_selected_text_from_pid(target_pid: i32) -> *mut c_char;
+    fn hud_macos_last_selection_gesture(
+        out_down_x: *mut f64,
+        out_down_y: *mut f64,
+        out_up_x: *mut f64,
+        out_up_y: *mut f64,
+        out_click_count: *mut i32,
+    ) -> bool;
     fn hud_ax_element_at_position(ax_x: f64, ax_y: f64, self_pid: i32) -> *mut c_char;
     fn hud_ax_text_at_position(ax_x: f64, ax_y: f64, self_pid: i32) -> *mut c_char;
     fn hud_macos_start_interaction_monitor(self_pid: i32, cb: MacosInteractionCb);
@@ -157,6 +172,8 @@ extern "C" {
         utf8_text: *const c_char,
     ) -> bool;
     fn hud_macos_seconds_since_last_user_input() -> f64;
+    fn hud_macos_seconds_since_last_keyboard_or_scroll() -> f64;
+    fn hud_macos_cursor_ax_position(out_x: *mut f64, out_y: *mut f64) -> bool;
     fn hud_macos_copy_text_to_clipboard(utf8_bytes: *const u8, len: usize) -> bool;
     fn hud_macos_copy_text_to_clipboard_transient(utf8_bytes: *const u8, len: usize) -> bool;
     fn hud_macos_copy_png_to_clipboard(bytes: *const u8, len: usize) -> bool;
@@ -684,6 +701,68 @@ pub fn ax_selected_text(pid: i32) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+pub fn ax_canvas_terminal_selection_surface(
+    pid: i32,
+    down_x: f64,
+    down_y: f64,
+    up_x: f64,
+    up_y: f64,
+) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    unsafe { hud_ax_canvas_terminal_selection_surface(pid, down_x, down_y, up_x, up_y) }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_copy_selected_text_from_pid(target_pid: i32) -> Option<String> {
+    if target_pid <= 0 {
+        return None;
+    }
+    unsafe {
+        let ptr = hud_macos_copy_selected_text_from_pid(target_pid);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        if result.trim().is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_last_selection_gesture() -> Option<(f64, f64, f64, f64, i32)> {
+    let mut down_x = 0.0f64;
+    let mut down_y = 0.0f64;
+    let mut up_x = 0.0f64;
+    let mut up_y = 0.0f64;
+    let mut click_count = 0i32;
+    let ok = unsafe {
+        hud_macos_last_selection_gesture(
+            &mut down_x,
+            &mut down_y,
+            &mut up_x,
+            &mut up_y,
+            &mut click_count,
+        )
+    };
+    if ok
+        && down_x.is_finite()
+        && down_y.is_finite()
+        && up_x.is_finite()
+        && up_y.is_finite()
+    {
+        Some((down_x, down_y, up_x, up_y, click_count))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn ax_element_at_position(ax_x: f64, ax_y: f64, self_pid: u32) -> Option<String> {
     unsafe {
         let ptr = hud_ax_element_at_position(ax_x, ax_y, self_pid as i32);
@@ -828,6 +907,28 @@ pub fn macos_seconds_since_last_user_input() -> Option<f64> {
     let secs = unsafe { hud_macos_seconds_since_last_user_input() };
     if secs.is_finite() && secs >= 0.0 {
         Some(secs)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_seconds_since_last_keyboard_or_scroll() -> Option<f64> {
+    let secs = unsafe { hud_macos_seconds_since_last_keyboard_or_scroll() };
+    if secs.is_finite() && secs >= 0.0 {
+        Some(secs)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_cursor_ax_position() -> Option<(f64, f64)> {
+    let mut x = 0.0f64;
+    let mut y = 0.0f64;
+    let ok = unsafe { hud_macos_cursor_ax_position(&mut x, &mut y) };
+    if ok && x.is_finite() && y.is_finite() {
+        Some((x, y))
     } else {
         None
     }

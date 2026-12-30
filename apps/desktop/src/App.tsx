@@ -2455,6 +2455,10 @@ export default function App() {
     });
   }, [notify]);
 
+  const handleReopenExplainCard = useCallback((cardId: string) => {
+    void api.anchorPillReopenCard(cardId).catch(() => {});
+  }, []);
+
   const handleDismissCard = useCallback(
     (id: string) => {
       if (id.startsWith("hud-help-")) {
@@ -5669,6 +5673,7 @@ export default function App() {
                             isSpeaking={ttsSpeakingCardId === card.id}
                             onSpeak={handleSpeakCard}
                             onStopSpeaking={handleStopSpeaking}
+                            onReopenExplain={handleReopenExplainCard}
                             autoFlag={autoFlagCardId === card.id}
                             onAutoFlagConsumed={handleClearAutoFlag}
                           />
@@ -6045,6 +6050,7 @@ export default function App() {
                                 isSpeaking={ttsSpeakingCardId === card.id}
                                 onSpeak={handleSpeakCard}
                                 onStopSpeaking={handleStopSpeaking}
+                                onReopenExplain={handleReopenExplainCard}
                                 autoFlag={autoFlagCardId === card.id}
                                 onAutoFlagConsumed={handleClearAutoFlag}
                               />

@@ -246,7 +246,9 @@ async fn detect_live_engine_recent_speech_async(
                         && recent_target_abs.saturating_sub(t) <= MAX_FUSE_LOOKBACK_SAMPLES
                 })
                 .unwrap_or(recent_target_abs);
-            let sub_base = effective_target_abs.saturating_sub(4_096).max(base_sample);
+            let sub_base = effective_target_abs
+                .saturating_sub(engine.silero_warmup_samples())
+                .max(base_sample);
             let rel_sub = sub_base - base_sample;
             let recent_scan = pcm_slice[rel_sub..].to_vec();
             tokio::task::spawn_blocking(move || {
@@ -5603,6 +5605,17 @@ async fn snapshot_episode_repro_pcm(
     slice_live_utterance_pcm(base_sample, pcm_slice, engine_window_start_sample)
 }
 
+/// Returns `pcm` unchanged when it fits inside the training-clip ceiling (`max_samples`),
+/// or an empty buffer when it exceeds it. Never tail-truncates >30 s audio while keeping a full
+/// untruncated transcript, because that creates boundary-misaligned audio/text training pairs.
+pub(crate) fn select_untruncated_dataset_pcm(pcm: Vec<f32>, max_samples: usize) -> Vec<f32> {
+    if pcm.len() > max_samples {
+        Vec::new()
+    } else {
+        pcm
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_live_dictation_voice_dataset_recording(
     state: AppState,
@@ -5651,11 +5664,8 @@ pub(crate) fn spawn_live_dictation_voice_dataset_recording(
         return;
     }
 
-    if let Some(mut pcm) = pcm_override {
-        if pcm.len() > dictation_trace::MAX_REPRO_PCM_SAMPLES {
-            let excess = pcm.len() - dictation_trace::MAX_REPRO_PCM_SAMPLES;
-            pcm.drain(..excess);
-        }
+    if let Some(pcm) = pcm_override {
+        let pcm = select_untruncated_dataset_pcm(pcm, dictation_trace::MAX_REPRO_PCM_SAMPLES);
         spawn_voice_usage_recording(
             state,
             stt_cfg,
@@ -5673,11 +5683,30 @@ pub(crate) fn spawn_live_dictation_voice_dataset_recording(
         return;
     }
 
+    let raw_span_samples = sample_count.saturating_sub(window_start_sample);
+    if raw_span_samples > dictation_trace::MAX_REPRO_PCM_SAMPLES {
+        // Utterance exceeded 30 s: skip saving a truncated tail WAV against the full transcript
+        // (auto-learn vocabulary still runs cleanly with empty PCM).
+        spawn_voice_usage_recording(
+            state,
+            stt_cfg,
+            Some(card_id),
+            Vec::new(),
+            streaming_model,
+            final_model,
+            Some(trimmed.clone()),
+            trimmed,
+            None,
+            avg_token_prob,
+            min_token_prob,
+            initial_prompt_used,
+        );
+        return;
+    }
+
     tauri::async_runtime::spawn(async move {
         let audio = state.audio.clone();
-        let wanted_len = sample_count
-            .saturating_sub(window_start_sample)
-            .clamp(8_000, dictation_trace::MAX_REPRO_PCM_SAMPLES);
+        let wanted_len = raw_span_samples.clamp(8_000, dictation_trace::MAX_REPRO_PCM_SAMPLES);
         let pcm = tokio::task::spawn_blocking(move || {
             let slice = audio
                 .snapshot_pcm_16khz_window_if_ready(
@@ -5685,23 +5714,19 @@ pub(crate) fn spawn_live_dictation_voice_dataset_recording(
                     0,
                     window_start_sample,
                     0,
-                    dictation_trace::MAX_REPRO_PCM_SAMPLES,
+                    dictation_trace::MAX_REPRO_PCM_SAMPLES.saturating_add(1),
                 )
                 .ok()
                 .and_then(|(_, opt)| opt)
                 .unwrap_or_default();
-            let mut out = if slice.len() >= 8_000 {
+            let out = if slice.len() >= 8_000 {
                 slice
             } else {
                 audio
                     .snapshot_pcm_16khz_tail(wanted_len)
                     .unwrap_or_default()
             };
-            if out.len() > dictation_trace::MAX_REPRO_PCM_SAMPLES {
-                let excess = out.len() - dictation_trace::MAX_REPRO_PCM_SAMPLES;
-                out.drain(..excess);
-            }
-            out
+            select_untruncated_dataset_pcm(out, dictation_trace::MAX_REPRO_PCM_SAMPLES)
         })
         .await
         .unwrap_or_default();
@@ -9474,8 +9499,8 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
 mod speech_gate_tests {
     use super::{
         ask_listener_target_is_editable, can_retroactively_pivot_wake_word,
-        dictation_whisper_pass_policy, DictationWhisperPassKind, SttConfig,
-        WAKE_WORD_RETROACTIVE_PIVOT_MAX_CHARS,
+        dictation_whisper_pass_policy, select_untruncated_dataset_pcm, DictationWhisperPassKind,
+        SttConfig, WAKE_WORD_RETROACTIVE_PIVOT_MAX_CHARS,
     };
 
     #[test]
@@ -9535,5 +9560,20 @@ mod speech_gate_tests {
         );
         assert!(!single.options.skip_eager_vad);
         assert!(single.use_initial_prompt);
+    }
+
+    #[test]
+    fn select_untruncated_dataset_pcm_drops_over_cap_audio_instead_of_tail_cropping() {
+        let exact = vec![0.1_f32; 480_000];
+        assert_eq!(
+            select_untruncated_dataset_pcm(exact, 480_000).len(),
+            480_000
+        );
+
+        let short = vec![0.1_f32; 16_000];
+        assert_eq!(select_untruncated_dataset_pcm(short, 480_000).len(), 16_000);
+
+        let over = vec![0.1_f32; 480_001];
+        assert!(select_untruncated_dataset_pcm(over, 480_000).is_empty());
     }
 }

@@ -28,6 +28,7 @@ pub mod tools;
 mod transcript_sessions;
 pub mod updater;
 pub mod voice_flag;
+pub mod voice_inspector;
 mod window_state;
 
 pub use dashcam::dev_recorder;
@@ -1142,6 +1143,7 @@ pub fn run() {
             crate::always_on_voice::spawn_computer_activity_watcher(setup_state.clone());
             crate::always_on_voice::spawn_always_on_voice_watcher(setup_state.clone());
             crate::attention::spawn_orca_agent_poller(setup_state.clone());
+            crate::attention::spawn_external_agent_poller(setup_state.clone());
             spawn_call_audio_consumer(setup_state.clone());
             spawn_call_live_interim_worker(setup_state.clone());
             spawn_whisper_preload(setup_state.clone(), true);
@@ -1206,6 +1208,9 @@ pub fn run() {
                         // `is_prompt_bar_dictation_target_active` already gates on `hud_focused`,
                         // and macOS WKWebView preserves `document.activeElement === input` across
                         // window reactivation without re-firing `<input onFocus>`.
+                        if *focused {
+                            crate::anchor_pill::on_main_window_focused(state.inner());
+                        }
                         if *focused && state.prompt_bar_focused.load(Ordering::Relaxed) {
                             crate::always_on_voice::release_auto_armed_live_dictation_for_prompt_bar(
                                 state.inner(),
@@ -1276,6 +1281,14 @@ pub fn run() {
             commands::cancel_personal_lora_training,
             commands::set_personal_lora_schedule,
             commands::open_voice_dataset_folder,
+            voice_inspector::open_local_data_explorer,
+            voice_inspector::open_voice_dataset_inspector,
+            voice_inspector::get_voice_dataset_inspector_state,
+            voice_inspector::run_voice_dataset_audit,
+            voice_inspector::read_voice_inspector_wav,
+            voice_inspector::update_voice_inspector_clip,
+            voice_inspector::delete_voice_inspector_clip,
+            voice_inspector::bulk_exclude_quarantined_clips,
             commands::clear_voice_dataset,
             commands::clear_learned_vocabulary,
             commands::submit_voice_correction,
@@ -1386,6 +1399,7 @@ pub fn run() {
             anchor_pill::anchor_pill_cancel_dictation,
             anchor_pill::anchor_pill_ask,
             anchor_pill::anchor_pill_dismiss,
+            anchor_pill::anchor_pill_reopen_card,
             anchor_pill::anchor_pill_send_to_hud,
             my_data::get_my_data_overview,
             my_data::refresh_adaptive_profile,

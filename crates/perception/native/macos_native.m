@@ -18,6 +18,7 @@
 #import <Speech/Speech.h>
 #import <Vision/Vision.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -3536,6 +3537,14 @@ char *hud_ax_selected_text(int32_t pid) {
             CFRelease(rangeRef);
         }
 
+        NSString *role = copyAXStringAttr(focused, kAXRoleAttribute);
+        int32_t editableState = hud_ax_element_editable_state(focused, role);
+        // Note: unlike `hud_ax_is_focused_element_editable` (which marks terminals typable for
+        // Voice Typing), terminal scrollback in native terminals (Terminal.app, iTerm2, Warp) is
+        // read-only (`AXValue` not settable), so we intentionally leave `editableState == 0` here
+        // to allow Smart Reading Mode Highlight-to-Explain on selected terminal output.
+        bool isEditable = (editableState == 1);
+
         CFRelease(focused);
         CFRelease(app);
 
@@ -3552,7 +3561,8 @@ char *hud_ax_selected_text(int32_t pid) {
             @"width": @(hasBounds ? selBounds.size.width : 0.0),
             @"height": @(hasBounds ? selBounds.size.height : 0.0),
             @"mouseX": @(mouseAxX),
-            @"mouseY": @(mouseAxY)
+            @"mouseY": @(mouseAxY),
+            @"isEditable": @(isEditable)
         };
         NSError *jsonError = nil;
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonError];
@@ -4216,6 +4226,29 @@ double hud_macos_seconds_since_last_user_input(void) {
     return (double)minIdle;
 }
 
+// Returns seconds elapsed since the most recent physical keyboard press or scroll wheel HID event.
+// Used by Anchor Pill Smart Reading Mode to suppress copy/edit/scroll flashes without requiring
+// Input Monitoring permission.
+double hud_macos_seconds_since_last_keyboard_or_scroll(void) {
+    CFTimeInterval keyDown = CGEventSourceSecondsSinceLastEventType(
+        kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
+    CFTimeInterval scroll = CGEventSourceSecondsSinceLastEventType(
+        kCGEventSourceStateHIDSystemState, kCGEventScrollWheel);
+    return (double)(keyDown < scroll ? keyDown : scroll);
+}
+
+// Writes the current global mouse cursor coordinates in top-left Accessibility screen space.
+bool hud_macos_cursor_ax_position(double *out_x, double *out_y) {
+    if (out_x == NULL || out_y == NULL) {
+        return false;
+    }
+    NSPoint loc = [NSEvent mouseLocation];
+    double primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
+    *out_x = (double)loc.x;
+    *out_y = primaryH - (double)loc.y;
+    return true;
+}
+
 // Copies UTF-8 text directly onto the macOS general pasteboard (~0.1ms vs ~20ms spawning pbcopy).
 bool hud_macos_copy_text_to_clipboard(const uint8_t *utf8_bytes, size_t len) {
     if (utf8_bytes == NULL && len > 0) {
@@ -4280,6 +4313,394 @@ bool hud_macos_copy_text_to_clipboard_transient(const uint8_t *utf8_bytes, size_
             dispatch_sync(dispatch_get_main_queue(), copyBlock);
         }
         return ok ? true : false;
+    }
+}
+
+static bool hud_ax_element_has_dom_class(AXUIElementRef el, NSString *targetClass) {
+    if (!el || !targetClass) return false;
+    CFTypeRef clsRef = NULL;
+    if (AXUIElementCopyAttributeValue(el, CFSTR("AXDOMClassList"), &clsRef) != kAXErrorSuccess || clsRef == NULL) {
+        return false;
+    }
+    bool matched = false;
+    if (CFGetTypeID(clsRef) == CFArrayGetTypeID()) {
+        NSArray *arr = (__bridge NSArray *)clsRef;
+        for (id item in arr) {
+            if ([item isKindOfClass:[NSString class]] && [(NSString *)item isEqualToString:targetClass]) {
+                matched = true;
+                break;
+            }
+        }
+    }
+    CFRelease(clsRef);
+    return matched;
+}
+
+static bool hud_ax_copy_element_rect(AXUIElementRef el, CGRect *outRect) {
+    if (!el || !outRect) return false;
+    CFTypeRef posRef = NULL;
+    CFTypeRef sizeRef = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &posRef) != kAXErrorSuccess || posRef == NULL) {
+        return false;
+    }
+    if (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sizeRef) != kAXErrorSuccess || sizeRef == NULL) {
+        CFRelease(posRef);
+        return false;
+    }
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    bool ok = CFGetTypeID(posRef) == AXValueGetTypeID() &&
+              CFGetTypeID(sizeRef) == AXValueGetTypeID() &&
+              AXValueGetValue((AXValueRef)posRef, kAXValueCGPointType, &pt) &&
+              AXValueGetValue((AXValueRef)sizeRef, kAXValueCGSizeType, &sz) &&
+              isfinite(pt.x) && isfinite(pt.y) && isfinite(sz.width) && isfinite(sz.height) &&
+              sz.width > 10.0 && sz.height > 10.0;
+    CFRelease(posRef);
+    CFRelease(sizeRef);
+    if (ok) {
+        *outRect = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+    }
+    return ok;
+}
+
+// Finds the app's Cmd+C ("Copy") menu item via AXMenuBar (locale-agnostic: matches CmdChar == "C"
+// with zero extra modifiers). Returns a retained AXUIElementRef (caller must CFRelease) or NULL.
+static AXUIElementRef hud_ax_find_copy_menu_item(AXUIElementRef app, bool *outEnabled) {
+    if (outEnabled) *outEnabled = false;
+    if (!app) return NULL;
+    CFTypeRef mbRef = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute, &mbRef) != kAXErrorSuccess || mbRef == NULL) {
+        return NULL;
+    }
+    AXUIElementRef mb = (AXUIElementRef)mbRef;
+    AXUIElementSetMessagingTimeout(mb, 0.04f);
+    CFTypeRef barChildrenRef = NULL;
+    if (AXUIElementCopyAttributeValue(mb, kAXChildrenAttribute, &barChildrenRef) != kAXErrorSuccess || barChildrenRef == NULL) {
+        CFRelease(mb);
+        return NULL;
+    }
+    AXUIElementRef found = NULL;
+    if (CFGetTypeID(barChildrenRef) == CFArrayGetTypeID()) {
+        NSArray *topItems = (__bridge NSArray *)barChildrenRef;
+        // Skip index 0 (Apple menu) and scan up to 6 top-level menus (Edit is typically index 2).
+        NSUInteger maxMenus = MIN(topItems.count, (NSUInteger)7);
+        for (NSUInteger pass = 0; pass < 2 && found == NULL; pass++) {
+            for (NSUInteger i = 1; i < maxMenus && found == NULL; i++) {
+                AXUIElementRef barItem = (__bridge AXUIElementRef)topItems[i];
+                NSString *barTitle = copyAXStringAttr(barItem, kAXTitleAttribute);
+                bool isEditMenu = barTitle && [barTitle caseInsensitiveCompare:@"Edit"] == NSOrderedSame;
+                if ((pass == 0 && !isEditMenu) || (pass == 1 && isEditMenu)) {
+                    continue;
+                }
+                CFTypeRef subRef = NULL;
+                if (AXUIElementCopyAttributeValue(barItem, kAXChildrenAttribute, &subRef) != kAXErrorSuccess || subRef == NULL) {
+                    continue;
+                }
+                if (CFGetTypeID(subRef) == CFArrayGetTypeID()) {
+                    NSArray *subMenus = (__bridge NSArray *)subRef;
+                    if (subMenus.count > 0) {
+                        AXUIElementRef menu = (__bridge AXUIElementRef)subMenus[0];
+                        CFTypeRef menuItemsRef = NULL;
+                        if (AXUIElementCopyAttributeValue(menu, kAXChildrenAttribute, &menuItemsRef) == kAXErrorSuccess && menuItemsRef != NULL) {
+                            if (CFGetTypeID(menuItemsRef) == CFArrayGetTypeID()) {
+                                NSArray *menuItems = (__bridge NSArray *)menuItemsRef;
+                                for (id miObj in menuItems) {
+                                    AXUIElementRef mi = (__bridge AXUIElementRef)miObj;
+                                    NSString *cmdChar = copyAXStringAttr(mi, CFSTR("AXMenuItemCmdChar"));
+                                    if (!cmdChar || [cmdChar caseInsensitiveCompare:@"C"] != NSOrderedSame) {
+                                        continue;
+                                    }
+                                    CFTypeRef modRef = NULL;
+                                    int64_t mods = 0;
+                                    if (AXUIElementCopyAttributeValue(mi, CFSTR("AXMenuItemCmdModifiers"), &modRef) == kAXErrorSuccess && modRef != NULL) {
+                                        if (CFGetTypeID(modRef) == CFNumberGetTypeID()) {
+                                            CFNumberGetValue((CFNumberRef)modRef, kCFNumberSInt64Type, &mods);
+                                        }
+                                        CFRelease(modRef);
+                                    }
+                                    // mods == 0 means plain Cmd+C (no Shift/Option/Control).
+                                    if (mods != 0) {
+                                        continue;
+                                    }
+                                    BOOL hasEn = NO;
+                                    BOOL en = hud_ax_bool_attr(mi, kAXEnabledAttribute, &hasEn);
+                                    if (outEnabled) *outEnabled = (!hasEn || en);
+                                    CFRetain(mi);
+                                    found = mi;
+                                    break;
+                                }
+                            }
+                            CFRelease(menuItemsRef);
+                        }
+                    }
+                }
+                CFRelease(subRef);
+            }
+        }
+    }
+    CFRelease(barChildrenRef);
+    CFRelease(mb);
+    return found;
+}
+
+// Fast (<3ms) check whether `(down_x, down_y) -> (up_x, up_y)` occurred strictly inside a canvas
+// or GPU-rendered terminal pane that does not expose `AXSelectedText` (e.g. xterm.js in Orca,
+// VS Code, Cursor, or standalone GPU terminals like Ghostty, Alacritty, Kitty, WezTerm).
+// Excludes scrollbars, titlebars, pane headers, and dividers. Never touches the clipboard.
+bool hud_ax_canvas_terminal_selection_surface(
+    int32_t pid,
+    double down_x,
+    double down_y,
+    double up_x,
+    double up_y
+) {
+    if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted() || IsSecureEventInputEnabled()) {
+        return false;
+    }
+
+    @autoreleasepool {
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+        if (!app) return false;
+        AXUIElementSetMessagingTimeout(app, 0.05f);
+        hud_ax_ensure_manual_accessibility_for_pid(app, pid);
+
+        // Case A: Embedded xterm.js terminal (Orca, VS Code, Cursor, Windsurf, Hyper, etc.).
+        CFTypeRef focusedRef = NULL;
+        if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focusedRef) == kAXErrorSuccess && focusedRef != NULL) {
+            AXUIElementRef focused = (AXUIElementRef)focusedRef;
+            AXUIElementSetMessagingTimeout(focused, 0.04f);
+            bool isXtermInput = hud_ax_element_has_dom_class(focused, @"xterm-helper-textarea");
+            if (!isXtermInput) {
+                NSString *desc = copyAXStringAttr(focused, kAXDescriptionAttribute);
+                isXtermInput = desc && [desc isEqualToString:@"Terminal input"];
+            }
+            if (isXtermInput) {
+                AXUIElementRef cur = focused;
+                CFRetain(cur);
+                CGRect screenRect = CGRectZero;
+                bool foundScreen = false;
+                for (int depth = 0; depth < 5 && cur != NULL; depth++) {
+                    if (hud_ax_element_has_dom_class(cur, @"xterm-screen")) {
+                        foundScreen = hud_ax_copy_element_rect(cur, &screenRect);
+                        break;
+                    }
+                    CFTypeRef parentRef = NULL;
+                    if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parentRef) == kAXErrorSuccess &&
+                        parentRef != NULL && CFGetTypeID(parentRef) == AXUIElementGetTypeID()) {
+                        CFRelease(cur);
+                        cur = (AXUIElementRef)parentRef;
+                        AXUIElementSetMessagingTimeout(cur, 0.03f);
+                    } else {
+                        if (parentRef) CFRelease(parentRef);
+                        break;
+                    }
+                }
+                if (cur) CFRelease(cur);
+                CFRelease(focused);
+                CFRelease(app);
+                if (!foundScreen) return false;
+                CGPoint pDown = CGPointMake((CGFloat)down_x, (CGFloat)down_y);
+                CGPoint pUp = CGPointMake((CGFloat)up_x, (CGFloat)up_y);
+                return CGRectContainsPoint(screenRect, pDown) && CGRectContainsPoint(screenRect, pUp);
+            }
+            CFRelease(focused);
+        }
+
+        // Case B: Standalone GPU terminal (Ghostty, Alacritty, Kitty, WezTerm, etc.) when AXSelectedText
+        // was empty. Require Copy menu item not explicitly disabled, and both gesture endpoints inside
+        // the focused window's inner content area (excluding titlebar, resize borders, and scrollbar).
+        if (!hud_pid_is_terminal_app(pid)) {
+            CFRelease(app);
+            return false;
+        }
+        bool copyEnabled = true;
+        AXUIElementRef copyItem = hud_ax_find_copy_menu_item(app, &copyEnabled);
+        if (copyItem != NULL) {
+            CFRelease(copyItem);
+            if (!copyEnabled) {
+                CFRelease(app);
+                return false;
+            }
+        }
+        CFTypeRef winRef = NULL;
+        bool insideContent = false;
+        if (AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &winRef) == kAXErrorSuccess && winRef != NULL) {
+            CGRect winRect = CGRectZero;
+            if (hud_ax_copy_element_rect((AXUIElementRef)winRef, &winRect) &&
+                winRect.size.width > 80.0 && winRect.size.height > 80.0) {
+                CGRect contentRect = CGRectMake(
+                    winRect.origin.x + 16.0,
+                    winRect.origin.y + 34.0,
+                    winRect.size.width - 32.0,
+                    winRect.size.height - 50.0
+                );
+                insideContent = CGRectContainsPoint(contentRect, CGPointMake((CGFloat)down_x, (CGFloat)down_y)) &&
+                                CGRectContainsPoint(contentRect, CGPointMake((CGFloat)up_x, (CGFloat)up_y));
+            }
+            CFRelease(winRef);
+        }
+        CFRelease(app);
+        return insideContent;
+    }
+}
+
+static void hud_post_synthetic_cmd_c(int32_t target_pid, bool to_pid_only) {
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    if (!source) return;
+    CGEventSourceSetUserData(source, kHudSyntheticKeyEventTag);
+    // US ANSI keycode 8 == 'C'
+    CGEventRef down = CGEventCreateKeyboardEvent(source, (CGKeyCode)8, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(source, (CGKeyCode)8, false);
+    if (down && up) {
+        CGEventSetFlags(down, kCGEventFlagMaskCommand);
+        CGEventSetFlags(up, kCGEventFlagMaskCommand);
+        if (to_pid_only) {
+            CGEventPostToPid((pid_t)target_pid, down);
+            usleep(8000);
+            CGEventPostToPid((pid_t)target_pid, up);
+        } else {
+            CGEventPost(kCGHIDEventTap, down);
+            usleep(8000);
+            CGEventPost(kCGHIDEventTap, up);
+        }
+    }
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    CFRelease(source);
+}
+
+static bool hud_poll_pasteboard_change(NSInteger beforeCount, int maxPolls) {
+    for (int i = 0; i < maxPolls; i++) {
+        usleep(8000);
+        __block NSInteger cur = beforeCount;
+        dispatch_block_t readCount = ^{
+            cur = [[NSPasteboard generalPasteboard] changeCount];
+        };
+        if ([NSThread isMainThread]) {
+            readCount();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), readCount);
+        }
+        if (cur != beforeCount) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Lazily extracts the exact selected text from `target_pid` ONLY when the user explicitly clicks
+// Explain on a canvas/GPU terminal selection. Snapshots all pasteboard items, triggers Copy
+// (AXPressAction on Edit->Copy -> CGEventPostToPid Cmd+C -> brief activate + Cmd+C), reads the
+// copied UTF-8 string, and immediately restores the user's previous pasteboard tagged transient.
+char *hud_macos_copy_selected_text_from_pid(int32_t target_pid) {
+    if (target_pid <= 0 || target_pid == (int32_t)getpid() || !AXIsProcessTrusted() || IsSecureEventInputEnabled()) {
+        return NULL;
+    }
+
+    @autoreleasepool {
+        __block NSMutableArray<NSDictionary<NSPasteboardType, NSData *> *> *savedItems = [NSMutableArray array];
+        __block NSInteger beforeCount = 0;
+        dispatch_block_t snapshotBlock = ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            beforeCount = [pb changeCount];
+            for (NSPasteboardItem *item in pb.pasteboardItems) {
+                NSMutableDictionary<NSPasteboardType, NSData *> *dict = [NSMutableDictionary dictionary];
+                for (NSPasteboardType type in item.types) {
+                    if ([type isEqualToString:@"org.nspasteboard.TransientType"] ||
+                        [type isEqualToString:@"org.nspasteboard.AutoGeneratedType"]) {
+                        continue;
+                    }
+                    NSData *data = [item dataForType:type];
+                    if (data != nil) {
+                        dict[type] = data;
+                    }
+                }
+                if (dict.count > 0) {
+                    [savedItems addObject:dict];
+                }
+            }
+        };
+        if ([NSThread isMainThread]) {
+            snapshotBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), snapshotBlock);
+        }
+
+        bool changed = false;
+
+        // Tier 1: AXPressAction on Edit -> Copy (Cmd+C) menu item (silent, no focus steal).
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)target_pid);
+        if (app != NULL) {
+            AXUIElementSetMessagingTimeout(app, 0.05f);
+            bool copyEnabled = false;
+            AXUIElementRef copyItem = hud_ax_find_copy_menu_item(app, &copyEnabled);
+            if (copyItem != NULL) {
+                if (copyEnabled && AXUIElementPerformAction(copyItem, kAXPressAction) == kAXErrorSuccess) {
+                    changed = hud_poll_pasteboard_change(beforeCount, 7);
+                }
+                CFRelease(copyItem);
+            }
+            CFRelease(app);
+        }
+
+        // Tier 2: Direct background Cmd+C posted to target_pid (no focus steal).
+        if (!changed) {
+            hud_post_synthetic_cmd_c(target_pid, true);
+            changed = hud_poll_pasteboard_change(beforeCount, 8);
+        }
+
+        // Tier 3: If target_pid ignored background events while unfocused (e.g. Electron after clicking
+        // the Explain pill), briefly activate target_pid (our floating panel stays on top) and send Cmd+C.
+        if (!changed) {
+            NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+            if (!front || (int32_t)front.processIdentifier != target_pid) {
+                if (hud_macos_activate_target_pid(target_pid, 35000)) {
+                    hud_post_synthetic_cmd_c(target_pid, false);
+                    changed = hud_poll_pasteboard_change(beforeCount, 8);
+                }
+            }
+        }
+
+        if (!changed) {
+            return NULL;
+        }
+
+        __block NSString *copiedText = nil;
+        dispatch_block_t readAndRestoreBlock = ^{
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            copiedText = [[pb stringForType:NSPasteboardTypeString] copy];
+
+            [pb clearContents];
+            if (savedItems.count > 0) {
+                NSMutableArray<NSPasteboardItem *> *restored = [NSMutableArray arrayWithCapacity:savedItems.count];
+                for (NSDictionary<NSPasteboardType, NSData *> *dict in savedItems) {
+                    NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+                    for (NSPasteboardType type in dict) {
+                        [item setData:dict[type] forType:type];
+                    }
+                    [restored addObject:item];
+                }
+                [pb writeObjects:restored];
+            }
+            NSData *empty = [NSData data];
+            [pb setData:empty forType:@"org.nspasteboard.TransientType"];
+            [pb setData:empty forType:@"org.nspasteboard.AutoGeneratedType"];
+        };
+        if ([NSThread isMainThread]) {
+            readAndRestoreBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), readAndRestoreBlock);
+        }
+
+        if (copiedText == nil) {
+            return NULL;
+        }
+        NSString *trimmed = [copiedText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length < 2) {
+            return NULL;
+        }
+        const char *utf8 = [trimmed UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
     }
 }
 
@@ -5865,15 +6286,50 @@ static id g_workspace_activate_observer = nil;
 static id g_mouse_click_monitor = nil;
 static id g_mouse_up_monitor = nil;
 static id g_right_click_monitor = nil;
+static id g_scroll_monitor = nil;
 static id g_shortcut_key_monitor = nil;
+static bool g_has_last_left_down = false;
+static double g_last_left_down_x = 0.0;
+static double g_last_left_down_y = 0.0;
+static CFAbsoluteTime g_last_left_down_at = 0.0;
+static CFAbsoluteTime g_last_scroll_emit_at = 0.0;
+static pthread_mutex_t g_sel_gesture_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_has_sel_gesture = false;
+static double g_sel_down_x = 0.0;
+static double g_sel_down_y = 0.0;
+static double g_sel_up_x = 0.0;
+static double g_sel_up_y = 0.0;
+static int32_t g_sel_click_count = 0;
+
+bool hud_macos_last_selection_gesture(
+    double *out_down_x,
+    double *out_down_y,
+    double *out_up_x,
+    double *out_up_y,
+    int32_t *out_click_count
+) {
+    pthread_mutex_lock(&g_sel_gesture_lock);
+    bool has = g_has_sel_gesture;
+    if (has) {
+        if (out_down_x) *out_down_x = g_sel_down_x;
+        if (out_down_y) *out_down_y = g_sel_down_y;
+        if (out_up_x) *out_up_x = g_sel_up_x;
+        if (out_up_y) *out_up_y = g_sel_up_y;
+        if (out_click_count) *out_click_count = g_sel_click_count;
+    }
+    pthread_mutex_unlock(&g_sel_gesture_lock);
+    return has;
+}
 
 // Starts lightweight, privacy-safe global interaction wakeups on the main queue:
 // - kind 1: NSWorkspace app activation (⌘Tab, Dock, clicking another app)
 // - kind 2: Global left mouse click (passes top-left AX coordinates for clicked-element lookup)
 // - kind 3: Navigation/shortcut key wakeup (ONLY if Input Monitoring is already granted; never prompts
 //           and never reads typed character strings).
-// - kind 4: Global left mouse up (passes top-left AX coordinates for Highlight-to-Ask detection).
+// - kind 4: Global left mouse up for a text-selection gesture (drag >= 6px, double/triple click,
+//           or Shift+Click; passes top-left AX coordinates for Highlight-to-Ask detection).
 // - kind 5: Global right click / Control+Click (passes top-left AX coordinates for Right-Click Explain).
+// - kind 8: Global scroll wheel activity (debounced ~150ms, used to dismiss collapsed Explain pills).
 void hud_macos_start_interaction_monitor(int32_t self_pid, HudInteractionCb cb) {
     if (cb == NULL) {
         return;
@@ -5909,18 +6365,48 @@ void hud_macos_start_interaction_monitor(int32_t self_pid, HudInteractionCb cb) 
                                                   double primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
                                                   double axX = (double)loc.x;
                                                   double axY = primaryH - (double)loc.y;
+                                                  if (!isCtrlClick) {
+                                                      g_has_last_left_down = true;
+                                                      g_last_left_down_x = axX;
+                                                      g_last_left_down_y = axY;
+                                                      g_last_left_down_at = CFAbsoluteTimeGetCurrent();
+                                                  }
                                                   cb(isCtrlClick ? 5 : 2, axX, axY);
                                               }];
 
             g_mouse_up_monitor = [NSEvent
                 addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseUp
                                               handler:^(NSEvent * _Nonnull event) {
-                                                  (void)event;
                                                   NSPoint loc = [NSEvent mouseLocation];
                                                   double primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
                                                   double axX = (double)loc.x;
                                                   double axY = primaryH - (double)loc.y;
-                                                  cb(4, axX, axY);
+                                                  CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                                                  bool wasDragged = false;
+                                                  double downX = axX;
+                                                  double downY = axY;
+                                                  if (g_has_last_left_down && (now - g_last_left_down_at) <= 15.0) {
+                                                      downX = g_last_left_down_x;
+                                                      downY = g_last_left_down_y;
+                                                      double dx = axX - downX;
+                                                      double dy = axY - downY;
+                                                      wasDragged = hypot(dx, dy) >= 6.0;
+                                                  }
+                                                  g_has_last_left_down = false;
+                                                  bool isMultiClick = event.clickCount >= 2;
+                                                  NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+                                                  bool hasShift = (flags & NSEventModifierFlagShift) != 0;
+                                                  if (wasDragged || isMultiClick || hasShift) {
+                                                      pthread_mutex_lock(&g_sel_gesture_lock);
+                                                      g_has_sel_gesture = true;
+                                                      g_sel_down_x = downX;
+                                                      g_sel_down_y = downY;
+                                                      g_sel_up_x = axX;
+                                                      g_sel_up_y = axY;
+                                                      g_sel_click_count = (int32_t)event.clickCount;
+                                                      pthread_mutex_unlock(&g_sel_gesture_lock);
+                                                      cb(4, axX, axY);
+                                                  }
                                               }];
 
             g_right_click_monitor = [NSEvent
@@ -5932,6 +6418,22 @@ void hud_macos_start_interaction_monitor(int32_t self_pid, HudInteractionCb cb) 
                                                   double axX = (double)loc.x;
                                                   double axY = primaryH - (double)loc.y;
                                                   cb(5, axX, axY);
+                                              }];
+
+            g_scroll_monitor = [NSEvent
+                addGlobalMonitorForEventsMatchingMask:NSEventMaskScrollWheel
+                                              handler:^(NSEvent * _Nonnull event) {
+                                                  (void)event;
+                                                  CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                                                  if ((now - g_last_scroll_emit_at) < 0.15) {
+                                                      return;
+                                                  }
+                                                  g_last_scroll_emit_at = now;
+                                                  NSPoint loc = [NSEvent mouseLocation];
+                                                  double primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
+                                                  double axX = (double)loc.x;
+                                                  double axY = primaryH - (double)loc.y;
+                                                  cb(8, axX, axY);
                                               }];
 
             // Prompt-free shortcut & dictation-friction wakeup: only attach if Input Monitoring

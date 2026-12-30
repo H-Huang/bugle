@@ -105,11 +105,12 @@ pub use process_tree::{
 };
 pub use platform_window::{
     activate_app_by_pid, check_permissions, configure_anchor_window, configure_hud_window,
-    copy_png_to_clipboard, copy_text_to_clipboard_native,
-    copy_text_to_clipboard_transient_native, focus_app_window_by_title, paste_into_focused_app,
-    press_submit_key_in_app, register_hud_dock_icon_png, replace_tail_in_focused_app,
-    request_permission, seconds_since_last_user_input, show_anchor_window_without_focus,
-    type_text_into_focused_app, verify_hud_stealth,
+    copy_png_to_clipboard, copy_selected_text_transient_from_pid, copy_text_to_clipboard_native,
+    copy_text_to_clipboard_transient_native, cursor_ax_position, focus_app_window_by_title,
+    paste_into_focused_app, press_submit_key_in_app, register_hud_dock_icon_png,
+    replace_tail_in_focused_app, request_permission, seconds_since_last_keyboard_or_scroll,
+    seconds_since_last_user_input, show_anchor_window_without_focus, type_text_into_focused_app,
+    verify_hud_stealth,
 };
 pub use silero_vad::{
     analyze_speech as analyze_silero_vad_speech, clear_silero_vad_cache, ensure_silero_vad_model,
@@ -156,10 +157,11 @@ pub use window::{
     enrich_granular_context, extract_window_ax_text, inspect_clicked_element,
     inspect_computer_activity, inspect_focused_element_editable, inspect_focused_window_basic,
     inspect_focused_window_for_privacy, inspect_selected_text, inspect_text_at_position,
-    invalidate_context_enricher_for, matched_context_enricher_id, normalize_context_key_part,
-    register_context_enricher, start_interaction_monitor, truncate_context_label, AxFocusedContext,
-    ClickedElementInfo, ContextEnricher, DefaultWindowInspector, InteractionEvent, InteractionKind,
-    SelectedTextInfo, WindowContext, WindowInspector,
+    invalidate_context_enricher_for, is_canvas_terminal_selection_surface, last_selection_gesture,
+    matched_context_enricher_id, normalize_context_key_part, register_context_enricher,
+    start_interaction_monitor, truncate_context_label, AxFocusedContext, ClickedElementInfo,
+    ContextEnricher, DefaultWindowInspector, InteractionEvent, InteractionKind, SelectedTextInfo,
+    SelectionGesture, WindowContext, WindowInspector,
 };
 pub use zoom_speaker::{
     classify_meeting_window, clean_speaker_name, crop_name_pill_rgb, detect_local_os_user_full_name,

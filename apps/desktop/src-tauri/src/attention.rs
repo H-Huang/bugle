@@ -16,6 +16,8 @@ const WATCH_WAIT_SLICE_MS: u64 = 120_000;
 const MAX_WATCH_SLICES: usize = 15;
 const ORCA_POLLER_ACTIVE_SECS: u64 = 4;
 const ORCA_POLLER_IDLE_SECS: u64 = 16;
+const EXTERNAL_AGENT_POLLER_ACTIVE_SECS: u64 = 4;
+const EXTERNAL_AGENT_POLLER_IDLE_SECS: u64 = 10;
 const FLOW_AUTO_ADVANCE_DELAY_MS: u64 = 280;
 /// Maximum time Auto-next may spend running a live `orca agent list` prune before falling back to
 /// the background poller's snapshot so a slow CLI call never stalls focus-switching for seconds.
@@ -50,16 +52,20 @@ pub(crate) struct ProgrammaticFocusMark {
     pub observed_departure: bool,
 }
 
-/// Manages bounded background watchers (manual Orca `terminal wait` watches + the automatic
-/// `orca agent list` poller) and Flow Mode auto-advance state.
+/// Manages bounded background watchers (manual Orca `terminal wait` watches, the automatic
+/// `orca agent list` poller, and the standalone Antigravity / Claude Code / Codex session poller)
+/// plus Flow Mode auto-advance state.
 pub struct ThreadWatchManager {
     watches: Mutex<HashMap<String, WatchEntry>>,
     orca_working_count: AtomicUsize,
+    external_working_count: AtomicUsize,
+    orca_worktree_paths: Mutex<Vec<String>>,
     active_count: Arc<AtomicUsize>,
     flow_auto_advance: Arc<AtomicBool>,
     flow_auto_advance_gen: AtomicU64,
     last_flow_scope: Mutex<Option<(String, bool)>>,
     poller_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    external_poller_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     last_programmatic_focus: Mutex<Option<ProgrammaticFocusMark>>,
 }
 
@@ -74,12 +80,15 @@ impl ThreadWatchManager {
         Self {
             watches: Mutex::new(HashMap::new()),
             orca_working_count: AtomicUsize::new(0),
+            external_working_count: AtomicUsize::new(0),
+            orca_worktree_paths: Mutex::new(Vec::new()),
             active_count: Arc::new(AtomicUsize::new(0)),
             // Default ON per app; opted out per app via `attention_auto_next_disabled_apps`.
             flow_auto_advance: Arc::new(AtomicBool::new(true)),
             flow_auto_advance_gen: AtomicU64::new(0),
             last_flow_scope: Mutex::new(None),
             poller_task: Mutex::new(None),
+            external_poller_task: Mutex::new(None),
             last_programmatic_focus: Mutex::new(None),
         }
     }
@@ -208,16 +217,42 @@ impl ThreadWatchManager {
         self.flow_auto_advance.store(enabled, Ordering::Relaxed);
     }
 
-    pub fn set_orca_working_count(&self, count: usize) -> bool {
-        let guard = self.watches.lock();
-        self.orca_working_count.store(count, Ordering::Relaxed);
-        let new_total = guard.len().max(count);
+    fn recompute_active_count(&self, manual_watch_count: usize) -> bool {
+        let orca = self.orca_working_count.load(Ordering::Relaxed);
+        let external = self.external_working_count.load(Ordering::Relaxed);
+        let new_total = manual_watch_count.max(orca) + external;
         let prev = self.active_count.swap(new_total, Ordering::Relaxed);
         prev != new_total
     }
 
+    pub fn set_orca_working_count(&self, count: usize) -> bool {
+        let guard = self.watches.lock();
+        self.orca_working_count.store(count, Ordering::Relaxed);
+        self.recompute_active_count(guard.len())
+    }
+
+    pub fn set_external_working_count(&self, count: usize) -> bool {
+        let guard = self.watches.lock();
+        self.external_working_count.store(count, Ordering::Relaxed);
+        self.recompute_active_count(guard.len())
+    }
+
+    pub fn set_orca_worktree_paths(&self, paths: Vec<String>) {
+        *self.orca_worktree_paths.lock() = paths;
+    }
+
+    pub fn orca_worktree_paths(&self) -> Vec<String> {
+        self.orca_worktree_paths.lock().clone()
+    }
+
     pub fn set_poller_task(&self, task: tauri::async_runtime::JoinHandle<()>) {
         if let Some(prev) = self.poller_task.lock().replace(task) {
+            prev.abort();
+        }
+    }
+
+    pub fn set_external_poller_task(&self, task: tauri::async_runtime::JoinHandle<()>) {
+        if let Some(prev) = self.external_poller_task.lock().replace(task) {
             prev.abort();
         }
     }
@@ -251,19 +286,13 @@ impl ThreadWatchManager {
                 task,
             },
         );
-        let total = guard
-            .len()
-            .max(self.orca_working_count.load(Ordering::Relaxed));
-        self.active_count.store(total, Ordering::Relaxed);
+        self.recompute_active_count(guard.len());
     }
 
     pub fn remove(&self, handle: &str) -> bool {
         let mut guard = self.watches.lock();
         let removed = guard.remove(handle).is_some();
-        let total = guard
-            .len()
-            .max(self.orca_working_count.load(Ordering::Relaxed));
-        self.active_count.store(total, Ordering::Relaxed);
+        self.recompute_active_count(guard.len());
         removed
     }
 
@@ -292,10 +321,7 @@ impl ThreadWatchManager {
                 entry.task.abort();
             }
         }
-        let total = guard
-            .len()
-            .max(self.orca_working_count.load(Ordering::Relaxed));
-        self.active_count.store(total, Ordering::Relaxed);
+        self.recompute_active_count(guard.len());
         true
     }
 
@@ -303,11 +329,16 @@ impl ThreadWatchManager {
         if let Some(poller) = self.poller_task.lock().take() {
             poller.abort();
         }
+        if let Some(ext_poller) = self.external_poller_task.lock().take() {
+            ext_poller.abort();
+        }
         let mut guard = self.watches.lock();
         for (_, entry) in guard.drain() {
             entry.task.abort();
         }
         self.orca_working_count.store(0, Ordering::Relaxed);
+        self.external_working_count.store(0, Ordering::Relaxed);
+        self.orca_worktree_paths.lock().clear();
         self.active_count.store(0, Ordering::Relaxed);
     }
 }
@@ -420,6 +451,19 @@ fn resolve_active_auto_next_scope(
         .or_else(|| fallback_items.first().and_then(auto_next_scope_for_item))
 }
 
+fn flush_pending_attention_history(state: &AppState) {
+    let entries = state.attention_queue.write().drain_pending_history();
+    if entries.is_empty() {
+        return;
+    }
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = store.record_attention_events(&entries) {
+            tracing::debug!(%err, count = entries.len(), "failed to persist attention_events");
+        }
+    });
+}
+
 fn enrich_snapshot(
     state: &AppState,
     mut snapshot: AttentionQueueSnapshot,
@@ -427,6 +471,7 @@ fn enrich_snapshot(
     last_auto_advance_was_automatic: bool,
     last_flow_toggle_notice: Option<String>,
 ) -> AttentionQueueSnapshot {
+    flush_pending_attention_history(state);
     let (disabled_apps, auto_next_mode) = {
         let s = state.settings.read();
         (
@@ -1003,6 +1048,7 @@ pub(crate) fn spawn_orca_agent_poller(state: AppState) {
 
         loop {
             if !is_orca_running(&poller_state) {
+                poller_state.thread_watches.set_orca_worktree_paths(Vec::new());
                 if poller_state.thread_watches.set_orca_working_count(0) {
                     emit_attention_snapshot(&poller_state);
                 }
@@ -1012,6 +1058,19 @@ pub(crate) fn spawn_orca_agent_poller(state: AppState) {
 
             match adapters::list_orca_agents().await {
                 Ok(agents) => {
+                    let wt_paths: Vec<String> = agents
+                        .iter()
+                        .flat_map(|a| {
+                            a.workspace
+                                .as_deref()
+                                .into_iter()
+                                .chain(std::iter::once(a.worktree_id.as_str()))
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with("folder:"))
+                        .map(str::to_string)
+                        .collect();
+                    poller_state.thread_watches.set_orca_worktree_paths(wt_paths);
                     let working_count = agents.iter().filter(|a| a.is_working()).count();
                     let count_changed = poller_state
                         .thread_watches
@@ -1103,6 +1162,271 @@ pub(crate) fn spawn_orca_agent_poller(state: AppState) {
     });
 
     state.thread_watches.set_poller_task(task);
+}
+
+fn is_terminal_or_editor_host_app(app_name: &str) -> bool {
+    matches!(
+        canonical_app_family(app_name).as_str(),
+        "terminal"
+            | "iterm2"
+            | "ghostty"
+            | "warp"
+            | "wezterm"
+            | "kitty"
+            | "alacritty"
+            | "hyper"
+            | "vscode"
+            | "cursor"
+            | "windsurf"
+            | "zed"
+    )
+}
+
+/// Resolves the best visible desktop window `(app_name, pid, window_title_contains)` for a
+/// standalone Antigravity, Claude Code, or Codex session.
+fn resolve_external_agent_focus_target(
+    visible_windows: &[shared_types::VisibleWindowSummary],
+    session: &adapters::ExternalAgentSession,
+) -> (String, Option<u32>, Option<String>) {
+    let hint_lower = session.focus_app_hint.to_ascii_lowercase();
+    let workspace = session.workspace_name();
+    let ws_lower = workspace.as_deref().map(str::to_ascii_lowercase);
+
+    // 1. Prefer a dedicated app window (Antigravity, Claude, Codex) matching workspace title.
+    let mut dedicated_fallback: Option<(String, Option<u32>)> = None;
+    for win in visible_windows {
+        let app_lower = win.app_name.trim().to_ascii_lowercase();
+        if app_lower == hint_lower || app_lower.contains(&hint_lower) {
+            if let Some(ref ws) = ws_lower {
+                if win.window_title.to_ascii_lowercase().contains(ws) {
+                    return (win.app_name.clone(), win.pid, workspace);
+                }
+            }
+            if dedicated_fallback.is_none() {
+                dedicated_fallback = Some((win.app_name.clone(), win.pid));
+            }
+        }
+    }
+
+    // 2. For CLI sessions (Claude Code, Codex, Antigravity CLI), prefer a visible terminal/editor
+    //    window whose title explicitly names the workspace folder.
+    if let Some(ref ws) = ws_lower {
+        for win in visible_windows {
+            if is_terminal_or_editor_host_app(&win.app_name)
+                && win.window_title.to_ascii_lowercase().contains(ws)
+            {
+                return (win.app_name.clone(), win.pid, workspace);
+            }
+        }
+    }
+
+    // 3. Dedicated app window fallback (even without workspace title match).
+    if let Some((app, pid)) = dedicated_fallback {
+        return (app, pid, workspace);
+    }
+
+    // 4. Terminal/editor window mentioning the agent keyword (e.g. "claude", "codex", "agy").
+    let agent_keywords: &[&str] = match session.kind {
+        adapters::ExternalAgentKind::Antigravity => &["antigravity", "agy"],
+        adapters::ExternalAgentKind::ClaudeCode => &["claude"],
+        adapters::ExternalAgentKind::Codex => &["codex"],
+    };
+    for win in visible_windows {
+        if is_terminal_or_editor_host_app(&win.app_name) {
+            let title_lower = win.window_title.to_ascii_lowercase();
+            if agent_keywords.iter().any(|kw| title_lower.contains(kw)) {
+                return (win.app_name.clone(), win.pid, workspace);
+            }
+        }
+    }
+
+    (session.focus_app_hint.clone(), None, workspace)
+}
+
+fn is_currently_focused_on_external_session(
+    state: &AppState,
+    resolved_app: &str,
+    resolved_pid: Option<u32>,
+    workspace_hint: Option<&str>,
+) -> bool {
+    let focused = state.focused_window.read();
+    let Some(win) = focused.as_ref() else {
+        return false;
+    };
+    let pid_matches = resolved_pid.is_some() && win.pid == resolved_pid;
+    let app_matches = apps_match(&win.app_name, resolved_app);
+    if !pid_matches && !app_matches {
+        return false;
+    }
+    if let Some(ws) = workspace_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let ws_lower = ws.to_ascii_lowercase();
+        let title_matches = win.window_title.to_ascii_lowercase().contains(&ws_lower);
+        let ctx_matches = win
+            .context_key
+            .as_deref()
+            .is_some_and(|k| k.to_ascii_lowercase().contains(&ws_lower));
+        // If we are inside a shared terminal/editor host, require the workspace name to match so
+        // another tab/window in the same terminal isn't suppressed.
+        if is_terminal_or_editor_host_app(&win.app_name) {
+            return title_matches || ctx_matches;
+        }
+    }
+    true
+}
+
+fn build_external_agent_attention_request(
+    session: &adapters::ExternalAgentSession,
+    visible_windows: &[shared_types::VisibleWindowSummary],
+) -> PushAttentionItemRequest {
+    let (priority, reason, preview) = session.classify_attention();
+    let (app_name, pid, title_filter) = resolve_external_agent_focus_target(visible_windows, session);
+    let subtitle = session
+        .workspace_name()
+        .map(|ws| format!("{} · {ws}", session.kind.display_name()))
+        .or_else(|| Some(session.kind.display_name().to_string()));
+
+    PushAttentionItemRequest {
+        dedupe_key: Some(session.dedup_key()),
+        source_id: Some(session.kind.source_id().to_string()),
+        source_label: Some(session.kind.display_name().to_string()),
+        title: session.title.clone(),
+        subtitle,
+        reason: Some(reason),
+        preview,
+        priority,
+        focus_target: AttentionFocusTarget::FocusWindow {
+            app_name: app_name.clone(),
+            pid,
+            window_title_contains: title_filter.clone(),
+        },
+        auto_resolve: Some(AttentionAutoResolve {
+            app_name: Some(app_name),
+            window_title_contains: title_filter,
+            ..Default::default()
+        }),
+        ttl_secs: Some(3600),
+    }
+}
+
+fn prune_working_external_agent_items_in_queue(
+    queue: &mut shared_types::AttentionQueueState,
+    sessions: &[adapters::ExternalAgentSession],
+) -> usize {
+    let working_keys: std::collections::HashSet<String> = sessions
+        .iter()
+        .filter(|s| s.phase == adapters::ExternalAgentPhase::Working)
+        .map(adapters::ExternalAgentSession::dedup_key)
+        .collect();
+    if working_keys.is_empty() {
+        return 0;
+    }
+    queue.remove_matching_with_action(
+        |item| working_keys.contains(&item.dedupe_key),
+        "pruned_working",
+        Some("Agent resumed working".to_string()),
+    )
+}
+
+fn prune_working_external_agent_items(
+    state: &AppState,
+    sessions: &[adapters::ExternalAgentSession],
+) -> usize {
+    let pruned = {
+        let mut guard = state.attention_queue.write();
+        prune_working_external_agent_items_in_queue(&mut guard, sessions)
+    };
+    if pruned > 0 {
+        tracing::info!(
+            pruned,
+            "Pruned stale external-agent attention item(s) whose agent resumed working"
+        );
+        emit_attention_snapshot(state);
+    }
+    pruned
+}
+
+/// Spawns the lightweight background poller that watches standalone Antigravity, Claude Code,
+/// and Codex sessions outside Orca, pruning stale items on resume and enqueuing attention items
+/// when a working session finishes or blocks for input while unfocused.
+pub(crate) fn spawn_external_agent_poller(state: AppState) {
+    let poller_state = state.clone();
+    let task = tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let mut prev_phases: HashMap<String, adapters::ExternalAgentPhase> = HashMap::new();
+        let mut seeded = false;
+
+        loop {
+            let orca_wts = poller_state.thread_watches.orca_worktree_paths();
+            let sessions = adapters::list_external_agent_sessions(&orca_wts).await;
+            let working_count = sessions
+                .iter()
+                .filter(|s| s.phase == adapters::ExternalAgentPhase::Working)
+                .count();
+            let count_changed = poller_state
+                .thread_watches
+                .set_external_working_count(working_count);
+            let pruned = prune_working_external_agent_items(&poller_state, &sessions);
+            if count_changed && pruned == 0 {
+                emit_attention_snapshot(&poller_state);
+            }
+
+            let visible_windows = poller_state
+                .computer_activity
+                .read()
+                .visible_windows
+                .clone();
+
+            let mut next_phases = HashMap::with_capacity(sessions.len());
+            for session in &sessions {
+                let prev = prev_phases.get(&session.session_id).copied();
+                let (next_phase, should_notify) = adapters::advance_external_agent_phase(
+                    prev,
+                    session.phase,
+                    session.last_turn_aborted,
+                    seeded,
+                );
+                next_phases.insert(session.session_id.clone(), next_phase);
+
+                if should_notify {
+                    let (resolved_app, resolved_pid, title_filter) =
+                        resolve_external_agent_focus_target(&visible_windows, session);
+                    if is_currently_focused_on_external_session(
+                        &poller_state,
+                        &resolved_app,
+                        resolved_pid,
+                        title_filter.as_deref(),
+                    ) {
+                        tracing::debug!(
+                            session_id = %session.session_id,
+                            app = %resolved_app,
+                            "External agent finished while already focused; skipping notification"
+                        );
+                        continue;
+                    }
+                    let req = build_external_agent_attention_request(session, &visible_windows);
+                    if let Err(err) = upsert_item(&poller_state, req) {
+                        tracing::warn!(
+                            %err,
+                            session_id = %session.session_id,
+                            "failed to enqueue external agent attention item"
+                        );
+                    }
+                }
+            }
+
+            prev_phases = next_phases;
+            seeded = true;
+
+            let sleep_secs = if working_count > 0 {
+                EXTERNAL_AGENT_POLLER_ACTIVE_SECS
+            } else {
+                EXTERNAL_AGENT_POLLER_IDLE_SECS
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
+        }
+    });
+
+    state.thread_watches.set_external_poller_task(task);
 }
 
 fn canonical_app_family(app_name: &str) -> String {
@@ -3275,5 +3599,96 @@ mod tests {
                 now + std::time::Duration::from_secs(UNDO_AUTO_NEXT_WINDOW_SECS + 1),
             )
             .is_none());
+    }
+
+    #[test]
+    fn external_agent_focus_target_and_pruning_handle_cli_and_dedicated_apps() {
+        let windows = vec![
+            shared_types::VisibleWindowSummary {
+                pid: Some(101),
+                app_name: "Ghostty".into(),
+                window_title: "claude — computer-hud".into(),
+                bundle_id: None,
+            },
+            shared_types::VisibleWindowSummary {
+                pid: Some(202),
+                app_name: "Antigravity".into(),
+                window_title: "Antigravity — computer-hud".into(),
+                bundle_id: None,
+            },
+        ];
+
+        let claude_sess = adapters::ExternalAgentSession {
+            kind: adapters::ExternalAgentKind::ClaudeCode,
+            session_id: "claude:abc".into(),
+            title: "computer-hud · Fix Voice Lock".into(),
+            cwd: Some("/Users/dev/mycode/computer-hud".into()),
+            phase: adapters::ExternalAgentPhase::Idle,
+            last_turn_aborted: false,
+            explicit_block_reason: None,
+            last_assistant_message: Some(
+                "Should we gate on 1.5s pre-roll or 2.0s before falling back?".into(),
+            ),
+            updated_at_secs: 1_700_000_000,
+            focus_app_hint: "Claude".into(),
+        };
+        let req = build_external_agent_attention_request(&claude_sess, &windows);
+        assert_eq!(req.source_id.as_deref(), Some("claude-code"));
+        assert_eq!(req.priority, AttentionPriority::Blocked);
+        assert_eq!(req.reason.as_deref(), Some("Asking a question"));
+        assert_eq!(
+            req.focus_target,
+            AttentionFocusTarget::FocusWindow {
+                app_name: "Ghostty".into(),
+                pid: Some(101),
+                window_title_contains: Some("computer-hud".into()),
+            }
+        );
+
+        let agy_sess = adapters::ExternalAgentSession {
+            kind: adapters::ExternalAgentKind::Antigravity,
+            session_id: "antigravity:conv-9".into(),
+            title: "Antigravity · Audit docs".into(),
+            cwd: Some("/Users/dev/mycode/computer-hud".into()),
+            phase: adapters::ExternalAgentPhase::Idle,
+            last_turn_aborted: false,
+            explicit_block_reason: None,
+            last_assistant_message: Some("All docs updated and build passed.".into()),
+            updated_at_secs: 1_700_000_000,
+            focus_app_hint: "Antigravity".into(),
+        };
+        let agy_req = build_external_agent_attention_request(&agy_sess, &windows);
+        assert_eq!(agy_req.priority, AttentionPriority::Ready);
+        assert_eq!(
+            agy_req.focus_target,
+            AttentionFocusTarget::FocusWindow {
+                app_name: "Antigravity".into(),
+                pid: Some(202),
+                window_title_contains: Some("computer-hud".into()),
+            }
+        );
+
+        // Enqueue both, then resume Claude Code -> only Claude Code item is pruned.
+        let mut queue = shared_types::AttentionQueueState::default();
+        let now = chrono::Utc::now();
+        let _ = queue.upsert(sanitize_attention_request(req, now).unwrap(), now);
+        let _ = queue.upsert(sanitize_attention_request(agy_req, now).unwrap(), now);
+        assert_eq!(queue.snapshot(now, 0).total_count, 2);
+
+        let mut resumed_claude = claude_sess;
+        resumed_claude.phase = adapters::ExternalAgentPhase::Working;
+        let pruned = prune_working_external_agent_items_in_queue(&mut queue, &[resumed_claude, agy_sess]);
+        assert_eq!(pruned, 1);
+        let snap = queue.snapshot(now, 0);
+        assert_eq!(snap.total_count, 1);
+        assert_eq!(snap.items[0].source_id, "antigravity");
+
+        // ThreadWatchManager sums Orca + external working counts cleanly.
+        let mgr = ThreadWatchManager::new();
+        assert!(mgr.set_orca_working_count(2));
+        assert!(mgr.set_external_working_count(3));
+        assert_eq!(mgr.active_count(), 5);
+        mgr.abort_all();
+        assert_eq!(mgr.active_count(), 0);
     }
 }

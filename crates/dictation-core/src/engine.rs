@@ -49,6 +49,16 @@ pub const SPEECH_ONSET_FALLBACK_PEAK: f32 = 0.012;
 pub const MIN_SPEECH_AFTER_ONSET_SAMPLES: usize = 5_600;
 /// Pre-roll preserved before speech onset when trimming dead leading silence (200ms).
 pub const LEADING_SILENCE_PREROLL_SAMPLES: usize = 3_200;
+/// Leading LSTM warmup context (256ms = 8 Silero frames) before speech onset, when ambient
+/// room audio gives Silero's cold-started LSTM clean silence-to-speech contrast.
+pub const SILERO_PRE_ONSET_WARMUP_SAMPLES: usize = 4_096;
+/// Leading LSTM warmup context (4.096s = 128 Silero frames) once speech onset is active.
+/// `whisper_vad_detect_speech` resets Silero's LSTM hidden/cell state on every call; a 256ms
+/// cold-start slice inside a sustained vowel/continuant or quiet close-mic phrase collapses
+/// probabilities (~0.98 -> 0.00–0.15), freezing `last_speech_sample` early and causing false
+/// mid-word pause-boundary rollovers. 4.096s restores full-stream accuracy (~9ms on 1 CPU
+/// thread, fused to 1 call/tick via `cached_tail_silero` and skipped on dead silence).
+pub const SILERO_ACTIVE_WARMUP_SAMPLES: usize = 65_536;
 /// Trim leading silence only when >= 600ms of silence precedes speech onset.
 pub const MIN_TRIM_LEADING_SILENCE_SAMPLES: usize = 9_600;
 /// Post-roll preserved after the last active speech frame when trimming dead trailing silence (450ms).
@@ -1962,6 +1972,17 @@ impl LiveDictationEngine {
         self
     }
 
+    /// Returns the leading PCM warmup window (in 16 kHz samples) required by incremental Silero
+    /// VAD scans for the current engine phase (`256ms` pre-onset; `4.096s` once actively speaking
+    /// so stateless `whisper_vad_detect_speech` calls warm up Silero's LSTM reliably).
+    pub fn silero_warmup_samples(&self) -> usize {
+        if self.speech_onset_detected {
+            SILERO_ACTIVE_WARMUP_SAMPLES
+        } else {
+            SILERO_PRE_ONSET_WARMUP_SAMPLES
+        }
+    }
+
     fn silero_available(&self) -> bool {
         self.use_silero_vad
             && self
@@ -2137,8 +2158,11 @@ impl LiveDictationEngine {
                 return Some(hit.bounds);
             }
         }
-        // Prepend up to 256ms (4096 samples) of leading context for LSTM warmup only.
-        let ctx_start_abs = clamped_target.saturating_sub(4_096).max(base_sample);
+        // Prepend leading context for Silero LSTM warmup only (256ms pre-onset; 4.096s once
+        // speech onset is active so sustained vowels and quiet close-mic phrases never collapse
+        // under cold-start LSTM reset).
+        let warmup = self.silero_warmup_samples();
+        let ctx_start_abs = clamped_target.saturating_sub(warmup).max(base_sample);
         let rel_ctx = ctx_start_abs - base_sample;
         let min_rel_sample = clamped_target - ctx_start_abs;
         let backend = self.vad_backend.or_else(default_vad_backend)?;
@@ -2236,6 +2260,54 @@ impl LiveDictationEngine {
             pcm
         };
         self.trim_trailing_silence(trimmed_leading)
+    }
+
+    /// Walks `final_onset` backward across any immediately preceding soft speech frames (up to
+    /// 500ms, never crossing `floor_abs`) and subtracts `LEADING_SILENCE_PREROLL_SAMPLES`, so a
+    /// pause-boundary rollover window always lands in the silence valley before the resumed clause
+    /// rather than slicing mid-word through a soft opening syllable.
+    fn align_rollover_window_start_to_silence_valley(
+        &self,
+        pcm_slice: &[f32],
+        base_sample: usize,
+        final_onset: usize,
+        floor_abs: usize,
+    ) -> usize {
+        const MAX_PRE_ONSET_WALKBACK_SAMPLES: usize = 8_000; // 500ms
+        let soft_peak = (self.speech_frame_peak * 0.35).max(0.006);
+        let soft_rms = (self.speech_frame_rms * 0.30).max(0.002);
+
+        let min_walk_abs = final_onset
+            .saturating_sub(MAX_PRE_ONSET_WALKBACK_SAMPLES)
+            .max(floor_abs)
+            .max(base_sample);
+        let mut cursor = final_onset.max(min_walk_abs);
+        let mut true_onset = cursor;
+        let mut quiet_streak = 0usize;
+        while cursor > min_walk_abs {
+            let prev = cursor
+                .saturating_sub(SPEECH_FRAME_SAMPLES)
+                .max(min_walk_abs);
+            let rel_s = prev - base_sample;
+            let rel_e = cursor.saturating_sub(base_sample).min(pcm_slice.len());
+            if rel_s >= rel_e {
+                break;
+            }
+            let (peak, rms) = pcm_peak_and_rms(&pcm_slice[rel_s..rel_e]);
+            if peak >= soft_peak && rms >= soft_rms {
+                true_onset = prev;
+                quiet_streak = 0;
+            } else {
+                quiet_streak += 1;
+                if quiet_streak >= 3 {
+                    break;
+                }
+            }
+            cursor = prev;
+        }
+        true_onset
+            .saturating_sub(LEADING_SILENCE_PREROLL_SAMPLES)
+            .max(floor_abs)
     }
 
     fn commit_prefix_and_roll_window(
@@ -2603,17 +2675,29 @@ impl LiveDictationEngine {
                 return None;
             }
             self.pending_resume_onset = None;
+            let prev_last_speech = self.last_speech_sample;
+            let roll_floor = prev_last_speech
+                .saturating_add(3_200)
+                .max(self.window_start_sample)
+                .max(self.context_start_sample);
+            // Look back up to 500ms before `resume_onset` (while staying past the prior utterance's
+            // end) so a resumed clause opening with a soft syllable never gets sliced mid-word.
+            let resume_search_start = resume_onset
+                .saturating_sub(8_000)
+                .max(roll_floor)
+                .max(base_sample)
+                .min(resume_onset);
             let rel_resume = resume_onset.saturating_sub(base_sample).min(pcm_slice.len());
             let verified_onset = match self.silero_speech_bounds_in_range(
                 pcm_slice,
                 base_sample,
-                resume_onset,
+                resume_search_start,
             ) {
                 Some(Some((vad_first, vad_last))) => {
                     if vad_last > self.last_speech_sample {
                         self.last_speech_sample = vad_last.min(sample_count);
                     }
-                    Some(vad_first)
+                    Some(vad_first.min(resume_onset))
                 }
                 Some(None) => None,
                 None => {
@@ -2638,10 +2722,12 @@ impl LiveDictationEngine {
                 self.skipped_idle_passes += 1;
                 return None;
             };
-            let new_start = final_onset
-                .saturating_sub(LEADING_SILENCE_PREROLL_SAMPLES)
-                .max(self.window_start_sample)
-                .max(self.context_start_sample);
+            let new_start = self.align_rollover_window_start_to_silence_valley(
+                pcm_slice,
+                base_sample,
+                final_onset,
+                roll_floor,
+            );
             self.commit_prefix_and_roll_window(new_start, RolloverKind::PauseBoundary, sample_count);
         }
 
@@ -7101,5 +7187,241 @@ mod tests {
             FinalAudioPlan::ReuseText(text) => assert_eq!(text, "Hello world."),
             other => panic!("expected ReuseText with restored period, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn active_silero_scans_supply_warm_lstm_context_while_pre_onset_stays_fast() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static LAST_MIN_REL: AtomicUsize = AtomicUsize::new(0);
+        LAST_MIN_REL.store(0, Ordering::SeqCst);
+
+        fn mock_available() -> bool {
+            true
+        }
+        // Simulates Silero v6.2.0 LSTM cold-start behavior on sustained vowels / quiet mics:
+        // - Before onset (when slice starts from silence), small warmup works fine.
+        // - Once inside an active long utterance (`slice.len() > 8_000`), requires >= 32_768
+        //   samples (~2s) of leading warmup context (`min_rel >= 32_768`) to detect soft speech;
+        //   256ms cold-start (`min_rel == 4_096`) collapses and returns `None`.
+        fn mock_cold_start_sensitive_bounds(
+            slice: &[f32],
+            min_rel: usize,
+            _min_frames: usize,
+        ) -> Option<Option<(usize, usize)>> {
+            LAST_MIN_REL.store(min_rel, Ordering::SeqCst);
+            let tail = &slice[min_rel.min(slice.len())..];
+            let (pk, rms) = pcm_peak_and_rms(tail);
+            if pk < 0.008 || rms < 0.003 {
+                return Some(None);
+            }
+            // Loud crisp onset (>= 0.05) passes even cold-started; soft sustained speech (0.015)
+            // requires warm LSTM context (>= 32_768 samples before `min_rel`).
+            if pk < 0.03 && min_rel < 32_768 {
+                return Some(None);
+            }
+            Some(Some((min_rel, slice.len())))
+        }
+        fn mock_has_speech(slice: &[f32], _min_frames: usize) -> Option<bool> {
+            let (pk, _) = pcm_peak_and_rms(slice);
+            Some(pk >= 0.008)
+        }
+
+        let mut engine = LiveDictationEngine::new(false)
+            .with_silero_vad(true)
+            .with_vad_backend(VadBackend {
+                is_available: mock_available,
+                speech_sample_bounds_from: mock_cold_start_sensitive_bounds,
+                has_human_speech: mock_has_speech,
+            });
+        assert_eq!(engine.silero_warmup_samples(), SILERO_PRE_ONSET_WARMUP_SAMPLES);
+
+        let sine = |n: usize, amp: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| (2.0 * std::f32::consts::PI * 260.0 * (i as f32 / 16_000.0)).sin() * amp)
+                .collect()
+        };
+
+        // 1. Pre-onset scan uses fast 256ms warmup context.
+        let mut pcm = vec![0.0002f32; 16_000]; // 1s silence
+        pcm.extend(vec![0.004f32; 3_200]); // quiet non-speech noise (passes prefloor, rejected by VAD)
+        assert!(engine.slice_window(&pcm).is_none());
+        assert!(
+            LAST_MIN_REL.load(Ordering::SeqCst) <= SILERO_PRE_ONSET_WARMUP_SAMPLES,
+            "pre-onset Silero scan must keep fast 256ms warmup context"
+        );
+
+        // 2. Establish 9s of active speech with a completed sentence.
+        pcm.extend(sine(16_000 * 9, 0.06));
+        assert!(engine.slice_window(&pcm).is_some());
+        assert!(engine.speech_onset_detected);
+        assert_eq!(engine.silero_warmup_samples(), SILERO_ACTIVE_WARMUP_SAMPLES);
+        let p1 = engine
+            .plan_pass(pcm.len(), "This is a completed sentence.")
+            .expect("pass 1");
+        engine.commit_pass(&p1, true);
+        let p2 = engine
+            .plan_pass(pcm.len(), "This is a completed sentence.")
+            .expect("pass 2");
+        engine.commit_pass(&p2, true);
+
+        // 3. Sustained soft vowel continuation (1.0s at 0.015 amp) polled in 80ms steps:
+        //    warm 4.096s LSTM context must keep `last_speech_sample` advancing so it never
+        //    freezes early and triggers a false PauseBoundary rollover after a short 0.8s pause.
+        for _ in 0..12 {
+            pcm.extend(sine(1_280, 0.015));
+            let _ = engine.slice_window(&pcm);
+        }
+        assert!(
+            LAST_MIN_REL.load(Ordering::SeqCst) >= 32_768,
+            "active-utterance Silero scan must supply warm LSTM context, got {}",
+            LAST_MIN_REL.load(Ordering::SeqCst)
+        );
+        let speech_end = pcm.len();
+        assert!(
+            engine.last_speech_sample + 2_000 >= speech_end,
+            "last_speech_sample must track through soft sustained speech (got {}, expected ~{})",
+            engine.last_speech_sample,
+            speech_end
+        );
+
+        // 4. Short 0.75s pause (< 1.2s SENTENCE_PAUSE_ROLLOVER_SILENCE_SAMPLES), then resume:
+        //    must NOT trigger a false PauseBoundary rollover!
+        pcm.extend(vec![0.0002f32; 12_000]);
+        let _ = engine.slice_window(&pcm);
+        pcm.extend(sine(6_400, 0.06));
+        assert!(engine.slice_window(&pcm).is_some());
+        assert!(
+            engine.rollover_events.is_empty(),
+            "short 0.75s pause after soft sustained speech must NOT false-rollover: {:?}",
+            engine.rollover_events
+        );
+    }
+
+    #[test]
+    fn pause_boundary_rollover_aligns_window_start_to_silence_valley_before_soft_opening_syllable()
+    {
+        fn mock_available() -> bool {
+            true
+        }
+        // Only triggers on louder frames (peak >= 0.025) — misses a soft 0.012 opening syllable
+        // ("um") right before a louder word ("yeah"), mimicking real Silero onset lag.
+        fn mock_loud_only_bounds(
+            slice: &[f32],
+            min_rel: usize,
+            _min_frames: usize,
+        ) -> Option<Option<(usize, usize)>> {
+            let mut first: Option<usize> = None;
+            let mut last = 0usize;
+            let mut pos = min_rel;
+            while pos + 512 <= slice.len() {
+                let (pk, _) = pcm_peak_and_rms(&slice[pos..pos + 512]);
+                if pk >= 0.025 {
+                    if first.is_none() {
+                        first = Some(pos);
+                    }
+                    last = pos + 512;
+                }
+                pos += 512;
+            }
+            Some(first.map(|f| (f, last)))
+        }
+        fn mock_has_speech(slice: &[f32], _min_frames: usize) -> Option<bool> {
+            let (pk, _) = pcm_peak_and_rms(slice);
+            Some(pk >= 0.025)
+        }
+
+        let sine = |n: usize, amp: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| (2.0 * std::f32::consts::PI * 300.0 * (i as f32 / 16_000.0)).sin() * amp)
+                .collect()
+        };
+
+        // 1. Genuine 1.5s pause after a 9s completed sentence, then soft opening syllable (240ms
+        //    at amp=0.012) followed immediately by loud resumed speech (350ms at amp=0.05).
+        let mut engine = LiveDictationEngine::new(false)
+            .with_silero_vad(true)
+            .with_vad_backend(VadBackend {
+                is_available: mock_available,
+                speech_sample_bounds_from: mock_loud_only_bounds,
+                has_human_speech: mock_has_speech,
+            });
+        let mut pcm = sine(16_000 * 9, 0.05);
+        assert!(engine.slice_window(&pcm).is_some());
+        let p1 = engine
+            .plan_pass(pcm.len(), "First completed sentence.")
+            .expect("p1");
+        engine.commit_pass(&p1, true);
+        let p2 = engine
+            .plan_pass(pcm.len(), "First completed sentence.")
+            .expect("p2");
+        engine.commit_pass(&p2, true);
+        let prev_speech_end = engine.last_speech_sample;
+
+        // 1.5s of clean silence.
+        pcm.extend(vec![0.0002f32; 24_000]);
+        let _ = engine.slice_window(&pcm);
+
+        // Soft opening syllable ("um": 240ms = 3_840 samples at peak=0.012, rms=0.0085), then
+        // loud resumed speech ("yeah": 350ms = 5_600 samples at peak=0.05).
+        let soft_start = pcm.len();
+        pcm.extend(sine(3_840, 0.012));
+        let loud_start = pcm.len();
+        pcm.extend(sine(1_600, 0.05));
+        let _ = engine.slice_window(&pcm); // arms pending_resume_onset at ~loud_start
+        pcm.extend(sine(4_800, 0.05));
+        assert!(
+            engine.slice_window(&pcm).is_some(),
+            "sustained resumed speech must complete pause-boundary rollover"
+        );
+        assert_eq!(engine.rollover_events.len(), 1);
+        assert_eq!(engine.rollover_events[0].kind, RolloverKind::PauseBoundary);
+        assert!(
+            engine.window_start_sample <= soft_start,
+            "new window_start_sample ({}) must back up into silence BEFORE soft opening syllable ({}), not slice at loud_start ({})",
+            engine.window_start_sample,
+            soft_start,
+            loud_start
+        );
+        assert!(
+            engine.window_start_sample >= prev_speech_end + 3_200,
+            "walkback must never cross back into the prior utterance ({} < {})",
+            engine.window_start_sample,
+            prev_speech_end + 3_200
+        );
+
+        // 2. Negative guard: crisp resumed speech out of dead silence stays tightly anchored at
+        //    `loud_start - LEADING_SILENCE_PREROLL_SAMPLES` (no unnecessary silence bloat).
+        let mut crisp_engine = LiveDictationEngine::new(false)
+            .with_silero_vad(true)
+            .with_vad_backend(VadBackend {
+                is_available: mock_available,
+                speech_sample_bounds_from: mock_loud_only_bounds,
+                has_human_speech: mock_has_speech,
+            });
+        let mut crisp_pcm = sine(16_000 * 9, 0.05);
+        assert!(crisp_engine.slice_window(&crisp_pcm).is_some());
+        let cp1 = crisp_engine
+            .plan_pass(crisp_pcm.len(), "First completed sentence.")
+            .expect("cp1");
+        crisp_engine.commit_pass(&cp1, true);
+        let cp2 = crisp_engine
+            .plan_pass(crisp_pcm.len(), "First completed sentence.")
+            .expect("cp2");
+        crisp_engine.commit_pass(&cp2, true);
+        crisp_pcm.extend(vec![0.0002f32; 24_000]);
+        let _ = crisp_engine.slice_window(&crisp_pcm);
+        let crisp_resume = crisp_pcm.len();
+        crisp_pcm.extend(sine(1_600, 0.05));
+        let _ = crisp_engine.slice_window(&crisp_pcm);
+        crisp_pcm.extend(sine(4_800, 0.05));
+        assert!(crisp_engine.slice_window(&crisp_pcm).is_some());
+        let expected_crisp_start = crisp_resume.saturating_sub(LEADING_SILENCE_PREROLL_SAMPLES);
+        assert!(
+            crisp_engine.window_start_sample.abs_diff(expected_crisp_start) <= 512,
+            "crisp onset should preserve ~200ms pre-roll (got {}, expected ~{})",
+            crisp_engine.window_start_sample,
+            expected_crisp_start
+        );
     }
 }

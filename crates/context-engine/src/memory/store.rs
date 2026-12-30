@@ -2196,6 +2196,30 @@ impl ContextStore {
         Ok(pruned)
     }
 
+    pub fn record_attention_events(
+        &self,
+        entries: &[shared_types::AttentionHistoryEntry],
+    ) -> anyhow::Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.db.lock();
+        let mut inserted = 0usize;
+        with_immediate_tx(&conn, |tx| {
+            inserted = super::work_traces::record_attention_events(tx, entries)?;
+            Ok(())
+        })?;
+        Ok(inserted)
+    }
+
+    pub fn list_attention_events(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<shared_types::AttentionHistoryEntry>> {
+        let conn = self.db.lock();
+        Ok(super::work_traces::list_attention_events(&conn, limit)?)
+    }
+
     pub fn record_work_event(
         &self,
         input: &super::work_traces::WorkEventInput,
@@ -3445,11 +3469,23 @@ mod tests {
 
     #[test]
     fn work_episodes_group_helper_hops_split_on_idle_or_project_and_preserve_approved_on_prune() {
-        use super::super::work_traces::{extract_url_domain, WorkEventInput, EPISODE_IDLE_GAP_MS};
+        use super::super::work_traces::{
+            extract_scrubbed_url_path, extract_url_domain, WorkEventInput, EPISODE_IDLE_GAP_MS,
+        };
 
         assert_eq!(
             extract_url_domain(Some("https://user:secret@github.com:443/org/repo?token=xyz#top")),
             Some("github.com".to_string())
+        );
+        assert_eq!(
+            extract_scrubbed_url_path(Some(
+                "https://user:secret@github.com:443/org/repo/pull/673?token=xyz#diff"
+            )),
+            Some("github.com/org/repo/pull/673".to_string())
+        );
+        assert_eq!(
+            extract_scrubbed_url_path(Some("https://app.example.com/?token=secret123")),
+            None
         );
         // Query and fragment delimiters without a trailing `/` must never leak tokens into url_domain.
         assert_eq!(
@@ -3573,6 +3609,32 @@ mod tests {
         assert_eq!(detail.episode.dictation_count, 1);
         assert_eq!(detail.episode.apps, vec!["Antigravity", "Google Chrome"]);
         assert_eq!(detail.events[1].url_domain.as_deref(), Some("sqlite.org"));
+        assert_eq!(
+            detail.events[1].url_path.as_deref(),
+            Some("sqlite.org/fts5.html")
+        );
+
+        // Persisted attention_events roundtrip
+        let att_entry = shared_types::AttentionHistoryEntry {
+            ts: Utc::now(),
+            action: "enqueued".into(),
+            item_id: "att-item-1".into(),
+            dedupe_key: "orca:term-1".into(),
+            source_label: "Orca".into(),
+            priority: shared_types::AttentionPriority::Blocked,
+            reason: "Asking a question".into(),
+            title: "PR #673".into(),
+            preview: "Want me to run the smoke check?".into(),
+            detail: None,
+        };
+        assert_eq!(store.record_attention_events(&[att_entry]).unwrap(), 1);
+        let persisted = store.list_attention_events(10).unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].action, "enqueued");
+        assert_eq!(
+            persisted[0].priority,
+            shared_types::AttentionPriority::Blocked
+        );
 
         // Approve ep1 for training/workflow mining and verify status filter + pruning protection.
         assert!(store

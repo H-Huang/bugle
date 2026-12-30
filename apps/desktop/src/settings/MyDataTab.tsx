@@ -24,6 +24,10 @@ import {
 } from "lucide-react";
 import { api } from "../lib/ipc";
 import { BRAND } from "../lib/brand";
+import {
+  storeIdToExplorerSection,
+  type DataExplorerSection,
+} from "./dataExplorerSections";
 import type {
   AdaptiveUserProfile,
   AppSettings,
@@ -275,6 +279,22 @@ export function MyDataTab({
     void loadTimeline(timelineFilter, debouncedQuery);
   }, [loadOverview, loadTimeline, timelineFilter, debouncedQuery]);
 
+  const handleOpenDataExplorer = useCallback(
+    async (section: DataExplorerSection = "overview") => {
+      if (typeof api.openLocalDataExplorer !== "function") return;
+      try {
+        await api.openLocalDataExplorer(section);
+      } catch (err) {
+        setOverviewError(
+          err instanceof Error
+            ? err.message
+            : String(err ?? "Failed to open Local Data Explorer")
+        );
+      }
+    },
+    []
+  );
+
   const handleOpenPath = useCallback(async (path: string) => {
     if (!path || typeof api.openMyDataPath !== "function") return;
     try {
@@ -479,16 +499,15 @@ export function MyDataTab({
               </div>
             </div>
             <div className="flex items-center gap-1.5">
-              {overview?.dataRootDir && (
-                <button
-                  type="button"
-                  onClick={() => void handleOpenPath(overview.dataRootDir)}
-                  className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.05] px-2 py-1 text-[10px] text-slate-200 transition hover:bg-white/10"
-                >
-                  <FolderOpen className="h-3 w-3" />
-                  Open Data Folder
-                </button>
-              )}
+              <button
+                type="button"
+                data-testid="mydata-open-data-explorer"
+                onClick={() => void handleOpenDataExplorer("overview")}
+                className="inline-flex items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/15 px-2.5 py-1 text-[10px] font-medium text-sky-100 transition hover:bg-sky-500/25"
+              >
+                <Database className="h-3 w-3" />
+                Open Data Explorer
+              </button>
               <button
                 type="button"
                 onClick={handleRefreshAll}
@@ -748,10 +767,11 @@ export function MyDataTab({
           personalization?.datasetDir ? (
             <button
               type="button"
-              onClick={() => void handleOpenPath(personalization.datasetDir)}
+              onClick={() => void handleOpenDataExplorer("voice")}
               className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-200 transition hover:bg-white/10"
+              title="Inspect local voice training dataset"
             >
-              <FolderOpen className="h-3 w-3" />
+              <Search className="h-3 w-3" />
               Dataset
             </button>
           ) : null
@@ -880,6 +900,27 @@ export function MyDataTab({
                 {personalization?.learnedVocabCount ?? 0}
               </div>
             </div>
+          </div>
+
+          {/* Dedicated Sample-by-Sample Voice Training Inspector */}
+          <div className="mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-amber-400/20 bg-amber-500/[0.06] px-2.5 py-2">
+            <div className="min-w-0">
+              <div className="text-[10.5px] font-medium text-amber-100">
+                Sample-by-Sample Training Audit
+              </div>
+              <div className="text-[9.5px] text-slate-400">
+                Play back clips, inspect Parakeet word diffs, fix typos, or exclude noisy recordings before training.
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="mydata-open-voice-inspector"
+              onClick={() => void handleOpenDataExplorer("voice")}
+              className="shrink-0 inline-flex items-center gap-1.5 rounded-md border border-amber-400/40 bg-amber-500/20 px-2.5 py-1 text-[10px] font-medium text-amber-100 transition hover:bg-amber-500/30"
+            >
+              <Search className="h-3 w-3" />
+              Inspect Samples
+            </button>
           </div>
 
           {/* Learned Vocabulary Preview */}
@@ -1017,12 +1058,25 @@ export function MyDataTab({
                   <div className="flex shrink-0 items-center gap-1">
                     <button
                       type="button"
-                      onClick={() => void handleOpenPath(store.path)}
+                      onClick={() =>
+                        void handleOpenDataExplorer(
+                          storeIdToExplorerSection(store.id)
+                        )
+                      }
                       className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-200 transition hover:bg-white/10"
-                      title={`Reveal ${store.path}`}
+                      title={`Inspect ${store.label} in Local Data Explorer`}
+                    >
+                      <Search className="h-3 w-3" />
+                      Inspect
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenPath(store.path)}
+                      className="inline-flex items-center justify-center rounded-md border border-white/10 bg-white/[0.03] p-1 text-slate-400 transition hover:bg-white/10 hover:text-slate-200"
+                      title={`Reveal raw folder: ${store.path}`}
+                      aria-label={`Reveal ${store.label} folder`}
                     >
                       <FolderOpen className="h-3 w-3" />
-                      Open
                     </button>
                     <button
                       type="button"
