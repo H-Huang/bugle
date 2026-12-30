@@ -9,6 +9,7 @@ import {
   collectUncoveredSettingsSnapshot,
   getAllSettingsCapabilities,
   matchUnsupportedCapability,
+  revertSettingsPatch,
   validateAndApplySettingsPatch,
   type SettingsAssistantCardState,
 } from "../lib/settingsAssistant";
@@ -354,5 +355,39 @@ describe("settingsAssistant", () => {
     });
     expect(JSON.stringify(catalog)).not.toContain("super-secret-value");
     expect(JSON.stringify(catalog)).not.toContain("do-not-expose");
+  });
+
+  it("surgically reverts only patched settings while preserving unrelated changes made after Apply", () => {
+    const prev = makeSettings();
+    const applied = validateAndApplySettingsPatch(prev, [
+      { capabilityId: "privacy-stealth", op: "set", value: true },
+      { capabilityId: "privacy-blocked-apps", op: "add", value: "Signal" },
+    ]);
+    expect(applied.nextSettings.excludeFromCapture).toBe(true);
+    expect(applied.nextSettings.privacy.blockedApps).toContain("Signal");
+
+    // Simulate the user making unrelated edits after clicking Apply (including adding another
+    // app to the same blockedApps list and toggling unrelated flags).
+    const laterLive: AppSettings = {
+      ...applied.nextSettings,
+      privacy: {
+        ...applied.nextSettings.privacy,
+        pauseOnIncognito: false,
+        blockedApps: [
+          ...applied.nextSettings.privacy.blockedApps,
+          "Keychain Access",
+        ],
+      },
+      enableOcr: false,
+    };
+
+    const reverted = revertSettingsPatch(laterLive, prev, applied.diffs);
+    // Patched fields revert cleanly:
+    expect(reverted.excludeFromCapture).toBe(prev.excludeFromCapture);
+    expect(reverted.privacy.blockedApps).not.toContain("Signal");
+    // Unrelated user edits made after Apply MUST be preserved:
+    expect(reverted.privacy.pauseOnIncognito).toBe(false);
+    expect(reverted.privacy.blockedApps).toContain("Keychain Access");
+    expect(reverted.enableOcr).toBe(false);
   });
 });

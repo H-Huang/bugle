@@ -308,6 +308,7 @@ export default function VoiceDatasetInspectorApp({
   >({});
 
   const wavCacheRef = useRef<Map<string, string>>(new Map());
+  const playReqIdRef = useRef(0);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const playback = useWavPlayback();
 
@@ -372,6 +373,8 @@ export default function VoiceDatasetInspectorApp({
   useEffect(() => {
     setDraftText(selectedClip?.referenceText ?? "");
     setConfirmDeleteId(null);
+    playReqIdRef.current += 1;
+    setLoadingAudioKey(null);
     playback.stop();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedClip?.clipId, selectedClip?.referenceText]);
@@ -379,11 +382,15 @@ export default function VoiceDatasetInspectorApp({
   const handleTogglePlay = useCallback(
     async (clip: VoiceInspectorClip) => {
       if (playback.playingKey === clip.clipId) {
+        playReqIdRef.current += 1;
+        setLoadingAudioKey(null);
         playback.stop();
         return;
       }
+      const reqId = ++playReqIdRef.current;
       const cached = wavCacheRef.current.get(clip.audioPath);
       if (cached) {
+        setLoadingAudioKey(null);
         if (!waveformByPath[clip.audioPath]) {
           const analysis = analyzeWavWaveform(cached, 48);
           if (analysis) {
@@ -406,11 +413,18 @@ export default function VoiceDatasetInspectorApp({
         if (analysis) {
           setWaveformByPath((prev) => ({ ...prev, [clip.audioPath]: analysis }));
         }
+        if (playReqIdRef.current !== reqId) {
+          return;
+        }
         playback.play(wavB64, clip.clipId);
       } catch (err) {
-        setError(String(err));
+        if (playReqIdRef.current === reqId) {
+          setError(String(err));
+        }
       } finally {
-        setLoadingAudioKey(null);
+        if (playReqIdRef.current === reqId) {
+          setLoadingAudioKey(null);
+        }
       }
     },
     [playback, waveformByPath]

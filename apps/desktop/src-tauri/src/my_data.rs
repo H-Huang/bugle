@@ -251,9 +251,14 @@ pub fn query_timeline_items(
     let mut combined: Vec<MyDataTimelineItem> =
         read_activity_log_tail(&activity_path, 512 * 1024, 400);
 
-    // Include recent Dashcam screen snapshots and transcripts when viewing All / Screen / Voice.
+    // Include recent Dashcam screen snapshots and transcripts for matching timeline filters.
     let filter_norm = filter.unwrap_or("all").trim().to_ascii_lowercase();
-    if matches!(filter_norm.as_str(), "" | "all" | "screen" | "voice") {
+    let load_snapshots = matches!(filter_norm.as_str(), "" | "all" | "screen");
+    let load_transcripts = matches!(
+        filter_norm.as_str(),
+        "" | "all" | "screen" | "voice" | "call"
+    );
+    if load_snapshots {
         for snap in state.store.list_snapshots(60) {
             if snap.redacted {
                 continue;
@@ -290,6 +295,8 @@ pub fn query_timeline_items(
                 training_eligible: false,
             });
         }
+    }
+    if load_transcripts {
         for tr in state.store.recent_transcripts(60) {
             let speaker_label = tr
                 .speaker_label

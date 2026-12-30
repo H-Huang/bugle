@@ -2085,6 +2085,50 @@ export function validateAndApplySettingsPatch(
 }
 
 /**
+ * Surgically reverts only the settings touched by `diffs` onto `currentSettings` using values
+ * from `prevSettings` (and inverse list ops for string lists), preserving any unrelated user
+ * changes made after the patch was applied.
+ */
+export function revertSettingsPatch(
+  currentSettings: AppSettings,
+  prevSettings: AppSettings,
+  diffs: SettingsPatchDiff[]
+): AppSettings {
+  let working = currentSettings;
+  for (let i = diffs.length - 1; i >= 0; i -= 1) {
+    const diff = diffs[i];
+    const cap = CAPABILITY_BY_ID.get(diff.capabilityId);
+    if (!cap) continue;
+
+    if (
+      (cap.kind === "boolean" || cap.kind === "enum" || cap.kind === "number") &&
+      cap.applySet
+    ) {
+      const prevVal = cap.getValue(prevSettings);
+      if (
+        typeof prevVal === "boolean" ||
+        typeof prevVal === "string" ||
+        typeof prevVal === "number"
+      ) {
+        working = cap.applySet(working, prevVal);
+      }
+      continue;
+    }
+
+    if (
+      cap.kind === "stringList" &&
+      cap.applyListChange &&
+      typeof diff.value === "string" &&
+      diff.value.trim()
+    ) {
+      const inverseOp = diff.op === "add" ? "remove" : "add";
+      working = cap.applyListChange(working, inverseOp, diff.value.trim());
+    }
+  }
+  return working;
+}
+
+/**
  * Builds a compact, secret-free JSON manifest of Bugle's settings, live values,
  * allowed operations, and known unsupported capabilities for grounded LLM reasoning.
  */

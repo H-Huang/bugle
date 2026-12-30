@@ -312,6 +312,10 @@ export const HudCardItem = memo(function HudCardItem({
   const ctxMeta = card.metadata ?? undefined;
   const fastAction = ctxMeta?.fastAction ?? null;
   const [clickingFastAction, setClickingFastAction] = useState(false);
+  const [fastActionError, setFastActionError] = useState<string | null>(null);
+  useEffect(() => {
+    setFastActionError(null);
+  }, [card.id, fastAction?.executed]);
   const autoSendArmedOnly = Boolean(
     (isAskListeningCard || card.source === "live-dictation") &&
       card.status === "streaming" &&
@@ -1187,44 +1191,61 @@ export const HudCardItem = memo(function HudCardItem({
               {fastAction.elapsedMs} ms
             </span>
           </div>
-          {fastAction.kind === "click" && (
-            <button
-              type="button"
-              data-testid="fast-action-click-btn"
-              disabled={clickingFastAction}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={async () => {
-                setClickingFastAction(true);
-                try {
-                  await api.executeFastActionClick({
-                    cardId: card.id,
-                    targetPid: fastAction.targetPid ?? null,
-                    x: fastAction.x,
-                    y: fastAction.y,
-                    button: fastAction.button ?? "left",
-                    clickCount: fastAction.clickCount ?? 1,
-                    label: fastAction.label,
-                  });
-                } catch {
-                  // Backend emits updated error status card on failure; avoid unhandled rejection.
-                } finally {
-                  setClickingFastAction(false);
-                }
-              }}
-              className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition disabled:opacity-50 ${
-                fastAction.executed
-                  ? "border-white/15 bg-white/[0.06] text-slate-200 hover:bg-white/15 hover:text-white"
-                  : "border-emerald-400/45 bg-emerald-500/25 text-emerald-50 hover:bg-emerald-500/40"
-              }`}
-            >
-              {clickingFastAction ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <MousePointerClick className="h-3 w-3" />
-              )}
-              <span>{fastAction.executed ? "Re-click" : "Click Now"}</span>
-            </button>
-          )}
+          {fastAction.kind === "click" &&
+            (fastAction.executed ? (
+              <span
+                data-testid="fast-action-clicked-badge"
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-200"
+              >
+                <Check className="h-3 w-3" />
+                <span>Clicked</span>
+              </span>
+            ) : (
+              <button
+                type="button"
+                data-testid="fast-action-click-btn"
+                disabled={clickingFastAction}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={async () => {
+                  setClickingFastAction(true);
+                  setFastActionError(null);
+                  try {
+                    await api.executeFastActionClick({
+                      cardId: card.id,
+                      targetPid: fastAction.targetPid ?? null,
+                      x: fastAction.x,
+                      y: fastAction.y,
+                      button: fastAction.button ?? "left",
+                      clickCount: fastAction.clickCount ?? 1,
+                      label: fastAction.label,
+                    });
+                  } catch (err) {
+                    setFastActionError(
+                      err instanceof Error ? err.message : String(err)
+                    );
+                  } finally {
+                    setClickingFastAction(false);
+                  }
+                }}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-400/45 bg-emerald-500/25 px-2 py-0.5 text-[10.5px] font-medium text-emerald-50 transition hover:bg-emerald-500/40 disabled:opacity-50"
+              >
+                {clickingFastAction ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <MousePointerClick className="h-3 w-3" />
+                )}
+                <span>Click Now</span>
+              </button>
+            ))}
+        </div>
+      )}
+      {fastAction && fastActionError && !fastAction.executed && (
+        <div
+          data-testid="fast-action-error"
+          role="alert"
+          className="mt-1 rounded-md border border-rose-400/30 bg-rose-500/10 px-2 py-1 text-[10.5px] text-rose-200"
+        >
+          Click failed: {fastActionError}
         </div>
       )}
 

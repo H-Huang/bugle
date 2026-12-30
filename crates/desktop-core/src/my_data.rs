@@ -217,6 +217,8 @@ pub fn filter_timeline_items(
         .filter(|item| match filter_norm.as_str() {
             "" | "all" => true,
             "voice" => matches!(item.kind.as_str(), "dictation" | "ask" | "call" | "transcript"),
+            "ask" => item.kind == "ask",
+            "call" => matches!(item.kind.as_str(), "call" | "transcript"),
             "training" => item.training_eligible,
             "screen" => matches!(item.kind.as_str(), "snapshot" | "transcript"),
             "activity" => item.kind == "contextSwitch",
@@ -316,9 +318,30 @@ mod tests {
         let training_only = filter_timeline_items(parsed.clone(), Some("training"), None, 50);
         assert_eq!(training_only.len(), 2);
 
-        let search_whisper = filter_timeline_items(parsed, Some("all"), Some("WHISPER"), 50);
+        let search_whisper = filter_timeline_items(parsed.clone(), Some("all"), Some("WHISPER"), 50);
         assert_eq!(search_whisper.len(), 1);
         assert_eq!(search_whisper[0].id, "2");
+
+        // Local Data Explorer "ask" and "call" filters must restrict items rather than falling
+        // through to the wildcard `_ => true` branch.
+        let mut with_transcript = parsed;
+        with_transcript.push(MyDataTimelineItem {
+            id: "tr-1".to_string(),
+            timestamp: "2026-12-26T00:04:00Z".to_string(),
+            kind: "transcript".to_string(),
+            app_name: "Transcript · Alice Chen".to_string(),
+            subtitle: Some("SystemAudio".to_string()),
+            text: "Let's ship the release candidate.".to_string(),
+            source: "dashcam-transcript".to_string(),
+            training_eligible: true,
+        });
+        let ask_only = filter_timeline_items(with_transcript.clone(), Some("ask"), None, 50);
+        assert_eq!(ask_only.len(), 1);
+        assert_eq!(ask_only[0].kind, "ask");
+
+        let call_only = filter_timeline_items(with_transcript, Some("call"), None, 50);
+        assert_eq!(call_only.len(), 1);
+        assert_eq!(call_only[0].kind, "transcript");
     }
 
     #[test]

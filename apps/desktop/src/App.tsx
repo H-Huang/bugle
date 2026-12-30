@@ -2655,6 +2655,7 @@ export default function App() {
   const handleDismissCard = useCallback(
     (id: string) => {
       if (id.startsWith("hud-help-")) {
+        settingsAssistantCardsRef.current.delete(id);
         setCards((prev) => prev.filter((c) => c.id !== id));
         return;
       }
@@ -2762,6 +2763,8 @@ export default function App() {
   }, [notify]);
 
   const handleClearCards = useCallback(() => {
+    settingsAssistantCardsRef.current.clear();
+    setCards((prev) => prev.filter((c) => !c.id.startsWith("hud-help-")));
     void api.clearCards("all").catch((err) => {
       notify(`Failed to clear log: ${String(err)}`);
     });
@@ -3311,7 +3314,11 @@ export default function App() {
             );
             const currentSettings = settingsRef.current;
             if (!stored?.prevSettings || !currentSettings) return;
-            const restoreTarget = stored.prevSettings;
+            const restoreTarget = settingsAssistMod.revertSettingsPatch(
+              currentSettings,
+              stored.prevSettings,
+              stored.state.diffs
+            );
             const seq = ++saveSettingsSeqRef.current;
             setSettings(restoreTarget);
             try {

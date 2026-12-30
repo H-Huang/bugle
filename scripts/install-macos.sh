@@ -140,11 +140,17 @@ fi
 DEST_APP="${INSTALL_DIR}/${APP_NAME}"
 
 # Stop any running instance cleanly before replacing the bundle.
+# Match the bundle executable path rather than `pgrep -xq "$running_app"` because the actual
+# process binary name inside `Bugle.app` is `bugle-desktop`.
 for running_app in "Bugle" "Computer HUD"; do
-  if pgrep -xq "$running_app"; then
+  app_exec_pattern="${INSTALL_DIR}/${running_app}\\.app/Contents/MacOS/"
+  if pgrep -fq "$app_exec_pattern"; then
     echo "==> Closing running ${running_app}..."
-    osascript -e "tell application \"${running_app}\" to quit" >/dev/null 2>&1 || true
-    sleep 1
+    osascript -e "tell application \"${INSTALL_DIR}/${running_app}.app\" to quit" >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5; do
+      pgrep -fq "$app_exec_pattern" || break
+      sleep 0.5
+    done
   fi
 done
 

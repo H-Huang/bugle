@@ -28,7 +28,7 @@ else
   node "$ROOT_DIR/scripts/stage-sidecars.mjs" --debug
   pnpm --filter desktop tauri build --debug --bundles app \
     --config src-tauri/tauri.bundle.conf.json \
-    --config "{\"productName\":\"${PRODUCT_NAME}\",\"identifier\":\"${BUNDLE_ID}\"}"
+    --config "{\"productName\":\"${PRODUCT_NAME}\",\"identifier\":\"${BUNDLE_ID}\",\"bundle\":{\"macOS\":{\"bundleName\":\"${PRODUCT_NAME}\"}}}"
   APP_PATH="$ROOT_DIR/target/debug/bundle/macos/${PRODUCT_NAME}.app"
 fi
 

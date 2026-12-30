@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { HudCardItem } from "../cards/HudCardItem";
+import { api } from "../lib/ipc";
 import { formatHotkey } from "../lib/platform";
 import type { HudCard } from "../types";
 
@@ -546,6 +547,95 @@ describe("HudCardItem Ask HUD visibility", () => {
     expect(screen.getByTestId("fast-action-click-btn")).toHaveTextContent(
       "Click Now"
     );
+  });
+
+  it("renders a static Clicked badge on executed fast-action cards and surfaces click errors on dry-run failures", async () => {
+    const { rerender } = render(
+      <HudCardItem
+        card={makeCard({
+          id: "fa-done",
+          source: "fast-action",
+          title: 'Fast Action · Clicked "Submit"',
+          status: "done",
+          markdown: 'Clicked **"Submit"** at `(612, 488)`.',
+          metadata: {
+            appName: "Google Chrome",
+            fastAction: {
+              kind: "click",
+              query: "click Submit",
+              label: "Submit",
+              role: "AXButton",
+              tier: "ax",
+              confidence: 0.96,
+              x: 612,
+              y: 488,
+              targetPid: 1234,
+              appName: "Google Chrome",
+              button: "left",
+              clickCount: 1,
+              executed: true,
+              dryRun: false,
+              elapsedMs: 31,
+            },
+          },
+        })}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId("fast-action-clicked-badge")).toHaveTextContent(
+      "Clicked"
+    );
+    expect(screen.queryByTestId("fast-action-click-btn")).toBeNull();
+
+    const clickSpy = vi
+      .spyOn(api, "executeFastActionClick")
+      .mockRejectedValueOnce(new Error("Target window closed"));
+
+    rerender(
+      <HudCardItem
+        card={makeCard({
+          id: "fa-dry",
+          source: "fast-action",
+          title: 'Fast Action · Click "Submit"?',
+          status: "info",
+          markdown: 'Dry-run preview: matched **"Submit"**.',
+          metadata: {
+            appName: "Google Chrome",
+            fastAction: {
+              kind: "click",
+              query: "find Submit",
+              label: "Submit",
+              role: "AXButton",
+              tier: "ax",
+              confidence: 0.96,
+              x: 612,
+              y: 488,
+              targetPid: 1234,
+              appName: "Google Chrome",
+              button: "left",
+              clickCount: 1,
+              executed: false,
+              dryRun: true,
+              elapsedMs: 31,
+            },
+          },
+        })}
+        onDismiss={vi.fn()}
+        onCopy={vi.fn()}
+        onAction={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId("fast-action-click-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("fast-action-error")).toHaveTextContent(
+        "Target window closed"
+      );
+    });
+    clickSpy.mockRestore();
   });
 
   it("displays the destination hostname and URL tooltip on RunWebhook action buttons", () => {

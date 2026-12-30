@@ -62,7 +62,7 @@ let viteChild = null; // persistent Vite dev server
 let viteReadyPromise = null; // tracks in-flight persistent Vite startup
 let viteHealthTimer = null; // detects when an external/reused Vite dies
 let appChild = null; // currently running desktop binary
-let appStoppingForSwap = false;
+const swappedAppChildren = new WeakSet(); // children stopped intentionally for rebuild swaps
 let buildChild = null; // currently running cargo build
 let currentFixer = null;
 let fixerRunning = false;
@@ -1205,7 +1205,7 @@ function scheduleDebouncedBuild(reason, customDelayMs = REBUILD_DEBOUNCE_MS) {
 async function stopAppGracefully() {
   const child = appChild;
   if (!child) return;
-  appStoppingForSwap = true;
+  swappedAppChildren.add(child);
   clearHealthyTimer();
   appRunning = false;
 
@@ -1215,7 +1215,6 @@ async function stopAppGracefully() {
       if (settled) return;
       settled = true;
       if (appChild === child) appChild = null;
-      appStoppingForSwap = false;
       writeSupervisorPidFile();
       resolve();
     };
@@ -1267,13 +1266,13 @@ async function launchDesktopBinary() {
   });
 
   child.on("close", async (code, signal) => {
-    const wasSwap = appStoppingForSwap;
+    const wasSwap = swappedAppChildren.has(child);
     if (appChild === child) {
       appChild = null;
+      clearHealthyTimer();
+      appRunning = false;
       writeSupervisorPidFile();
     }
-    clearHealthyTimer();
-    appRunning = false;
 
     if (stopping || wasSwap) return;
 

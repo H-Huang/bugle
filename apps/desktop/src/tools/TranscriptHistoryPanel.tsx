@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -159,8 +159,12 @@ export function TranscriptHistoryPanel({
     return () => window.clearTimeout(id);
   }, [query]);
 
+  const sessionsReqIdRef = useRef(0);
+  const detailReqIdRef = useRef(0);
+
   const fetchSessions = useCallback(
     async (search: string) => {
+      const reqId = ++sessionsReqIdRef.current;
       setLoadingList(true);
       setErrorMsg(null);
       try {
@@ -168,15 +172,19 @@ export function TranscriptHistoryPanel({
           limit: 100,
           query: search || null,
         });
+        if (sessionsReqIdRef.current !== reqId) return;
         const items = Array.isArray(list) ? list : [];
         setSessions(items);
         if (!search) {
           onCountChange?.(items.length);
         }
       } catch (err) {
+        if (sessionsReqIdRef.current !== reqId) return;
         setErrorMsg(`Failed to load history: ${String(err)}`);
       } finally {
-        setLoadingList(false);
+        if (sessionsReqIdRef.current === reqId) {
+          setLoadingList(false);
+        }
       }
     },
     [onCountChange]
@@ -186,40 +194,46 @@ export function TranscriptHistoryPanel({
     void fetchSessions(debouncedQuery);
   }, [debouncedQuery, sessionVersion, fetchSessions]);
 
-  const loadDetail = useCallback(async (sessionId: string) => {
+  const loadDetail = useCallback((sessionId: string) => {
     setSelectedId(sessionId);
-    setLoadingDetail(true);
     setEditingTitle(false);
     setConfirmDeleteId(null);
     setErrorMsg(null);
-    try {
-      const result = await api.getTranscriptSession(sessionId);
-      setDetail(result ?? null);
-    } catch (err) {
-      setErrorMsg(`Failed to load session: ${String(err)}`);
-      setDetail(null);
-    } finally {
-      setLoadingDetail(false);
-    }
   }, []);
 
-  // Keep open detail refreshed when sessionVersion increments
+  // Single source of truth for loading and refreshing the selected session detail,
+  // guarded by both a monotonic request ID and effect cancellation.
   useEffect(() => {
-    if (!selectedId) return;
+    if (!selectedId) {
+      detailReqIdRef.current += 1;
+      setLoadingDetail(false);
+      return;
+    }
+    const reqId = ++detailReqIdRef.current;
     let cancelled = false;
+    setLoadingDetail(true);
+    setErrorMsg(null);
     api
       .getTranscriptSession(selectedId)
       .then((res) => {
-        if (!cancelled) {
-          if (res) {
-            setDetail(res);
-          } else {
-            setSelectedId(null);
-            setDetail(null);
-          }
+        if (cancelled || detailReqIdRef.current !== reqId) return;
+        if (res) {
+          setDetail(res);
+        } else {
+          setSelectedId(null);
+          setDetail(null);
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (cancelled || detailReqIdRef.current !== reqId) return;
+        setErrorMsg(`Failed to load session: ${String(err)}`);
+        setDetail(null);
+      })
+      .finally(() => {
+        if (!cancelled && detailReqIdRef.current === reqId) {
+          setLoadingDetail(false);
+        }
+      });
     return () => {
       cancelled = true;
     };
