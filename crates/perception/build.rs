@@ -8,7 +8,7 @@ fn main() {
             .flag("-O3")
             .flag("-fobjc-arc")
             .flag("-Wno-deprecated-declarations")
-            .compile("computer_hud_macos_native");
+            .compile("bugle_macos_native");
 
         println!("cargo:rustc-link-lib=framework=Accelerate");
         println!("cargo:rustc-link-lib=framework=AppKit");

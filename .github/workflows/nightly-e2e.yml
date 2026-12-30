@@ -46,7 +46,7 @@ jobs:
       - name: Multi-Voice Real-Audio Voice-Submit E2E (Live Whisper + Smart Turn)
         run: cargo test -p hud-devtools --test voice_submit_real_audio_e2e multi_voice_real_audio_submit_live_models -- --ignored --nocapture
       - name: Record Mode Live Whisper & Silero E2E
-        run: cargo test -p computer-hud-desktop --lib record_e2e_live_whisper_full_suite -- --ignored --nocapture
+        run: cargo test -p bugle-desktop --lib record_e2e_live_whisper_full_suite -- --ignored --nocapture
 
   nightly-packaging:
     name: Nightly Full-Bundle & Sidecar Smoke (${{ matrix.label }})

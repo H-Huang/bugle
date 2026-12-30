@@ -1,5 +1,5 @@
 [package]
-name = "computer-hud-desktop"
+name = "bugle-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,13 +10,13 @@ homepage.workspace = true
 readme.workspace = true
 
 [lib]
-name = "computer_hud_desktop_lib"
+name = "bugle_desktop_lib"
 # Desktop-only app: avoid archiving unused ~600 MB staticlib (.a) and cdylib (.dylib)
 # on every `tauri dev` and `cargo test` rebuild.
 crate-type = ["rlib"]
 
 [[bin]]
-name = "computer-hud-desktop"
+name = "bugle-desktop"
 path = "src/main.rs"
 test = false
 

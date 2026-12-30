@@ -9,7 +9,7 @@
 //!   or `Cmd+Z` (Undo) right after unsubmitted dictation typed text into the same app, indicating a
 //!   mishear, bad punctuation, or unintended wake.
 //!
-//! Synthetic keystrokes injected by Computer HUD itself are filtered out natively in `perception`
+//! Synthetic keystrokes injected by Bugle itself are filtered out natively in `perception`
 //! (`kCGEventSourceUserData`) before ever reaching this tracker.
 
 /// Maximum delay (ms) after an unsubmitted utterance ends during which Backspace / word-delete

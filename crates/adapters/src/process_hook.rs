@@ -93,6 +93,7 @@ impl ProcessExecConfig {
 /// Async JSON-over-stdio hook invocation (used by `discover`, `dispatch`, `submit`).
 /// Sensitive host environment variables stripped before spawning third-party adapter hooks.
 const HOST_SECRET_ENV_VARS: &[&str] = &[
+    "BUGLE_MCP_TOKEN",
     "COMPUTER_HUD_MCP_TOKEN",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",

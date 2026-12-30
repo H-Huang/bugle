@@ -885,7 +885,7 @@ mod tests {
         let sandbox = std::env::temp_dir().join("bugle-cold-first-run");
         let sandbox_str = sandbox.to_string_lossy().into_owned();
         let debug_exe = PathBuf::from(
-            "/Users/dev/repo/target/debug/bundle/macos/Bugle Debug.app/Contents/MacOS/computer-hud-desktop",
+            "/Users/dev/repo/target/debug/bundle/macos/Bugle Debug.app/Contents/MacOS/bugle-desktop",
         );
         assert_eq!(
             resolve_debug_sandbox_home(&debug_exe, &format!("{sandbox_str}\n")),
@@ -894,10 +894,10 @@ mod tests {
 
         // Must ignore release bundle and unbundled `pnpm dev` binary.
         let release_exe = PathBuf::from(
-            "/Applications/Bugle.app/Contents/MacOS/computer-hud-desktop",
+            "/Applications/Bugle.app/Contents/MacOS/bugle-desktop",
         );
         assert_eq!(resolve_debug_sandbox_home(&release_exe, &sandbox_str), None);
-        let dev_exe = PathBuf::from("/Users/dev/repo/target/debug/computer-hud-desktop");
+        let dev_exe = PathBuf::from("/Users/dev/repo/target/debug/bugle-desktop");
         assert_eq!(resolve_debug_sandbox_home(&dev_exe, &sandbox_str), None);
 
         // Reject empty or relative marker contents.

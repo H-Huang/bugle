@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    computer_hud_desktop_lib::run();
+    bugle_desktop_lib::run();
 }

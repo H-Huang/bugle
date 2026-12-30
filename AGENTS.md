@@ -20,7 +20,7 @@
   - `./scripts/cargo-fast.sh core` (or `pnpm test:core` / `CARGO_TARGET_DIR=target-core cargo t-core`) — tests `crates/dictation-core` (`LiveDictationEngine`, `process_mic_pcm`, `turn_detector`, `diarization`, `record`).
   - `./scripts/cargo-fast.sh light` — runs `dictation-core` + `shared-types` + `hud-sdk` unit tests in isolated `target-core`.
 - **Fast desktop unit tests & lint (`--features dev-dylib` — links a ~7 MB binary against prebuilt `libhud_dev_dylib.dylib` instead of a ~54 MB static binary, and shares `pnpm dev`'s feature graph):**
-  - `./scripts/cargo-fast.sh desktop` (or `pnpm test:desktop` / `cargo t-fast`) — runs `computer-hud-desktop --features dev-dylib --lib`. Filter during inner-loop edits: `./scripts/cargo-fast.sh desktop -- <test_name>`.
+  - `./scripts/cargo-fast.sh desktop` (or `pnpm test:desktop` / `cargo t-fast`) — runs `bugle-desktop --features dev-dylib --lib`. Filter during inner-loop edits: `./scripts/cargo-fast.sh desktop -- <test_name>`.
   - `./scripts/cargo-fast.sh desktop-clippy` (`cargo cl-fast`) / `./scripts/cargo-fast.sh desktop-check` (`cargo chk-fast`) — clippy/check using the same `--features dev-dylib` cache. Avoid chaining `cargo clippy && cargo test` on every inner-loop edit (it compiles the 16k-line desktop crate twice); iterate with `desktop -- <filter>` and run `desktop-clippy` once before finishing.
 - **Inner-loop single-crate tests (fastest — 0.1–2 s warm, skips unrelated crates & empty doc-tests):**
   - `./scripts/cargo-fast.sh test -p <crate> --lib` (e.g. `perception`, `context-engine`, `adapters`)
@@ -39,7 +39,7 @@
   - **Pre-commit full check:** `cargo cl-all` (`clippy --workspace --all-targets -- -D warnings`)
   - `cargo clippy` is already a superset of `cargo check`, and `cargo test` / `cargo t` / `cargo t-fast` already compiles; do not run `cargo check` redundantly right before them.
 - **Live `pnpm dev` auto-reloads changes automatically:**
-  - During development the user typically keeps `pnpm dev` (`tauri dev` + Vite) running in the background. It automatically hot-reloads frontend edits and rebuilds/relaunches `target/debug/computer-hud-desktop` on Rust edits — do **not** tell the user to manually rebuild or restart Bugle unless you verified `pnpm dev` isn't running or they are testing a packaged `.app` bundle.
+  - During development the user typically keeps `pnpm dev` (`tauri dev` + Vite) running in the background. It automatically hot-reloads frontend edits and rebuilds/relaunches `target/debug/bugle-desktop` on Rust edits — do **not** tell the user to manually rebuild or restart Bugle unless you verified `pnpm dev` isn't running or they are testing a packaged `.app` bundle.
 - **Avoiding `.cargo-lock` stalls while `pnpm dev` or concurrent agents are building:**
   - Prefer `./scripts/cargo-fast.sh ...` — it runs pure-Rust crates (`core` / `light`) in tiny `target-core` (~45 MB), and for heavy desktop builds probes `target-check/debug/.cargo-lock` first, seamlessly falling back to `target/` if `target-check` is locked while `target/` is idle (zero extra 30 GB target dirs).
   - Or explicitly pass `CARGO_TARGET_DIR=target-core` for `dictation-core` / `shared-types` / `hud-sdk` and `CARGO_TARGET_DIR=target-check` when you want manual control.
@@ -102,6 +102,14 @@ Use these canonical names when referencing or modifying hands-free submission fe
 | **Switch-to-Submit** *(Accelerate on context switch / "Fire & Walk Away")* | `stt.autoSubmitAccelerateOnSwitch` | Transition handler (`LiveContextTransition::SwitchContext` + `SWITCH_GESTURE_GRACE_MS`): `apps/desktop/src-tauri/src/dictation.rs`<br>Orca targeted pane submit (`send_enter_to_orca_pane`, `recent_handles` cache, `--worktree` fallback): `crates/adapters/src/orca.rs`, `crates/adapters/src/lib.rs`<br>Cross-app background submit (`CGEventPostToPid`): `crates/perception/src/platform_window.rs`, `crates/perception/native/macos_native.m`<br>Click/focus polling & cache invalidation: `apps/desktop/src-tauri/src/background.rs` |
 | **Smart Auto-Send** *(Ask HUD)* | `stt.askAutoSendEnabled`, `stt.autoSubmitAccelerateOnSwitch` | `apps/desktop/src-tauri/src/dictation.rs` (Ask countdown + switch acceleration) |
 | **Focus-Armed Always-On Voice Type** | `stt.alwaysOnVoiceType`, `stt.alwaysOnVoiceScope`, `stt.alwaysOnIdleStandbySecs` | `apps/desktop/src-tauri/src/always_on_voice.rs` |
+
+## Adding New Features & Settings (Conversational Settings Registry)
+
+Whenever you add a new user-facing feature or `AppSettings` field, keep the main Ask HUD conversational settings assistant automatically in sync:
+
+- **Search & Deep-Link Index:** Add a card entry in `apps/desktop/src/settings/settingsIndex.ts` (`SETTINGS_SEARCH_INDEX`) — `getAllSettingsCapabilities()` automatically makes every index entry discoverable, explainable, and deep-linkable in Ask HUD chat.
+- **Chat-Editable Capability (or Explicit Exclusion):** Add a typed descriptor (with `settingsPath`, plain-English `symptoms`, and `risk` tier) to `SETTINGS_CAPABILITIES` in `apps/desktop/src/lib/settingsAssistant.ts` so users can update it via chat with preview & 1-click Undo — or add internal/runtime/sensitive paths to `NON_CHAT_SETTINGS_PATHS`.
+- **Enforced by CI:** `ipc_contract_tests::app_settings_fields_are_accounted_for_in_settings_assistant_registry` fails automatically if any serialized `AppSettings` field is left unregistered, and `settingsAssistant.test.ts` guards `SETTINGS_SEARCH_INDEX` deep-link integrity.
 
 ## Cold First-Run Onboarding Testing (macOS Debug Sandbox)
 

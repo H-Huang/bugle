@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lock-safe, hash-aware Cargo target pruner for Computer HUD.
+# Lock-safe, hash-aware Cargo target pruner for Bugle.
 #
 # Why workspace/incremental-focused hash pruning instead of `find -mtime +0 -delete`?
 #   - Naive `mtime > 24h` deletion wipes warm, still-active third-party `.rlib`s
@@ -54,6 +54,8 @@ WORKSPACE_STEMS = {
     "hud_devtools",
     "hud_mcp_installer",
     "hud_dev_dylib",
+    "bugle_desktop",
+    "bugle_desktop_lib",
     "computer_hud_desktop",
     "computer_hud_desktop_lib",
     "live_dictation_e2e",

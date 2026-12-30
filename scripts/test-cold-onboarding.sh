@@ -40,6 +40,7 @@ for arg in "$@"; do
 done
 
 echo "==> Stopping any running Bugle Debug.app..."
+pkill -f "Bugle Debug.app/Contents/MacOS/bugle-desktop" 2>/dev/null || true
 pkill -f "Bugle Debug.app/Contents/MacOS/computer-hud-desktop" 2>/dev/null || true
 pkill -f "Computer HUD Debug.app/Contents/MacOS/computer-hud-desktop" 2>/dev/null || true
 

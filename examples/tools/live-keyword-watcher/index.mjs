@@ -1,8 +1,8 @@
-import { ComputerHudToolClient } from "../sdk/computer-hud-sdk.mjs";
+import { BugleToolClient } from "../sdk/bugle-sdk.mjs";
 
 const WATCH_TERMS = /\b(pricing|sla|deadline|budget|security|compliance)\b/i;
 
-const hud = new ComputerHudToolClient();
+const hud = new BugleToolClient();
 const ws = hud.connectEvents();
 
 // Acquire a ref-counted live system-audio transcription lease.

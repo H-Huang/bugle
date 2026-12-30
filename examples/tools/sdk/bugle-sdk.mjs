@@ -1,17 +1,23 @@
 /**
- * Zero-dependency JavaScript SDK for Computer HUD Tier 2 process & external tools.
+ * Zero-dependency JavaScript SDK for Bugle Tier 2 process & external tools.
  *
- * Talks to Computer HUD's local `agent-bus` over 127.0.0.1 HTTP + WebSocket using
+ * Talks to Bugle's local `agent-bus` over 127.0.0.1 HTTP + WebSocket using
  * per-tool scoped bearer tokens injected via:
- *   - COMPUTER_HUD_BUS_URL   (e.g. http://127.0.0.1:38421)
- *   - COMPUTER_HUD_TOOL_TOKEN
- *   - COMPUTER_HUD_TOOL_ID
+ *   - BUGLE_BUS_URL   (or legacy COMPUTER_HUD_BUS_URL; e.g. http://127.0.0.1:38421)
+ *   - BUGLE_TOOL_TOKEN (or legacy COMPUTER_HUD_TOOL_TOKEN)
+ *   - BUGLE_TOOL_ID    (or legacy COMPUTER_HUD_TOOL_ID)
  */
-export class ComputerHudToolClient {
+export class BugleToolClient {
   constructor({
-    busUrl = process.env.COMPUTER_HUD_BUS_URL || "http://127.0.0.1:38421",
-    token = process.env.COMPUTER_HUD_TOOL_TOKEN || "",
-    toolId = process.env.COMPUTER_HUD_TOOL_ID || "external.tool",
+    busUrl = process.env.BUGLE_BUS_URL ||
+      process.env.COMPUTER_HUD_BUS_URL ||
+      "http://127.0.0.1:38421",
+    token = process.env.BUGLE_TOOL_TOKEN ||
+      process.env.COMPUTER_HUD_TOOL_TOKEN ||
+      "",
+    toolId = process.env.BUGLE_TOOL_ID ||
+      process.env.COMPUTER_HUD_TOOL_ID ||
+      "external.tool",
   } = {}) {
     this.busUrl = busUrl.replace(/\/+$/, "");
     this.token = token;
@@ -159,3 +165,5 @@ export class ComputerHudToolClient {
     return this._request("DELETE", `/api/v1/cards/${encodeURIComponent(id)}`);
   }
 }
+
+export { BugleToolClient as ComputerHudToolClient };

@@ -1130,7 +1130,7 @@ pub struct DevRecorderConfig {
     /// Enable always-on rolling 5-minute RAM audio ring, FIFO unflagged clip pool,
     /// and searchable daily JSONL timeline for dogfooding & agent investigation.
     /// Defaults to `true` in debug/dev builds (`pnpm dev`) and `false` in release builds.
-    /// Can also be forced via `COMPUTER_HUD_DEV_RECORDER=1` or `=0`.
+    /// Can also be forced via `BUGLE_DEV_RECORDER=1` (or legacy `COMPUTER_HUD_DEV_RECORDER=1`) / `=0`.
     #[serde(default = "default_dev_recorder_enabled")]
     pub enabled: bool,
     /// Rolling retention window (minutes) for unflagged FIFO utterance clips (default: 30).

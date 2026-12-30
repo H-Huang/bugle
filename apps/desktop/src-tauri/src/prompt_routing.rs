@@ -1804,7 +1804,7 @@ pub(crate) fn format_local_observed_screen_prefix(combined_text: &str) -> String
 }
 
 /// Places stable context blocks ahead of the dynamic `[User Request]` for local GGUF
-/// inference so `computer-hud-llm`'s hybrid KV/DeltaNet prefix cache can reuse the entire
+/// inference so `bugle-llm`'s hybrid KV/DeltaNet prefix cache can reuse the entire
 /// observed screen/memory prefix across follow-up questions on the same screen.
 pub(crate) fn assemble_local_context_first_user(
     prompt_text: &str,

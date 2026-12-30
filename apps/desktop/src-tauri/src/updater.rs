@@ -211,11 +211,14 @@ pub fn is_version_downgrade(current: &str, target: &str) -> bool {
 }
 
 /// Reads the configured Tauri updater Ed25519 minisign public key from `tauri.conf.json`
-/// (`plugins.updater.pubkey`). In debug builds only, `COMPUTER_HUD_UPDATER_PUBKEY` may override
-/// it for local testing; release binaries strictly trust only the compiled-in public key.
+/// (`plugins.updater.pubkey`). In debug builds only, `BUGLE_UPDATER_PUBKEY` (or legacy
+/// `COMPUTER_HUD_UPDATER_PUBKEY`) may override it for local testing; release binaries strictly
+/// trust only the compiled-in public key.
 pub fn configured_updater_pubkey(app: &AppHandle) -> Option<String> {
     #[cfg(debug_assertions)]
-    if let Ok(env_key) = std::env::var("COMPUTER_HUD_UPDATER_PUBKEY") {
+    if let Ok(env_key) = std::env::var("BUGLE_UPDATER_PUBKEY")
+        .or_else(|_| std::env::var("COMPUTER_HUD_UPDATER_PUBKEY"))
+    {
         let trimmed = env_key.trim();
         if is_valid_pubkey_shape(trimmed) {
             return Some(trimmed.to_string());

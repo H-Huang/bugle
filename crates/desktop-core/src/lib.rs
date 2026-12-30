@@ -1,4 +1,4 @@
-//! Pure-Rust, zero-Tauri logic shared by `computer-hud-desktop`.
+//! Pure-Rust, zero-Tauri logic shared by `bugle-desktop`.
 //!
 //! Keeping non-GUI state machines, migrations, parsers, and formatting/routing helpers in this
 //! lightweight crate lets unit tests build and run in ~1-2s in `target-core` without Tauri,

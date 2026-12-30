@@ -604,6 +604,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "bugle-desktop"
+version = "0.1.0"
+dependencies = [
+ "adapters",
+ "agent-bus",
+ "anyhow",
+ "call-core",
+ "chrono",
+ "context-engine",
+ "desktop-core",
+ "dictation-core",
+ "dirs 6.0.0",
+ "embedded-llm",
+ "hud-dev-dylib",
+ "hud-devtools",
+ "hud-mcp-installer",
+ "hud-sdk",
+ "parking_lot",
+ "perception",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "shared-types",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-clipboard-manager",
+ "tauri-plugin-global-shortcut",
+ "tauri-plugin-opener",
+ "tauri-plugin-updater",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "bugle-mcp"
 version = "0.1.0"
 dependencies = [
@@ -861,42 +897,6 @@ checksum = "4975c25ba6a0c525b83d1595ce81a38c8fdfe494c9d54a16d4b5509c57f8dc22"
 dependencies = [
  "bytes",
  "memchr",
-]
-
-[[package]]
-name = "computer-hud-desktop"
-version = "0.1.0"
-dependencies = [
- "adapters",
- "agent-bus",
- "anyhow",
- "call-core",
- "chrono",
- "context-engine",
- "desktop-core",
- "dictation-core",
- "dirs 6.0.0",
- "embedded-llm",
- "hud-dev-dylib",
- "hud-devtools",
- "hud-mcp-installer",
- "hud-sdk",
- "parking_lot",
- "perception",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "shared-types",
- "tauri",
- "tauri-build",
- "tauri-plugin-clipboard-manager",
- "tauri-plugin-global-shortcut",
- "tauri-plugin-opener",
- "tauri-plugin-updater",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]

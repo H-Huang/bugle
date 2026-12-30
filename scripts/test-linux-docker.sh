@@ -11,7 +11,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE_NAME="computer-hud-linux-test:ubuntu24.04"
+IMAGE_NAME="bugle-linux-test:ubuntu24.04"
 DOCKERFILE="${REPO_ROOT}/docker/linux-test.Dockerfile"
 CARGO_VOL="hud-linux-cargo"
 TARGET_VOL="hud-linux-target"

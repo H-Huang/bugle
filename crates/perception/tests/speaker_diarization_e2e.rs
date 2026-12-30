@@ -38,6 +38,7 @@ fn fixtures_dirs() -> Vec<PathBuf> {
         .join("tests")
         .join("fixtures")];
     if let Some(cache) = dirs::cache_dir() {
+        dirs.push(cache.join("bugle").join("test-fixtures"));
         dirs.push(cache.join("computer-hud").join("test-fixtures"));
     }
     dirs
@@ -46,7 +47,7 @@ fn fixtures_dirs() -> Vec<PathBuf> {
 fn cache_fixtures_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join("computer-hud")
+        .join("bugle")
         .join("test-fixtures")
 }
 

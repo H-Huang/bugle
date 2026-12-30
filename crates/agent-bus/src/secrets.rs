@@ -316,7 +316,7 @@ pub fn load_or_create_mcp_token() -> Result<(String, PathBuf)> {
 }
 
 /// Generates a fresh 256-bit MCP bearer token and atomically replaces the on-disk
-/// `mcp-token` file with `0o600` permissions. Connected `computer-hud-mcp` stdio bridges
+/// `mcp-token` file with `0o600` permissions. Connected `bugle-mcp` stdio bridges
 /// automatically reload the file on the next 401 response without restarting.
 pub fn rotate_mcp_token() -> Result<(String, PathBuf)> {
     let token_path = mcp_token_path()?;

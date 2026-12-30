@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from .dataset import collect_samples, default_computer_hud_dir, summarize_samples
+from .dataset import collect_samples, default_bugle_dir, summarize_samples
 from .evaluate import run_evaluation
 from .export_ggml import export_merged_ggml
 from .resources import (
@@ -243,7 +243,7 @@ def run_background_cycle(
 ) -> dict:
     """Runs one safe, non-disruptive background training + eval + atomic GGML export cycle."""
     work = work_dir or default_work_dir()
-    hud = hud_dir or default_computer_hud_dir()
+    hud = hud_dir or default_bugle_dir()
     pol = policy or BackgroundPolicy()
     now_iso = datetime.now(timezone.utc).isoformat()
 

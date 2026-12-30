@@ -1,8 +1,8 @@
 //! Embedded, zero-dependency, Apple Metal GPU-accelerated local open-source LLM engine.
 //!
 //! Manages quantized GGUF open-weight models (`Qwen3.5`, Apache-2.0) and runs inference inside
-//! an isolated `llama.cpp` child worker (`computer-hud-llm`) over newline-delimited JSON stdio:
-//! - Zero `ggml` linker conflict with `whisper-rs` inside `computer-hud-desktop`.
+//! an isolated `llama.cpp` child worker (`bugle-llm`) over newline-delimited JSON stdio:
+//! - Zero `ggml` linker conflict with `whisper-rs` inside `bugle-desktop`.
 //! - Guaranteed **0 MB** idle unified GPU/RAM when the worker is evicted or shut down.
 //! - Single-file GGUF downloads (tokenizer is embedded inside the `.gguf`).
 
@@ -188,10 +188,10 @@ impl WorkerProcess {
             let n = self
                 .stdout
                 .read_line(&mut line)
-                .context("failed reading event from computer-hud-llm worker")?;
+                .context("failed reading event from bugle-llm worker")?;
             if n == 0 {
                 return Err(anyhow!(
-                    "computer-hud-llm worker exited unexpectedly (EOF on stdout)"
+                    "bugle-llm worker exited unexpectedly (EOF on stdout)"
                 ));
             }
             let trimmed = line.trim();
@@ -199,7 +199,7 @@ impl WorkerProcess {
                 continue;
             }
             return serde_json::from_str::<WorkerEvent>(trimmed).with_context(|| {
-                format!("malformed JSON from computer-hud-llm worker: {trimmed}")
+                format!("malformed JSON from bugle-llm worker: {trimmed}")
             });
         }
     }
@@ -460,6 +460,12 @@ fn clear_worker_meta() {
     *worker_meta().lock() = None;
 }
 
+/// Returns `true` while any foreground or background completion is actively running on the
+/// isolated `bugle-llm` Metal worker.
+pub fn is_embedded_llm_generating() -> bool {
+    ACTIVE_GENERATIONS.load(Ordering::Acquire) > 0
+}
+
 /// Non-blocking snapshot of the isolated `bugle-llm` worker status (safe to call while generating).
 pub fn embedded_llm_worker_status() -> EmbeddedLlmWorkerStatus {
     // Opportunistically refresh if the worker mutex is free and child already exited.
@@ -496,7 +502,7 @@ pub fn embedded_llm_worker_status() -> EmbeddedLlmWorkerStatus {
     }
 }
 
-/// Shuts down the isolated `computer-hud-llm` worker process to reclaim 100% of GPU/RAM
+/// Shuts down the isolated `bugle-llm` worker process to reclaim 100% of GPU/RAM
 /// (call on app shutdown).
 pub fn clear_embedded_llm_cache() {
     let mut slot = worker_slot().lock();
@@ -506,7 +512,7 @@ pub fn clear_embedded_llm_cache() {
     clear_worker_meta();
 }
 
-/// Terminates the isolated `computer-hud-llm` worker if it has been idle for at least
+/// Terminates the isolated `bugle-llm` worker if it has been idle for at least
 /// `idle_after`, returning **100%** of unified GPU/RAM back to the OS (0 MB idle).
 /// Uses `try_lock()` so it never blocks or interrupts an active generation.
 pub fn evict_idle_embedded_llm_model(idle_after: Duration) -> bool {
@@ -618,11 +624,11 @@ fn spawn_worker_process() -> Result<WorkerProcess> {
     let stdin = child
         .stdin
         .take()
-        .ok_or_else(|| anyhow!("failed to open stdin pipe to computer-hud-llm"))?;
+        .ok_or_else(|| anyhow!("failed to open stdin pipe to bugle-llm"))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| anyhow!("failed to open stdout pipe from computer-hud-llm"))?;
+        .ok_or_else(|| anyhow!("failed to open stdout pipe from bugle-llm"))?;
 
     let mut worker = WorkerProcess {
         child,
@@ -647,7 +653,7 @@ fn spawn_worker_process() -> Result<WorkerProcess> {
         other => {
             worker.shutdown();
             Err(anyhow!(
-                "unexpected initial handshake from computer-hud-llm: {other:?}"
+                "unexpected initial handshake from bugle-llm: {other:?}"
             ))
         }
     }
@@ -667,7 +673,7 @@ fn ensure_worker_loaded<'a>(
 
     let worker = slot
         .as_mut()
-        .ok_or_else(|| anyhow!("failed to initialize computer-hud-llm worker"))?;
+        .ok_or_else(|| anyhow!("failed to initialize bugle-llm worker"))?;
 
     if worker.loaded_model_id.as_deref() != Some(spec.id) {
         if !is_spec_downloaded(spec) {
@@ -685,7 +691,7 @@ fn ensure_worker_loaded<'a>(
             if let Some(broken) = slot.take() {
                 broken.shutdown();
             }
-            return Err(err).context("failed sending load command to computer-hud-llm");
+            return Err(err).context("failed sending load command to bugle-llm");
         }
 
         match worker.read_event() {
@@ -701,14 +707,14 @@ fn ensure_worker_loaded<'a>(
                 );
             }
             Ok(WorkerEvent::Error { message, .. }) => {
-                return Err(anyhow!("computer-hud-llm load error: {message}"));
+                return Err(anyhow!("bugle-llm load error: {message}"));
             }
             Ok(other) => {
                 if let Some(broken) = slot.take() {
                     broken.shutdown();
                 }
                 return Err(anyhow!(
-                    "unexpected response from computer-hud-llm during load: {other:?}"
+                    "unexpected response from bugle-llm during load: {other:?}"
                 ));
             }
             Err(err) => {
@@ -722,7 +728,7 @@ fn ensure_worker_loaded<'a>(
 
     let worker = slot
         .as_mut()
-        .ok_or_else(|| anyhow!("computer-hud-llm worker disappeared after load"))?;
+        .ok_or_else(|| anyhow!("bugle-llm worker disappeared after load"))?;
     worker.last_used = Instant::now();
     Ok(worker)
 }
@@ -1075,7 +1081,7 @@ pub async fn speculative_prefill_embedded_prefix(
             if let Some(broken) = slot.take() {
                 broken.shutdown();
             }
-            return Err(err).context("failed sending prefill command to computer-hud-llm");
+            return Err(err).context("failed sending prefill command to bugle-llm");
         }
 
         loop {
@@ -1108,7 +1114,7 @@ pub async fn speculative_prefill_embedded_prefix(
                     if id.is_none() || id == Some(req_id) =>
                 {
                     worker.last_used = Instant::now();
-                    return Err(anyhow!("computer-hud-llm prefill error: {message}"));
+                    return Err(anyhow!("bugle-llm prefill error: {message}"));
                 }
                 Ok(WorkerEvent::Loaded { .. })
                 | Ok(WorkerEvent::Unloaded)
@@ -1130,7 +1136,7 @@ pub async fn speculative_prefill_embedded_prefix(
     .map_err(|e| anyhow!("embedded-llm speculative prefill task panicked: {e}"))?
 }
 
-/// Preloads a downloaded built-in model inside the isolated `computer-hud-llm` worker.
+/// Preloads a downloaded built-in model inside the isolated `bugle-llm` worker.
 pub async fn prewarm_embedded_llm_model(model_id: &str) -> Result<()> {
     let resolved = resolve_downloaded_model_id(model_id).ok_or_else(|| {
         anyhow!(
@@ -1159,7 +1165,7 @@ fn send_cancel_if_active(req_id: u64) {
     }
 }
 
-/// Runs a streaming local inference pass on the bundled GGUF model via `computer-hud-llm`.
+/// Runs a streaming local inference pass on the bundled GGUF model via `bugle-llm`.
 ///
 /// `cancel_flag` can be flipped to `true` from any task to immediately abort generation
 /// (e.g. when the user switches windows or asks a new question).
@@ -1245,7 +1251,7 @@ where
             if let Some(broken) = slot.take() {
                 broken.shutdown();
             }
-            return Err(err).context("failed sending generate command to computer-hud-llm");
+            return Err(err).context("failed sending generate command to bugle-llm");
         }
 
         let mut assembled = String::new();
@@ -1289,7 +1295,7 @@ where
                 }
                 Ok(WorkerEvent::Error { id, message }) if id.is_none() || id == Some(req_id) => {
                     worker.last_used = Instant::now();
-                    return Err(anyhow!("computer-hud-llm generation error: {message}"));
+                    return Err(anyhow!("bugle-llm generation error: {message}"));
                 }
                 Ok(WorkerEvent::Loaded { .. })
                 | Ok(WorkerEvent::Unloaded)
@@ -1525,9 +1531,9 @@ mod tests {
 
     /// Opt-in real-hardware Metal/CPU GGUF smoke test.
     /// Run explicitly via `cargo test -p embedded-llm --lib -- --ignored --nocapture`
-    /// once any catalog model has been downloaded and `computer-hud-llm` is built.
+    /// once any catalog model has been downloaded and `bugle-llm` is built.
     #[tokio::test]
-    #[ignore = "requires a downloaded local GGUF model and built computer-hud-llm worker"]
+    #[ignore = "requires a downloaded local GGUF model and built bugle-llm worker"]
     async fn metal_gguf_two_turn_streaming_and_cancellation_smoke() {
         let model_id = resolve_downloaded_model_id(DEFAULT_EMBEDDED_LLM_ID)
             .expect("download at least one embedded-llm model before running smoke test");
@@ -1587,7 +1593,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a downloaded local GGUF model and built computer-hud-llm worker"]
+    #[ignore = "requires a downloaded local GGUF model and built bugle-llm worker"]
     async fn metal_gguf_speculative_prefill_and_live_handoff_smoke() {
         let model_id = resolve_downloaded_model_id(DEFAULT_EMBEDDED_LLM_ID)
             .expect("download at least one embedded-llm model before running smoke test");

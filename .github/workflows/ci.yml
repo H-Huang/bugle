@@ -149,7 +149,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install --filter @computer-hud/docs --frozen-lockfile
+      - run: pnpm install --filter @bugle/docs --frozen-lockfile
       - run: pnpm guide:check
       - run: pnpm guide:build
 

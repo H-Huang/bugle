@@ -36,7 +36,7 @@ class VoiceSample:
         return asdict(self)
 
 
-def default_computer_hud_dir() -> Path:
+def default_bugle_dir() -> Path:
     system = platform.system()
     if system == "Darwin":
         base = Path.home() / "Library" / "Application Support"
@@ -51,6 +51,9 @@ def default_computer_hud_dir() -> Path:
     if not primary.exists() and legacy.exists():
         return legacy
     return primary
+
+
+default_computer_hud_dir = default_bugle_dir
 
 
 def load_audio_16k_mono(path: str | Path) -> tuple[np.ndarray, int]:
@@ -515,7 +518,7 @@ def collect_samples(
     deduplicate: bool = True,
 ) -> list[VoiceSample]:
     """Collects deduplicated, hygiene-checked training samples across local sources."""
-    root = hud_dir or default_computer_hud_dir()
+    root = hud_dir or default_bugle_dir()
     collected: list[VoiceSample] = []
     collected.extend(
         load_voice_dataset_manifest(

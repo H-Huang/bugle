@@ -1,4 +1,4 @@
-# Cached Ubuntu 24.04 Linux build & headless X11/D-Bus/AT-SPI2 test image for Computer HUD.
+# Cached Ubuntu 24.04 Linux build & headless X11/D-Bus/AT-SPI2 test image for Bugle.
 # Matches GitHub Actions `ubuntu-latest` (`rust-linux` job in `.github/workflows/ci.yml`).
 FROM ubuntu:24.04
 

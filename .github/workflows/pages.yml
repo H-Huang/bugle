@@ -40,10 +40,10 @@ jobs:
           cache: pnpm
 
       - name: Install docs dependencies
-        run: pnpm install --filter @computer-hud/docs --frozen-lockfile
+        run: pnpm install --filter @bugle/docs --frozen-lockfile
 
       - name: Build Starlight documentation site
-        run: pnpm --filter @computer-hud/docs build
+        run: pnpm --filter @bugle/docs build
 
       - name: Assemble combined GitHub Pages artifact
         run: |

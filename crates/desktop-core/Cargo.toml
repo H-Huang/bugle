@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Pure-Rust non-Tauri logic for Computer HUD desktop (settings migrations, personal LoRA bridge, voice-flag tracker, My Data parsing/filtering, and Ask/Call/Dictation helpers)."
+description = "Pure-Rust non-Tauri logic for Bugle desktop (settings migrations, personal LoRA bridge, voice-flag tracker, My Data parsing/filtering, and Ask/Call/Dictation helpers)."
 
 [dependencies]
 chrono = { workspace = true }

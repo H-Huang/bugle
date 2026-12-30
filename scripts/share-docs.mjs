@@ -89,7 +89,7 @@ function buildDocsIfNeeded(skipBuild) {
   }
   console.log("[docs:share] Building static Starlight docs (apps/docs/dist/)...");
   const pnpmCmd = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
-  const res = spawnSync(pnpmCmd, ["--filter", "@computer-hud/docs", "build"], {
+  const res = spawnSync(pnpmCmd, ["--filter", "@bugle/docs", "build"], {
     cwd: ROOT_DIR,
     stdio: "inherit",
   });

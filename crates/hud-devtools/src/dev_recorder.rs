@@ -181,7 +181,9 @@ pub fn snapshot_recent_log_lines(filter: Option<&str>, limit: usize) -> Vec<Stri
 }
 
 pub fn env_dev_recorder_override() -> Option<bool> {
-    let raw = std::env::var("COMPUTER_HUD_DEV_RECORDER").ok()?;
+    let raw = std::env::var("BUGLE_DEV_RECORDER")
+        .or_else(|_| std::env::var("COMPUTER_HUD_DEV_RECORDER"))
+        .ok()?;
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),

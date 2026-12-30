@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast, lock-aware Cargo test & lint runner for Computer HUD.
+# Fast, lock-aware Cargo test & lint runner for Bugle.
 #
 # Eliminates the two biggest inner-loop bottlenecks:
 #   1. Lock contention on `target-check/debug/.cargo-lock` across concurrent agents / `pnpm dev`:
@@ -15,9 +15,9 @@
 #   ./scripts/cargo-fast.sh core [cargo-test-args...]          # dictation-core in target-core
 #   ./scripts/cargo-fast.sh dictation [cargo-test-args...]     # dictation-core + desktop-core in target-core (~1s)
 #   ./scripts/cargo-fast.sh light [cargo-test-args...]         # dictation-core + call-core + desktop-core + shared-types + hud-sdk in target-core
-#   ./scripts/cargo-fast.sh desktop [cargo-test-args...]       # computer-hud-desktop --features dev-dylib --lib
-#   ./scripts/cargo-fast.sh desktop-clippy [args...]           # clippy -p computer-hud-desktop --features dev-dylib --lib
-#   ./scripts/cargo-fast.sh desktop-check [args...]            # check -p computer-hud-desktop --features dev-dylib --lib --tests
+#   ./scripts/cargo-fast.sh desktop [cargo-test-args...]       # bugle-desktop --features dev-dylib --lib
+#   ./scripts/cargo-fast.sh desktop-clippy [args...]           # clippy -p bugle-desktop --features dev-dylib --lib
+#   ./scripts/cargo-fast.sh desktop-check [args...]            # check -p bugle-desktop --features dev-dylib --lib --tests
 #   ./scripts/cargo-fast.sh prune [prune-target args...]       # lock-safe hash-based target cleanup
 #   ./scripts/cargo-fast.sh <any-cargo-args...>                # pass-through with automatic unlocked target dir
 

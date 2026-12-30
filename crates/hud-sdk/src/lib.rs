@@ -103,6 +103,10 @@ pub fn is_blocked_subprocess_env_key(key: &str) -> bool {
             | "GCONV_PATH"
             | "LOCPATH"
             | "HOSTALIASES"
+            | "BUGLE_MCP_TOKEN"
+            | "BUGLE_TOOL_TOKEN"
+            | "BUGLE_BUS_URL"
+            | "BUGLE_TOOL_ID"
             | "COMPUTER_HUD_MCP_TOKEN"
             | "COMPUTER_HUD_TOOL_TOKEN"
             | "COMPUTER_HUD_BUS_URL"
@@ -179,7 +183,7 @@ pub enum ToolRuntime {
     Builtin,
     /// Zero-code declarative `tool.json` prompt/action tool executed in-process.
     Declarative,
-    /// Local child process spawned by the host with `COMPUTER_HUD_BUS_URL` + scoped token.
+    /// Local child process spawned by the host with `BUGLE_BUS_URL` + scoped token.
     Process {
         command: String,
         #[serde(default)]
@@ -520,6 +524,7 @@ mod tests {
             "BASH_ENV",
             "NODE_OPTIONS",
             "PYTHONSTARTUP",
+            "BUGLE_MCP_TOKEN",
             "COMPUTER_HUD_MCP_TOKEN",
             "",
         ] {

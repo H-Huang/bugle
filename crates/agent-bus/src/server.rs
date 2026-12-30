@@ -1606,7 +1606,7 @@ async fn mcp_handler(
         }
     };
 
-    // Extract optional client attribution forwarded by the stdio proxy (`computer-hud-mcp`)
+    // Extract optional client attribution forwarded by the stdio proxy (`bugle-mcp`)
     // or direct HTTP callers so client attribution survives Bugle restarts.
     let header_client = headers
         .get("x-bugle-mcp-client")

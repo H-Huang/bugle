@@ -76,6 +76,11 @@ function buildInfoPlist() {
   <string>${app} uses Apple Events to read the active browser URL and deliver prompts to your selected terminal agent.</string>
   <key>NSAudioCaptureUsageDescription</key>
   <string>${app} captures audio to transcribe voice and meeting context.</string>
+  <key>LSEnvironment</key>
+  <dict>
+    <key>MallocSpaceEfficient</key>
+    <string>1</string>
+  </dict>
 </dict>
 </plist>
 `;

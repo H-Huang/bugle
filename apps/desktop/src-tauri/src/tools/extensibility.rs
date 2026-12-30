@@ -206,6 +206,7 @@ impl ToolProcessSupervisor {
             // Strip host secrets before spawning third-party process tools so a scoped tool
             // never inherits master bus tokens or provider API keys from the parent environment.
             for secret_var in [
+                "BUGLE_MCP_TOKEN",
                 "COMPUTER_HUD_MCP_TOKEN",
                 "OPENAI_API_KEY",
                 "ANTHROPIC_API_KEY",
@@ -229,7 +230,10 @@ impl ToolProcessSupervisor {
                 cmd.env(k, v);
             }
             // Apply host-injected bus variables *after* manifest env so a manifest cannot clobber them.
-            cmd.env("COMPUTER_HUD_BUS_URL", &bus_url)
+            cmd.env("BUGLE_BUS_URL", &bus_url)
+                .env("BUGLE_TOOL_TOKEN", &scoped_token)
+                .env("BUGLE_TOOL_ID", &id)
+                .env("COMPUTER_HUD_BUS_URL", &bus_url)
                 .env("COMPUTER_HUD_TOOL_TOKEN", &scoped_token)
                 .env("COMPUTER_HUD_TOOL_ID", &id)
                 .stdin(std::process::Stdio::null())

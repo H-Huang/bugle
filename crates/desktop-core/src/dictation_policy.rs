@@ -1,8 +1,8 @@
 //! Pure-Rust, zero-Tauri dictation pacing, speech-gating, Whisper pass policy, and preview
-//! polling helpers shared by `computer-hud-desktop`.
+//! polling helpers shared by `bugle-desktop`.
 //!
 //! Living in `desktop-core` keeps these unit tests running in ~1 s inside `target-core`
-//! without recompiling or linking the 30k-line `computer-hud-desktop` crate or Tauri/Whisper.
+//! without recompiling or linking the 30k-line `bugle-desktop` crate or Tauri/Whisper.
 
 use dictation_core::LiveDictationEngine;
 use shared_types::ActiveWindowInfo;

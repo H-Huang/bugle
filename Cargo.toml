@@ -78,7 +78,7 @@ active-win-pos-rs = "0.9"
 cc = "1"
 
 # Drop DWARF debuginfo & macOS unpacked split-debuginfo (.rcgu.o) in dev builds to shrink
-# `libcomputer_hud_desktop_lib.rlib`, speed up incremental codegen & linking, and prevent
+# `libbugle_desktop_lib.rlib`, speed up incremental codegen & linking, and prevent
 # tens of thousands of orphaned `.rcgu.o` files from bloating `target/debug/deps/`.
 # Function-name backtraces remain intact; pass `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
 # whenever you specifically need source line numbers in a debugger.

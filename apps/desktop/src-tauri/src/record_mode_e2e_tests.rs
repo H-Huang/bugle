@@ -485,7 +485,7 @@ fn record_qa_prompt_formatting_respects_flagged_excerpts_and_16k_transcript_budg
 // Pass `HUD_E2E_LIVE=1` to bypass the cache and run 100% live Whisper Metal GPU inference.
 //
 // Run explicitly with:
-//   cargo test -p computer-hud-desktop --lib record_e2e_live_whisper_full_suite -- --ignored --nocapture
+//   cargo test -p bugle-desktop --lib record_e2e_live_whisper_full_suite -- --ignored --nocapture
 // ---------------------------------------------------------------------------
 
 fn read_perception_source_for_hash(rel_path: &str) -> Vec<u8> {
@@ -533,13 +533,18 @@ impl RecordWhisperCassette {
             std::env::var("HUD_E2E_LIVE").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
         );
-        let path = dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
+        let cache_root = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
+        let path = cache_root
+            .join("bugle")
+            .join("test-fixtures")
+            .join("record-whisper-cassette-v1.json");
+        let legacy_path = cache_root
             .join("computer-hud")
             .join("test-fixtures")
             .join("record-whisper-cassette-v1.json");
-        let entries = if !live_only && path.exists() {
-            std::fs::read(&path)
+        let read_path = if path.exists() { &path } else { &legacy_path };
+        let entries = if !live_only && read_path.exists() {
+            std::fs::read(read_path)
                 .ok()
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default()

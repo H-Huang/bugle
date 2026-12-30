@@ -4,12 +4,12 @@
 [advisories]
 ignore = [
   # Upstream `tauri-plugin-opener 2.7.x` pins `zbus 5.x` (patched only in `zbus >= 6.9.0`,
-  # advisory published 2026-12-26). Computer HUD only uses D-Bus as a Linux desktop client,
+  # advisory published 2026-12-26). Bugle only uses D-Bus as a Linux desktop client,
   # not a privileged system bus daemon. Remove once Tauri / ashpd upgrade to zbus >= 6.9.0.
   "RUSTSEC-2026-0724",
 
   # SQLite WAL page-size mismatch requires opening an untrusted external DB + crafted `-wal`
-  # pair. Computer HUD only opens its own local user-owned SQLite databases (`memory.db`).
+  # pair. Bugle only opens its own local user-owned SQLite databases (`memory.db`).
   # Remove once `rusqlite` is upgraded from 0.32 to >= 0.41 (`libsqlite3-sys >= 0.39.0`).
   "RUSTSEC-2026-0459",
 ]

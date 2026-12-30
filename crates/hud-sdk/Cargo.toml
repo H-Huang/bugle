@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Core tool extensibility SDK, capability registry, and ref-counted transcription lease manager for Computer HUD."
+description = "Core tool extensibility SDK, capability registry, and ref-counted transcription lease manager for Bugle."
 
 [dependencies]
 anyhow = { workspace = true }

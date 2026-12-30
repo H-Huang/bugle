@@ -68,7 +68,7 @@ const astroChild = spawn(
   "pnpm",
   [
     "--filter",
-    "@computer-hud/docs",
+    "@bugle/docs",
     "exec",
     "astro",
     "dev",

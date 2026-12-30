@@ -37,8 +37,8 @@ const TARGET_DIR = process.env.CARGO_TARGET_DIR
   : path.join(ROOT_DIR, "target");
 const DESKTOP_BIN_NAME =
   process.platform === "win32"
-    ? "computer-hud-desktop.exe"
-    : "computer-hud-desktop";
+    ? "bugle-desktop.exe"
+    : "bugle-desktop";
 const DESKTOP_BIN_PATH = path.join(TARGET_DIR, "debug", DESKTOP_BIN_NAME);
 const SUPERVISOR_PID_FILE = path.join(TARGET_DIR, ".dev-watch.pid.json");
 const LLM_WORKER_BIN_NAME =
@@ -109,11 +109,11 @@ function pushLogChunk(chunk, inspectForLegacyTauri = false) {
 
 function inspectLegacyLine(line) {
   if (
-    /Running `.*computer-hud-desktop/.test(line) ||
+    /Running `.*bugle-desktop/.test(line) ||
     /Finished `dev` profile/.test(line)
   ) {
     cancelPendingFix();
-    if (/Running `.*computer-hud-desktop/.test(line)) {
+    if (/Running `.*bugle-desktop/.test(line)) {
       markAppHealthy();
     }
     return;
@@ -246,7 +246,7 @@ function runFreshRustCheck() {
   const args = [
     "check",
     "-p",
-    "computer-hud-desktop",
+    "bugle-desktop",
     "--bins",
     "--message-format=short",
   ];
@@ -355,7 +355,7 @@ async function findRecentMacCrashSummary(sinceMs, waitMs = 1500) {
       let newestPath = null;
       let newestMtime = 0;
       for (const name of entries) {
-        if (!/^(computer-hud-desktop|Bugle)-.*\.ips$/i.test(name)) continue;
+        if (!/^(bugle-desktop|computer-hud-desktop|Bugle)-.*\.ips$/i.test(name)) continue;
         const full = path.join(reportsDir, name);
         try {
           const st = fs.statSync(full);
@@ -381,8 +381,8 @@ async function findRecentMacCrashSummary(sinceMs, waitMs = 1500) {
 
 function buildFixPrompt(reason, tailText) {
   return [
-    `Computer HUD \`pnpm dev\` (${reason}) failed to build or launch.`,
-    `Fix ONLY the minimal error(s) shown in the log below so \`computer-hud-desktop\` compiles and starts cleanly.`,
+    `Bugle \`pnpm dev\` (${reason}) failed to build or launch.`,
+    `Fix ONLY the minimal error(s) shown in the log below so \`bugle-desktop\` compiles and starts cleanly.`,
     "",
     "Strict rules:",
     "- Do NOT revert or modify unrelated edits in the working tree (another agent or user may have work in progress).",
@@ -1374,15 +1374,15 @@ function runDebouncedBuild(reason) {
   const cargoArgs = [
     "build",
     "-p",
-    "computer-hud-desktop",
+    "bugle-desktop",
     "--bin",
-    "computer-hud-desktop",
+    "bugle-desktop",
   ];
   if (llmWorkerChanged) {
     cargoArgs.push("-p", "hud-llm-worker", "--bin", "bugle-llm");
   }
   if (DEV_DYLIB_ENABLED) {
-    cargoArgs.push("--features", "computer-hud-desktop/dev-dylib");
+    cargoArgs.push("--features", "bugle-desktop/dev-dylib");
   }
 
   const preBuildOutputSig = getBuildOutputSignature();
@@ -1663,7 +1663,7 @@ async function main() {
     ? `debounced build-before-swap (${REBUILD_DEBOUNCE_MS}ms) + persistent Vite`
     : "legacy tauri dev";
   log(
-    `Starting Computer HUD dev supervisor: ${modeLabel} | ${dylibLabel} | ${fixLabel}`
+    `Starting Bugle dev supervisor: ${modeLabel} | ${dylibLabel} | ${fixLabel}`
   );
   await takeOverExistingSupervisorAndStrayApps();
   // Defer stale artifact pruning past initial startup so synchronous stat scans

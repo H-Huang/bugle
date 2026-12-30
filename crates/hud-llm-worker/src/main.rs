@@ -815,7 +815,8 @@ fn run_prefill(
         return Ok(());
     }
 
-    let profile_enabled = std::env::var_os("COMPUTER_HUD_LLM_DEBUG").is_some();
+    let profile_enabled = std::env::var_os("BUGLE_LLM_DEBUG").is_some()
+        || std::env::var_os("COMPUTER_HUD_LLM_DEBUG").is_some();
     let vocab = model.vocab();
     let mut prefix_tokens = vocab.tokenize(prefix.as_bytes(), false, true);
     let ctx_cap = ctx.n_ctx() as usize;
@@ -964,7 +965,8 @@ fn run_generate(
         max_tokens,
     } = req;
     let started = Instant::now();
-    let profile_enabled = std::env::var_os("COMPUTER_HUD_LLM_DEBUG").is_some();
+    let profile_enabled = std::env::var_os("BUGLE_LLM_DEBUG").is_some()
+        || std::env::var_os("COMPUTER_HUD_LLM_DEBUG").is_some();
 
     let t_tok = Instant::now();
     let vocab = model.vocab();
@@ -1398,7 +1400,9 @@ fn run_loaded_model_loop(
 
 fn main() -> Result<()> {
     let mut backend = LlamaBackend::init().context("failed to initialize llama.cpp backend")?;
-    if std::env::var_os("COMPUTER_HUD_LLM_DEBUG").is_none() {
+    if std::env::var_os("BUGLE_LLM_DEBUG").is_none()
+        && std::env::var_os("COMPUTER_HUD_LLM_DEBUG").is_none()
+    {
         backend.void_logs();
     }
 

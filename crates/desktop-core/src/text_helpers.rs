@@ -1,4 +1,4 @@
-//! Pure-Rust text, formatting, routing, and decision helpers used by `computer-hud-desktop`.
+//! Pure-Rust text, formatting, routing, and decision helpers used by `bugle-desktop`.
 
 use chrono::{DateTime, Utc};
 use shared_types::{
