@@ -899,7 +899,7 @@ pub fn spawn_release_taken_session_to_standby(state: AppState, expected_gen: u64
 
     tauri::async_runtime::spawn(async move {
         if state.voice_session_gen.load(Ordering::SeqCst) != expected_gen
-            || state.voice_stopping.load(Ordering::SeqCst)
+            || state.is_voice_stopping_for_gen(expected_gen)
             || crate::dictation::any_mic_consumer_active(&state)
         {
             return;
@@ -1292,7 +1292,7 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
             }
             if state.call_mic_active.load(Ordering::Relaxed)
                 || state.audio.is_recording()
-                || state.voice_stopping.load(Ordering::Relaxed)
+                || state.is_voice_stopping()
                 || state.ptt_start_in_flight.load(Ordering::Relaxed)
                 || state.live_dictation.lock().is_some()
                 || state.anchor_pill_dictation.lock().is_some()

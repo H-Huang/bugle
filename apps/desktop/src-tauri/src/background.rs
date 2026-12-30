@@ -539,7 +539,7 @@ pub(crate) fn spawn_audio_level_poller(state: AppState) {
         let mut last_call_auto = false;
         loop {
             let recording =
-                state.audio.is_recording() && !state.voice_stopping.load(Ordering::Relaxed);
+                state.audio.is_recording() && !state.is_voice_stopping();
             let sys_session_active = state.is_any_system_audio_session_active();
             if !recording && !sys_session_active {
                 last_sys_status_msg = None;
@@ -560,7 +560,7 @@ pub(crate) fn spawn_audio_level_poller(state: AppState) {
             tokio::time::sleep(std::time::Duration::from_millis(65)).await;
             tick = tick.wrapping_add(1);
             let enroll_active = state.audio.is_recording()
-                && !state.voice_stopping.load(Ordering::Relaxed)
+                && !state.is_voice_stopping()
                 && state.owner_enroll_capture_active.load(Ordering::Relaxed);
             if enroll_active {
                 last_voice_level = -1.0;
@@ -577,7 +577,7 @@ pub(crate) fn spawn_audio_level_poller(state: AppState) {
                     }
                 }
                 if state.audio.is_recording()
-                    && !state.voice_stopping.load(Ordering::Relaxed)
+                    && !state.is_voice_stopping()
                     && state.voice_flag.lock().is_none()
                 {
                     let level = state.audio.current_level();

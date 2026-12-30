@@ -280,7 +280,9 @@ pub struct AppState {
     ptt_release_pending: Arc<AtomicBool>,
     mode_lock: Arc<tokio::sync::Mutex<()>>,
     voice_session_gen: Arc<AtomicU64>,
-    voice_stopping: Arc<AtomicBool>,
+    /// Generation currently being drained by `spawn_stop_voice_and_route`, or
+    /// `VOICE_STOPPING_GEN_IDLE` (`u64::MAX`) when no stop is in flight.
+    voice_stopping_gen: Arc<AtomicU64>,
     watcher_notify: Arc<tokio::sync::Notify>,
     whisper_preload_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
     activity_log_tx: std::sync::mpsc::Sender<(HudCard, Option<shared_types::ActiveWindowInfo>)>,
@@ -295,7 +297,17 @@ pub struct AppState {
     pub(crate) instance_lock: Arc<Mutex<Option<std::fs::File>>>,
 }
 
+pub(crate) const VOICE_STOPPING_GEN_IDLE: u64 = u64::MAX;
+
 impl AppState {
+    pub(crate) fn is_voice_stopping(&self) -> bool {
+        self.voice_stopping_gen.load(Ordering::SeqCst) != VOICE_STOPPING_GEN_IDLE
+    }
+
+    pub(crate) fn is_voice_stopping_for_gen(&self, session_gen: u64) -> bool {
+        self.voice_stopping_gen.load(Ordering::SeqCst) == session_gen
+    }
+
     pub(crate) fn is_any_system_audio_session_active(&self) -> bool {
         self.call_mode_active.load(Ordering::Relaxed)
             || self.dashcam_sys_audio_active.load(Ordering::Relaxed)
@@ -1038,7 +1050,7 @@ pub fn run() {
         ptt_release_pending: Arc::new(AtomicBool::new(false)),
         mode_lock: Arc::new(tokio::sync::Mutex::new(())),
         voice_session_gen: Arc::new(AtomicU64::new(0)),
-        voice_stopping: Arc::new(AtomicBool::new(false)),
+        voice_stopping_gen: Arc::new(AtomicU64::new(VOICE_STOPPING_GEN_IDLE)),
         watcher_notify: Arc::new(tokio::sync::Notify::new()),
         whisper_preload_task: Arc::new(Mutex::new(None)),
         activity_log_tx: spawn_activity_log_writer(persistent_store),

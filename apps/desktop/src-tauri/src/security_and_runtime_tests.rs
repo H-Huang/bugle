@@ -167,7 +167,7 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         ptt_release_pending: Arc::new(AtomicBool::new(false)),
         mode_lock: Arc::new(tokio::sync::Mutex::new(())),
         voice_session_gen: Arc::new(AtomicU64::new(0)),
-        voice_stopping: Arc::new(AtomicBool::new(false)),
+        voice_stopping_gen: Arc::new(AtomicU64::new(crate::VOICE_STOPPING_GEN_IDLE)),
         watcher_notify: Arc::new(tokio::sync::Notify::new()),
         whisper_preload_task: Arc::new(Mutex::new(None)),
         activity_log_tx,
@@ -795,9 +795,10 @@ async fn wake_word_hot_pivot_atomic_handoff_respects_voice_stopping_and_cleans_u
         handle: tauri::async_runtime::spawn(async {}),
     };
 
-    // 1. Concurrent `voice_stopping == true` BEFORE stopper locks `live_dictation`:
-    //    hot-pivot must refuse to steal `live_dictation`, preserve the slot even when
-    //    `DisarmAskSendHotkeyGuard` drops, and leave zero orphaned Ask HUD cards.
+    // 1. Concurrent same-generation stop (`voice_stopping_gen == N`) BEFORE stopper locks
+    //    `live_dictation`: hot-pivot must refuse to steal `live_dictation`, preserve the slot
+    //    even when `DisarmAskSendHotkeyGuard` drops, and leave zero orphaned Ask HUD cards.
+    state.voice_session_gen.store(5, Ordering::SeqCst);
     let live_card_1 = state.upsert_card(HudCard::new(
         "Dictating",
         None,
@@ -807,7 +808,11 @@ async fn wake_word_hot_pivot_atomic_handoff_respects_voice_stopping_and_cleans_u
     ));
     let stop_1 = Arc::new(AtomicBool::new(false));
     *state.live_dictation.lock() = Some(make_live(stop_1.clone(), &live_card_1.id));
-    state.voice_stopping.store(true, Ordering::SeqCst);
+    state.voice_stopping_gen.store(5, Ordering::SeqCst);
+    assert!(
+        !crate::dictation::maybe_start_ask_keyword_listener(&state, 5, Some(fake_win.clone())),
+        "non-handoff Ask listener must abort when its own generation is stopping"
+    );
     {
         let mut guard = crate::dictation::DisarmAskSendHotkeyGuard::new(
             state.clone(),
@@ -826,7 +831,7 @@ async fn wake_word_hot_pivot_atomic_handoff_respects_voice_stopping_and_cleans_u
         );
         assert!(
             !pivoted,
-            "hot-pivot must abort when voice_stopping is already true"
+            "hot-pivot must abort when its own generation is stopping"
         );
     }
     // Guard dropped above; live_dictation must STILL be intact for the in-flight stopper.
@@ -847,16 +852,60 @@ async fn wake_word_hot_pivot_atomic_handoff_respects_voice_stopping_and_cleans_u
         state.cards.read().iter().any(|c| c.id == live_card_1.id),
         "live dictation card must remain owned by the in-flight stopper"
     );
-    // Clean up case 1 state.
+    // Clean up gen 5 slot while leaving `voice_stopping_gen == 5` to simulate gen 5's
+    // `handle.await` still draining while a rapid follow-up session (gen 6) starts.
     let _ = state.live_dictation.lock().take();
     state.dismiss_card(&live_card_1.id);
-    state.voice_stopping.store(false, Ordering::SeqCst);
 
-    // 2. Normal atomic handoff (`voice_stopping == false`), followed immediately by
-    //    `spawn_stop_voice_and_route`: `live_dictation` becomes None, `ask_keyword_listener`
-    //    is installed with `wake_word_triggered == true`, old live card is dismissed, and
+    // 1b. Rapid follow-up generation (`N + 1 = 6`) while generation `5` is still draining:
+    //     both non-handoff Ask listener and hot-pivot MUST succeed without being poisoned by gen 5.
+    state.voice_session_gen.store(6, Ordering::SeqCst);
+    assert!(
+        crate::dictation::maybe_start_ask_keyword_listener(&state, 6, Some(fake_win.clone())),
+        "rapid follow-up session N+1 must not be blocked by gen N draining its stop handle"
+    );
+    crate::dictation::abort_ask_keyword_listener(&state);
+    let live_card_gen6 = state.upsert_card(HudCard::new(
+        "Dictating",
+        None,
+        "",
+        "voice",
+        HudCardStatus::Streaming,
+    ));
+    let stop_gen6 = Arc::new(AtomicBool::new(false));
+    *state.live_dictation.lock() = Some(make_live(stop_gen6.clone(), &live_card_gen6.id));
+    {
+        let mut guard = crate::dictation::DisarmAskSendHotkeyGuard::new(
+            state.clone(),
+            crate::dictation::VoiceSendSessionSlot::LiveDictation,
+            stop_gen6.clone(),
+        );
+        let pivoted = crate::dictation::hot_pivot_live_dictation_to_wake_word_ask(
+            &state,
+            &stop_gen6,
+            &live_card_gen6.id,
+            &mut guard,
+            Some(fake_win.clone()),
+            "Bugle".to_string(),
+            Some("follow-up question".to_string()),
+            false,
+        );
+        assert!(
+            pivoted,
+            "hot-pivot for gen N+1 must succeed even while gen N stop is still draining"
+        );
+    }
+    crate::dictation::abort_ask_keyword_listener(&state);
+    state
+        .voice_stopping_gen
+        .store(crate::VOICE_STOPPING_GEN_IDLE, Ordering::SeqCst);
+
+    // 2. Normal atomic handoff (idle), followed immediately by `spawn_stop_voice_and_route`:
+    //    `live_dictation` becomes None, `ask_keyword_listener` is installed with
+    //    `wake_word_triggered == true`, old live card is dismissed, and
     //    `spawn_stop_voice_and_route` synchronously claims `ask_keyword_listener` and dismisses
     //    its Ask HUD card.
+    state.voice_session_gen.store(7, Ordering::SeqCst);
     let live_card_2 = state.upsert_card(HudCard::new(
         "Dictating",
         None,
@@ -906,7 +955,7 @@ async fn wake_word_hot_pivot_atomic_handoff_respects_voice_stopping_and_cleans_u
     );
     // Allow spawned stop task (which sees `!audio.is_recording()`) to drop its DismissCardGuard.
     for _ in 0..40 {
-        if !state.voice_stopping.load(Ordering::SeqCst)
+        if !state.is_voice_stopping()
             && !state.cards.read().iter().any(|c| c.id == ask_card_id)
         {
             break;

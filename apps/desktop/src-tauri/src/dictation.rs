@@ -6316,7 +6316,8 @@ pub(crate) fn hot_pivot_live_dictation_to_wake_word_ask(
     seeded_prompt: Option<String>,
     seed_is_final_polish: bool,
 ) -> bool {
-    let still_owner = !st.voice_stopping.load(Ordering::SeqCst)
+    let session_gen = st.voice_session_gen.load(Ordering::SeqCst);
+    let still_owner = !st.is_voice_stopping_for_gen(session_gen)
         && st
             .live_dictation
             .lock()
@@ -6329,7 +6330,6 @@ pub(crate) fn hot_pivot_live_dictation_to_wake_word_ask(
         stop_clone.store(true, Ordering::Relaxed);
         return false;
     }
-    let session_gen = st.voice_session_gen.load(Ordering::SeqCst);
     let pivoted = start_wake_word_ask_session_with_seed(
         st,
         session_gen,
@@ -6344,12 +6344,12 @@ pub(crate) fn hot_pivot_live_dictation_to_wake_word_ask(
     if pivoted {
         st.dismiss_card(current_card_id);
     } else {
-        // Only release to standby if no stop is in flight and we still own `live_dictation`
-        // (e.g. non-LocalWhisper STT prevented starting the Ask listener). If a concurrent
-        // `spawn_stop_voice_and_route` won the atomic lock pair, leave ownership with it.
+        // Only release to standby if no stop is in flight for this generation and we still own
+        // `live_dictation` (e.g. non-LocalWhisper STT prevented starting the Ask listener). If a
+        // concurrent `spawn_stop_voice_and_route` won the atomic lock pair, leave ownership with it.
         let took_for_standby = {
             let mut guard = st.live_dictation.lock();
-            if !st.voice_stopping.load(Ordering::SeqCst)
+            if !st.is_voice_stopping_for_gen(session_gen)
                 && guard
                     .as_ref()
                     .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, stop_clone))
@@ -6429,7 +6429,7 @@ pub(crate) fn start_wake_word_ask_session_with_seed(
     );
     if started {
         crate::work_context::dismiss_reentry_card(state);
-        if !state.voice_stopping.load(Ordering::SeqCst)
+        if !state.is_voice_stopping_for_gen(session_gen)
             && state.ask_keyword_listener.lock().is_some()
         {
             let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
@@ -6502,7 +6502,7 @@ pub(crate) fn maybe_start_ask_keyword_listener_with_options(
         )
     };
     if stt_cfg.provider != SttProviderKind::LocalWhisper
-        || state.voice_stopping.load(Ordering::SeqCst)
+        || state.is_voice_stopping_for_gen(session_gen)
         || state.voice_session_gen.load(Ordering::SeqCst) != session_gen
     {
         return false;
@@ -7241,7 +7241,7 @@ pub(crate) fn maybe_start_ask_keyword_listener_with_options(
         let swap_result = {
             let mut live_guard = state.live_dictation.lock();
             let mut ask_guard = state.ask_keyword_listener.lock();
-            if !state.voice_stopping.load(Ordering::SeqCst)
+            if !state.is_voice_stopping_for_gen(session_gen)
                 && state.voice_session_gen.load(Ordering::SeqCst) == session_gen
                 && live_guard
                     .as_ref()
@@ -7271,7 +7271,7 @@ pub(crate) fn maybe_start_ask_keyword_listener_with_options(
     } else {
         let install_result = {
             let mut ask_guard = state.ask_keyword_listener.lock();
-            if !state.voice_stopping.load(Ordering::SeqCst)
+            if !state.is_voice_stopping_for_gen(session_gen)
                 && state.voice_session_gen.load(Ordering::SeqCst) == session_gen
             {
                 Ok(ask_guard.replace(AskKeywordListenerSession {
@@ -7300,7 +7300,7 @@ pub(crate) fn maybe_start_ask_keyword_listener_with_options(
         prev.handle.abort();
         state.dismiss_card(&prev.card_id);
     }
-    if !state.voice_stopping.load(Ordering::SeqCst)
+    if !state.is_voice_stopping_for_gen(session_gen)
         && state
             .ask_keyword_listener
             .lock()
@@ -7935,7 +7935,7 @@ pub(crate) fn cancel_anchor_pill_dictation(state: &AppState, stop_audio: bool) {
 /// Pill so subsequent speech streams straight into the pill without polluting the main HUD.
 pub(crate) fn maybe_handoff_active_recording_to_anchor_pill(state: &AppState) {
     if !state.audio.is_recording()
-        || state.voice_stopping.load(Ordering::Relaxed)
+        || state.is_voice_stopping()
         || state.ptt_start_in_flight.load(Ordering::SeqCst)
         || state.anchor_pill_dictation.lock().is_some()
         || state.voice_flag.lock().is_some()
@@ -7991,7 +7991,7 @@ pub(crate) fn maybe_handoff_active_recording_to_anchor_pill(state: &AppState) {
         .await
         .unwrap_or(0);
         if st.audio.is_recording()
-            && !st.voice_stopping.load(Ordering::Relaxed)
+            && !st.is_voice_stopping_for_gen(session_gen)
             && st.voice_session_gen.load(Ordering::SeqCst) == session_gen
             && st.anchor_pill_dictation.lock().is_none()
         {
@@ -8142,6 +8142,15 @@ impl Drop for AtomicBoolResetGuard {
     }
 }
 
+struct VoiceStoppingGuard(Arc<AtomicU64>);
+
+impl Drop for VoiceStoppingGuard {
+    fn drop(&mut self) {
+        self.0
+            .store(crate::VOICE_STOPPING_GEN_IDLE, Ordering::SeqCst);
+    }
+}
+
 pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
     if (state.voice_flag.lock().is_some()
         || state.owner_enroll_capture_active.load(Ordering::SeqCst))
@@ -8152,15 +8161,20 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
     {
         return;
     }
+    let session_gen = state.voice_session_gen.load(Ordering::SeqCst);
     if state
-        .voice_stopping
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .voice_stopping_gen
+        .compare_exchange(
+            crate::VOICE_STOPPING_GEN_IDLE,
+            session_gen,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
         .is_err()
     {
         return;
     }
-    let stopping_guard = AtomicBoolResetGuard(state.voice_stopping.clone());
-    let session_gen = state.voice_session_gen.load(Ordering::SeqCst);
+    let stopping_guard = VoiceStoppingGuard(state.voice_stopping_gen.clone());
     let stop_triggered_at = std::time::Instant::now();
     // Take active voice session slots and signal their abort flags synchronously *before* spawning
     // so concurrent self-handoffs (e.g. wake-word hot-pivot or `DisarmAskSendHotkeyGuard::drop`)
