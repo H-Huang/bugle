@@ -232,6 +232,14 @@ class UpsertProjectOp:
 
 
 @dataclass(frozen=True)
+class ReplaceUnpinnedThemesOp:
+    """Atomically replaces all unpinned themes for the given projects so rollups never duplicate."""
+
+    project_ids: tuple[str, ...]
+    ts_ms: int
+
+
+@dataclass(frozen=True)
 class UpsertThemeOp:
     id: str
     project_id: str
@@ -363,6 +371,7 @@ class CompactStateOp:
 
 SwmOp = Union[
     UpsertProjectOp,
+    ReplaceUnpinnedThemesOp,
     UpsertThemeOp,
     AssignWorkstreamThemeOp,
     RecordUserAssertionOp,
@@ -725,6 +734,20 @@ def _apply_single_op(state: SwmState, op: SwmOp) -> None:
         for wid in valid_ev:
             if wid in state.workstreams:
                 state.workstreams[wid].project_id = target_proj_id
+
+    elif isinstance(op, ReplaceUnpinnedThemesOp):
+        target_pids = set(op.project_ids)
+        removed_tids = {
+            tid
+            for tid, th in state.themes.items()
+            if not th.pinned_by_user and (not target_pids or th.project_id in target_pids)
+        }
+        if removed_tids:
+            for tid in removed_tids:
+                del state.themes[tid]
+            for ws in state.workstreams.values():
+                if ws.theme_id in removed_tids:
+                    ws.theme_id = None
 
     elif isinstance(op, UpsertThemeOp):
         proj = state.projects.get(op.project_id) or state.find_project_by_alias(op.project_id)

@@ -288,10 +288,10 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     });
     mockApi.getPersonalLoraStatus.mockResolvedValue({
       toolAvailable: true,
-      toolSource: "uv (tools/whisper-lora)",
+      toolSource: "uv (tools/voice-lora)",
       running: false,
       scheduleInstalled: false,
-      workDir: "/tmp/whisper-lora",
+      workDir: "/tmp/voice-lora",
       tier: "vocab_only",
       trainable: false,
       tierReason: "Collect 50 more clips to unlock Tier 1.",
@@ -960,17 +960,17 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     const onSaveSettings = vi.fn().mockResolvedValue(undefined);
     const readyStatus = {
       toolAvailable: true,
-      toolSource: "uv (tools/whisper-lora)",
+      toolSource: "uv (tools/voice-lora)",
       running: false,
       scheduleInstalled: false,
-      workDir: "/tmp/whisper-lora",
+      workDir: "/tmp/voice-lora",
       tier: "small_conservative" as const,
       trainable: true,
       tierReason: "Tier 1 ready (62 clips, 8 fixes) — conservative small.en LoRA.",
       clipCount: 62,
       goldCount: 8,
       totalDurationSecs: 410,
-      promotedModelPath: "/tmp/whisper-lora/models/ggml-personal-whisper.bin",
+      promotedModelPath: "/tmp/voice-lora/models/ggml-personal-whisper.bin",
       promotedBaseModel: "openai/whisper-small.en",
       personalBaseWer: 0.142,
       personalLoraWer: 0.089,
@@ -1031,7 +1031,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
         expect.objectContaining({
           stt: expect.objectContaining({
             whisperModelPath:
-              "/tmp/whisper-lora/models/ggml-personal-whisper.bin",
+              "/tmp/voice-lora/models/ggml-personal-whisper.bin",
           }),
         }),
         { close: false, silent: true }
@@ -1070,10 +1070,10 @@ describe("SettingsDrawer (Orca-style UI)", () => {
 
     const baseStatus = {
       toolAvailable: true,
-      toolSource: "uv project (/tmp/tools/whisper-lora)",
+      toolSource: "uv project (/tmp/tools/voice-lora)",
       running: false,
       scheduleInstalled: false,
-      workDir: "/tmp/whisper-lora",
+      workDir: "/tmp/voice-lora",
       tier: "vocab_only" as const,
       trainable: false,
       tierReason: "Collect 5 more clips to unlock Parakeet personalization (10/15).",

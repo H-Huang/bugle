@@ -14,7 +14,7 @@ export function pasteShortcutLabel(isMac: boolean): string {
   return isMac ? "⌘V" : "Ctrl+V";
 }
 
-export function formatHotkeyTokens(
+function formatHotkeyTokens(
   spec?: string | null,
   fallback = "",
   isMac = true

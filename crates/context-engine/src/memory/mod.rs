@@ -5,6 +5,7 @@ pub mod retriever;
 pub mod store;
 pub mod trace_export;
 pub mod transcript_sessions;
+pub mod work_brief;
 pub mod work_traces;
 
 pub use clips::{
@@ -22,8 +23,8 @@ pub use moments::{
     MAX_HOT_MOMENT_BYTES,
 };
 pub use retriever::{
-    parse_memory_query, retrieve_dashcam_context, MemoryQueryIntent, ParsedMemoryQuery,
-    RetrievedMemoryContext,
+    parse_memory_query, retrieve_dashcam_context, retrieve_dashcam_context_with_options,
+    MemoryQueryIntent, ParsedMemoryQuery, RetrievedMemoryContext,
 };
 pub use store::{clean_screen_excerpt, sanitize_fts_query, ContextStore, PruneReport};
 pub use trace_export::{
@@ -34,6 +35,12 @@ pub use transcript_sessions::{
     TranscriptSessionContext, TranscriptSessionIngestOutcome,
     DEFAULT_TRANSCRIPT_SESSIONS_MAX_BYTES, DEFAULT_TRANSCRIPT_SESSIONS_MAX_COUNT,
     DEFAULT_TRANSCRIPT_SESSIONS_RETENTION_DAYS,
+};
+pub use work_brief::{
+    alias_fingerprint, build_deterministic_thread_card, extract_json_object, fnv1a_hex,
+    parse_and_render_llm_work_brief, parse_llm_thread_card_json, render_deterministic_work_brief,
+    should_auto_rename_thread, token_jaccard, CachedWorkBrief, ThreadCatchupCard,
+    WorkBriefBuildData, WorkstreamSummaryItem,
 };
 pub use work_traces::{
     extract_scrubbed_url_path, extract_url_domain, WorkEpisodeDetail, WorkEpisodeRow,

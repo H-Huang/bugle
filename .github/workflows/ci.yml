@@ -53,7 +53,7 @@ jobs:
               - 'pnpm-lock.yaml'
               - '.github/workflows/ci.yml'
             python:
-              - 'tools/whisper-lora/**'
+              - 'tools/voice-lora/**'
               - '.github/workflows/ci.yml'
             rust:
               - 'Cargo.toml'
@@ -164,13 +164,13 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-          cache-dependency-path: tools/whisper-lora/pyproject.toml
+          cache-dependency-path: tools/voice-lora/pyproject.toml
       - name: Install lightweight unit-test deps & run pytest
         run: |
           python -m pip install --upgrade pip
-          pip install --no-deps -e tools/whisper-lora
+          pip install --no-deps -e tools/voice-lora
           pip install pytest numpy soundfile jiwer
-          pytest tools/whisper-lora
+          pytest tools/voice-lora
 
   rust-macos:
     name: Rust Workspace — macOS (Clippy + Unit & Contract Tests)

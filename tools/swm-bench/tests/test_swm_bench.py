@@ -858,9 +858,184 @@ def test_three_tier_hierarchy_pins_and_macro_rollup(tmp_path: Path) -> None:
     assert validate_swm_state(agent.state) == []
     assert len(agent.state.projects) == 2
     assert len(agent.state.themes) == 2
+    assert sc.t5_projects == 2
+    assert sc.t5_themes == 2
+    assert sc.t5_theme_dedup == 1.0
+    assert sc.t5_coverage > 0.0
     brief = render_executive_brief(agent.state)
     assert "Alpha Search" in brief
     assert "Search Ranking Performance" in brief
     assert "Beta ML" in brief
+
+
+def test_replace_unpinned_themes_prevents_rollup_drift_and_t5_detects_dupes() -> None:
+    from swm_bench.llm_consolidator import parse_macro_rollup_ops
+    from swm_bench.swm_types import (
+        ReplaceUnpinnedThemesOp,
+        Theme,
+        UpsertProjectOp,
+        UpsertThemeOp,
+        UpsertWorkstreamOp,
+        verify_and_apply_patch,
+    )
+
+    st = SwmState()
+    st, errs = verify_and_apply_patch(
+        st,
+        SwmPatch(
+            source_id="init",
+            ts_ms=100,
+            ops=[
+                UpsertWorkstreamOp(
+                    id="proj::ws-1",
+                    label="WS 1",
+                    project="proj",
+                    state="active",
+                    priority=7.0,
+                    ts_ms=100,
+                    evidence_id="ep-1",
+                    goal="Run ablation sweeps",
+                    dictation_delta=2,
+                ),
+                UpsertProjectOp(
+                    id="proj:main",
+                    canonical_name="Main",
+                    mission="Core engine",
+                    ts_ms=100,
+                    workspace_aliases=("proj",),
+                    evidence_workstream_ids=("proj::ws-1",),
+                    pinned_by_user=True,
+                ),
+                UpsertThemeOp(
+                    id="theme:pinned-keep",
+                    project_id="proj:main",
+                    name="User Pinned Pillar",
+                    summary="Must never be dropped by automated rollups",
+                    ts_ms=100,
+                    workstream_ids=("proj::ws-1",),
+                    pinned_by_user=True,
+                ),
+                UpsertThemeOp(
+                    id="theme:ablation-sweeps-v1",
+                    project_id="proj:main",
+                    name="Ablation Sweeps and Validation",
+                    summary="Old rollup theme",
+                    ts_ms=100,
+                    workstream_ids=("proj::ws-1",),
+                    pinned_by_user=False,
+                ),
+                # Simulate a duplicate unpinned theme before cleanup
+                UpsertThemeOp(
+                    id="theme:ablation-sweeps-v2",
+                    project_id="proj:main",
+                    name="Ablation Sweeps Validation",
+                    summary="Near-duplicate theme",
+                    ts_ms=110,
+                    workstream_ids=("proj::ws-1",),
+                    pinned_by_user=False,
+                ),
+            ],
+        ),
+    )
+    assert errs == []
+    assert len(st.themes) == 3
+
+    # Verify T5 dedup detects the near-duplicate unpinned pair (< 1.0)
+    class _StubStateAgent(TypedSwmBaseline):
+        pass
+
+    # Now simulate a fresh Macro-Rollup emitting a single clean unpinned theme:
+    # parse_macro_rollup_ops must prepend ReplaceUnpinnedThemesOp so stale unpinned dupes vanish,
+    # while `theme:pinned-keep` stays intact!
+    ops, rej = parse_macro_rollup_ops(
+        {
+            "projects": [],
+            "themes": [
+                {
+                    "id": "theme:ablation-sweeps",
+                    "project_id": "proj:main",
+                    "name": "Ablation Sweeps & Validation",
+                    "summary": "Consolidated sweep theme",
+                    "status": "active",
+                    "priority": 8.0,
+                    "ws_indices": [0],
+                    "concepts": ["ablation"],
+                }
+            ],
+        },
+        st,
+        ts_ms=200,
+        ws_index_map={0: "proj::ws-1"},
+    )
+    assert rej == 0
+    assert any(isinstance(op, ReplaceUnpinnedThemesOp) for op in ops)
+    st, errs = verify_and_apply_patch(st, SwmPatch(source_id="rollup-2", ts_ms=200, ops=ops))
+    assert errs == []
+    assert validate_swm_state(st) == []
+    assert "theme:pinned-keep" in st.themes
+    assert "theme:ablation-sweeps" in st.themes
+    assert "theme:ablation-sweeps-v1" not in st.themes
+    assert "theme:ablation-sweeps-v2" not in st.themes
+    assert len(st.themes) == 2
+
+    # Direct negative guard on T5 dedup formula when duplicate themes are present in a live eval:
+    ds = _synthetic_dataset(num_episodes=10)
+    agent = _StubStateAgent(name="B3:DupGuard")
+    agent.reset()
+    sc_clean = evaluate_agent_on_dataset(
+        agent, ds, config=CheckpointEvalConfig(min_prefix_episodes=4, checkpoint_stride_episodes=4)
+    )
+    assert sc_clean.t5_themes == 0
+    assert sc_clean.t5_theme_dedup == 0.0
+
+    # Inject duplicate themes via post-observe subclass to verify T5 dedup penalizes them (< 1.0)
+    class _DupThemeAgent(TypedSwmBaseline):
+        def observe_episode(self, episode: ReplayEpisode) -> None:
+            super().observe_episode(episode)
+            if self.state.workstreams and "proj:dup" not in self.state.projects:
+                first_ws = next(iter(self.state.workstreams.keys()))
+                self.state, _ = verify_and_apply_patch(
+                    self.state,
+                    SwmPatch(
+                        source_id="inject",
+                        ts_ms=episode.ended_at_ms,
+                        ops=[
+                            UpsertProjectOp(
+                                id="proj:dup",
+                                canonical_name="DupProj",
+                                mission="Test",
+                                ts_ms=episode.ended_at_ms,
+                                evidence_workstream_ids=(first_ws,),
+                            ),
+                            UpsertThemeOp(
+                                id="theme:a",
+                                project_id="proj:dup",
+                                name="Search Ranking Optimization",
+                                summary="A",
+                                ts_ms=episode.ended_at_ms,
+                                workstream_ids=(first_ws,),
+                            ),
+                            UpsertThemeOp(
+                                id="theme:b",
+                                project_id="proj:dup",
+                                name="Search Ranking Optimization Work",
+                                summary="B",
+                                ts_ms=episode.ended_at_ms,
+                                workstream_ids=(first_ws,),
+                            ),
+                        ],
+                    ),
+                )
+
+    sc_dup = evaluate_agent_on_dataset(
+        _DupThemeAgent(name="B3:Dup"),
+        ds,
+        config=CheckpointEvalConfig(min_prefix_episodes=4, checkpoint_stride_episodes=4),
+    )
+    assert sc_dup.t5_projects == 1
+    assert sc_dup.t5_themes == 2
+    assert sc_dup.t5_theme_dedup < 1.0
+    assert isinstance(Theme(id="t", project_id="p", name="n"), Theme)
+
 
 

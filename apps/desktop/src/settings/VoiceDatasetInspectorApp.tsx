@@ -19,7 +19,11 @@ import {
   Volume2,
 } from "lucide-react";
 import { api } from "../lib/ipc";
-import { extractWavWaveformPeaks, useWavPlayback } from "../lib/audioPlayback";
+import {
+  analyzeWavWaveform,
+  useWavPlayback,
+  type WavWaveformAnalysis,
+} from "../lib/audioPlayback";
 import type {
   VoiceInspectorClip,
   VoiceInspectorClipStatus,
@@ -298,9 +302,10 @@ export default function VoiceDatasetInspectorApp({
   const [draftText, setDraftText] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [loadingAudioKey, setLoadingAudioKey] = useState<string | null>(null);
-  const [waveformByPath, setWaveformByPath] = useState<Record<string, number[]>>(
-    {}
-  );
+  const [skipTrailingSilence, setSkipTrailingSilence] = useState<boolean>(true);
+  const [waveformByPath, setWaveformByPath] = useState<
+    Record<string, WavWaveformAnalysis>
+  >({});
 
   const wavCacheRef = useRef<Map<string, string>>(new Map());
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
@@ -380,9 +385,9 @@ export default function VoiceDatasetInspectorApp({
       const cached = wavCacheRef.current.get(clip.audioPath);
       if (cached) {
         if (!waveformByPath[clip.audioPath]) {
-          const peaks = extractWavWaveformPeaks(cached, 48);
-          if (peaks.length > 0) {
-            setWaveformByPath((prev) => ({ ...prev, [clip.audioPath]: peaks }));
+          const analysis = analyzeWavWaveform(cached, 48);
+          if (analysis) {
+            setWaveformByPath((prev) => ({ ...prev, [clip.audioPath]: analysis }));
           }
         }
         playback.play(cached, clip.clipId);
@@ -397,9 +402,9 @@ export default function VoiceDatasetInspectorApp({
           if (oldest) wavCacheRef.current.delete(oldest);
         }
         wavCacheRef.current.set(clip.audioPath, wavB64);
-        const peaks = extractWavWaveformPeaks(wavB64, 48);
-        if (peaks.length > 0) {
-          setWaveformByPath((prev) => ({ ...prev, [clip.audioPath]: peaks }));
+        const analysis = analyzeWavWaveform(wavB64, 48);
+        if (analysis) {
+          setWaveformByPath((prev) => ({ ...prev, [clip.audioPath]: analysis }));
         }
         playback.play(wavB64, clip.clipId);
       } catch (err) {
@@ -410,6 +415,24 @@ export default function VoiceDatasetInspectorApp({
     },
     [playback, waveformByPath]
   );
+
+  // When "Skip trailing silence" is active and a clip has >= 0.6s of dead trailing air,
+  // auto-stop playback cleanly at the end of the detected speech window.
+  useEffect(() => {
+    if (!skipTrailingSilence || !selectedClip) return;
+    if (playback.playingKey !== selectedClip.clipId) return;
+    const analysis = waveformByPath[selectedClip.audioPath];
+    if (!analysis) return;
+    const trailingDeadSecs = analysis.durationSecs - analysis.speechEndSecs;
+    if (trailingDeadSecs >= 0.6 && playback.currentTime >= analysis.speechEndSecs + 0.05) {
+      playback.stop();
+    }
+  }, [
+    skipTrailingSilence,
+    selectedClip,
+    playback,
+    waveformByPath,
+  ]);
 
   const handleRunAudit = useCallback(async () => {
     setAuditing(true);
@@ -699,7 +722,7 @@ export default function VoiceDatasetInspectorApp({
             title={
               state?.trainerAvailable
                 ? "Run Parakeet alignment & hygiene audit across all local clips"
-                : "Requires tools/whisper-lora + uv (or whisper-lora on PATH)"
+                : "Requires tools/voice-lora + uv (or voice-lora on PATH)"
             }
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/20 text-amber-200 border border-amber-500/40 hover:bg-amber-500/30 disabled:opacity-50 transition-colors"
           >
@@ -958,7 +981,15 @@ export default function VoiceDatasetInspectorApp({
                       ? Math.min(1, elapsed / totalDur)
                       : 0
                   : 0;
-                const peaks = waveformByPath[selectedClip.audioPath] ?? [];
+                const analysis = waveformByPath[selectedClip.audioPath];
+                const peaks = analysis?.peaks ?? [];
+                const leadingDeadSecs = analysis ? analysis.speechStartSecs : 0;
+                const trailingDeadSecs = analysis
+                  ? Math.max(0, analysis.durationSecs - analysis.speechEndSecs)
+                  : 0;
+                const hasOuterSilence =
+                  analysis != null &&
+                  (leadingDeadSecs >= 0.5 || trailingDeadSecs >= 0.6);
                 return (
                   <section
                     className={`rounded-xl border p-4 space-y-3 transition-colors ${
@@ -1053,78 +1084,141 @@ export default function VoiceDatasetInspectorApp({
 
                     {/* Interactive Waveform / Playback Progress Scrubber */}
                     {(peaks.length > 0 || isPlaying) && (
-                      <div
-                        role="slider"
-                        tabIndex={0}
-                        aria-label="Audio playback position"
-                        aria-valuemin={0}
-                        aria-valuemax={Math.round(totalDur * 10) / 10}
-                        aria-valuenow={Math.round(elapsed * 10) / 10}
-                        onClick={(e) => {
-                          if (!isPlaying) {
-                            void handleTogglePlay(selectedClip);
-                            return;
+                      <div className="space-y-1.5">
+                        <div
+                          role="slider"
+                          tabIndex={0}
+                          aria-label="Audio playback position"
+                          aria-valuemin={0}
+                          aria-valuemax={Math.round(totalDur * 10) / 10}
+                          aria-valuenow={Math.round(elapsed * 10) / 10}
+                          onClick={(e) => {
+                            if (!isPlaying) {
+                              void handleTogglePlay(selectedClip);
+                              return;
+                            }
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            if (rect.width > 0) {
+                              playback.seek((e.clientX - rect.left) / rect.width);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (!isPlaying) return;
+                            if (e.key === "ArrowRight") {
+                              e.preventDefault();
+                              playback.seek(Math.min(1, progress + 0.1));
+                            } else if (e.key === "ArrowLeft") {
+                              e.preventDefault();
+                              playback.seek(Math.max(0, progress - 0.1));
+                            }
+                          }}
+                          title={
+                            isPlaying
+                              ? "Click anywhere on the waveform to seek"
+                              : "Click to play clip"
                           }
-                          const rect = e.currentTarget.getBoundingClientRect();
-                          if (rect.width > 0) {
-                            playback.seek((e.clientX - rect.left) / rect.width);
-                          }
-                        }}
-                        onKeyDown={(e) => {
-                          if (!isPlaying) return;
-                          if (e.key === "ArrowRight") {
-                            e.preventDefault();
-                            playback.seek(Math.min(1, progress + 0.1));
-                          } else if (e.key === "ArrowLeft") {
-                            e.preventDefault();
-                            playback.seek(Math.max(0, progress - 0.1));
-                          }
-                        }}
-                        title={
-                          isPlaying
-                            ? "Click anywhere on the waveform to seek"
-                            : "Click to play clip"
-                        }
-                        className="cursor-pointer rounded-lg bg-zinc-950/80 border border-zinc-800/90 px-3 py-2 flex items-center gap-3 select-none"
-                      >
-                        {peaks.length > 0 ? (
-                          <div className="flex-1 h-8 flex items-center gap-[2px]">
-                            {peaks.map((amp, idx) => {
-                              const barFrac = (idx + 0.5) / peaks.length;
-                              const passed = isPlaying && barFrac <= progress;
-                              const activeBar =
-                                isPlaying &&
-                                Math.abs(barFrac - progress) < 1 / peaks.length;
-                              return (
+                          className="cursor-pointer rounded-lg bg-zinc-950/80 border border-zinc-800/90 px-3 py-2 flex items-center gap-3 select-none"
+                        >
+                          {peaks.length > 0 ? (
+                            <div className="relative flex-1 h-8 flex items-center gap-[2px]">
+                              {peaks.map((amp, idx) => {
+                                const barFrac = (idx + 0.5) / peaks.length;
+                                const inSpeechWindow =
+                                  !hasOuterSilence ||
+                                  (barFrac >= analysis.speechStartFrac &&
+                                    barFrac <= analysis.speechEndFrac);
+                                const passed = isPlaying && barFrac <= progress;
+                                const activeBar =
+                                  isPlaying &&
+                                  Math.abs(barFrac - progress) < 1 / peaks.length;
+                                return (
+                                  <span
+                                    key={idx}
+                                    className={`flex-1 rounded-full transition-colors duration-75 ${
+                                      activeBar
+                                        ? "bg-amber-300"
+                                        : passed
+                                          ? inSpeechWindow
+                                            ? "bg-amber-400"
+                                            : "bg-amber-400/40"
+                                          : inSpeechWindow
+                                            ? isPlaying
+                                              ? "bg-zinc-600"
+                                              : "bg-zinc-600/80"
+                                            : "bg-zinc-800/75"
+                                    }`}
+                                    style={{
+                                      height: `${Math.max(14, Math.round(amp * 100))}%`,
+                                    }}
+                                  />
+                                );
+                              })}
+                              {hasOuterSilence && analysis.speechStartFrac > 0.02 && (
                                 <span
-                                  key={idx}
-                                  className={`flex-1 rounded-full transition-colors duration-75 ${
-                                    activeBar
-                                      ? "bg-amber-300"
-                                      : passed
-                                        ? "bg-amber-400"
-                                        : isPlaying
-                                          ? "bg-zinc-700"
-                                          : "bg-zinc-700/75"
-                                  }`}
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute top-0 bottom-0 w-px bg-emerald-400/70"
                                   style={{
-                                    height: `${Math.max(14, Math.round(amp * 100))}%`,
+                                    left: `${analysis.speechStartFrac * 100}%`,
                                   }}
                                 />
-                              );
-                            })}
-                          </div>
-                        ) : (
-                          <div className="flex-1 h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-                            <div
-                              className="h-full bg-amber-400 rounded-full transition-[width] duration-75"
-                              style={{ width: `${Math.max(4, progress * 100)}%` }}
-                            />
+                              )}
+                              {hasOuterSilence && analysis.speechEndFrac < 0.98 && (
+                                <span
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute top-0 bottom-0 w-px bg-emerald-400/70"
+                                  style={{
+                                    left: `${analysis.speechEndFrac * 100}%`,
+                                  }}
+                                />
+                              )}
+                            </div>
+                          ) : (
+                            <div className="flex-1 h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+                              <div
+                                className="h-full bg-amber-400 rounded-full transition-[width] duration-75"
+                                style={{ width: `${Math.max(4, progress * 100)}%` }}
+                              />
+                            </div>
+                          )}
+                          <span className="text-[10px] font-mono tabular-nums text-zinc-400 shrink-0">
+                            {elapsed.toFixed(1)}s / {totalDur.toFixed(1)}s
+                          </span>
+                        </div>
+
+                        {hasOuterSilence && (
+                          <div
+                            data-testid="voice-trim-window-caption"
+                            className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-zinc-400"
+                          >
+                            <span>
+                              Training speech window:{" "}
+                              <span className="text-emerald-300 font-medium tabular-nums">
+                                {analysis.speechStartSecs.toFixed(1)}s–
+                                {analysis.speechEndSecs.toFixed(1)}s
+                              </span>
+                              {trailingDeadSecs >= 0.6 && (
+                                <>
+                                  {" "}
+                                  · {trailingDeadSecs.toFixed(1)}s trailing silence
+                                  auto-trimmed in training
+                                </>
+                              )}
+                            </span>
+                            {trailingDeadSecs >= 0.6 && (
+                              <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={skipTrailingSilence}
+                                  onChange={(e) =>
+                                    setSkipTrailingSilence(e.target.checked)
+                                  }
+                                  className="rounded border-zinc-600 bg-zinc-900 text-emerald-400 focus:ring-emerald-500/40"
+                                />
+                                Auto-stop at speech end
+                              </label>
+                            )}
                           </div>
                         )}
-                        <span className="text-[10px] font-mono tabular-nums text-zinc-400 shrink-0">
-                          {elapsed.toFixed(1)}s / {totalDur.toFixed(1)}s
-                        </span>
                       </div>
                     )}
                   </section>

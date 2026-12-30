@@ -1320,7 +1320,7 @@ pub(crate) async fn start_personal_lora_training(
 
     let child = tokio::task::spawn_blocking(move || -> Result<std::process::Child, String> {
         let trainer = personal_lora::discover_trainer_command().ok_or_else(|| {
-            "Standalone trainer (`tools/whisper-lora` + `uv` or `whisper-lora` on PATH) was not found."
+            "Standalone trainer (`tools/voice-lora` + `uv` or `voice-lora` on PATH) was not found."
                 .to_string()
         })?;
         trainer
@@ -1437,7 +1437,7 @@ pub(crate) async fn run_personal_lora_eval(
 
     let child = tokio::task::spawn_blocking(move || -> Result<std::process::Child, String> {
         let trainer = personal_lora::discover_trainer_command().ok_or_else(|| {
-            "Standalone trainer (`tools/whisper-lora` + `uv` or `whisper-lora` on PATH) was not found."
+            "Standalone trainer (`tools/voice-lora` + `uv` or `voice-lora` on PATH) was not found."
                 .to_string()
         })?;
         trainer
@@ -1585,58 +1585,6 @@ pub(crate) async fn clear_learned_vocabulary(state: State<'_, AppState>) -> Resu
     .await
     .map_err(|e| format!("dataset worker error: {e}"))?
     .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub(crate) async fn submit_voice_correction(
-    state: State<'_, AppState>,
-    card_id: String,
-    clip_id: Option<String>,
-    raw_text: String,
-    corrected_text: String,
-) -> Result<VoiceDatasetStats, String> {
-    let cleaned = corrected_text.trim().to_string();
-    if cleaned.is_empty() {
-        return Err("Corrected transcript cannot be empty".to_string());
-    }
-    let new_terms = extract_correction_new_terms(&raw_text, &cleaned);
-    let ds = state.voice_dataset.clone();
-    let raw_clone = raw_text.clone();
-    let cleaned_clone = cleaned.clone();
-    let stats = tokio::task::spawn_blocking(move || {
-        ds.record_user_correction(clip_id.as_deref(), &raw_clone, &cleaned_clone, &new_terms)?;
-        Ok::<VoiceDatasetStats, anyhow::Error>(ds.stats())
-    })
-    .await
-    .map_err(|e| format!("voice correction worker error: {e}"))?
-    .map_err(|e| e.to_string())?;
-
-    // Update the card body and mark it corrected in the HUD feed.
-    let updated = {
-        let mut guard = state.cards.write();
-        if let Some(card) = guard.iter_mut().find(|c| c.id == card_id) {
-            card.markdown = cleaned;
-            if !card.metadata.is_object() {
-                card.metadata = json!({});
-            }
-            if let Some(obj) = card.metadata.as_object_mut() {
-                obj.insert("corrected".to_string(), json!(true));
-                obj.entry("rawTranscript".to_string())
-                    .or_insert_with(|| json!(raw_text));
-            }
-            card.updated_at = Utc::now();
-            Some(card.clone())
-        } else {
-            None
-        }
-    };
-    if let Some(card) = updated {
-        let _ = state
-            .events_tx
-            .send(HudEvent::CardUpserted(Box::new(card)));
-    }
-
-    Ok(stats)
 }
 
 #[tauri::command]
@@ -3170,22 +3118,6 @@ pub(crate) async fn copy_agent_brief(
 }
 
 #[tauri::command]
-pub(crate) fn paste_context_to_app(
-    state: State<'_, AppState>,
-    context_override: Option<ContextOverride>,
-    include_transcript: Option<bool>,
-    raw_screenshot_only: Option<bool>,
-) {
-    spawn_paste_context(
-        state.inner().clone(),
-        "manual".to_string(),
-        context_override,
-        include_transcript.unwrap_or(false),
-        raw_screenshot_only.unwrap_or(false),
-    );
-}
-
-#[tauri::command]
 pub(crate) async fn start_voice_recording(state: State<'_, AppState>) -> Result<(), String> {
     if state.voice_flag.lock().is_some()
         || state.owner_enroll_capture_active.load(Ordering::SeqCst)
@@ -3835,13 +3767,6 @@ pub(crate) async fn unload_local_ai_worker(
 }
 
 #[tauri::command]
-pub(crate) fn list_attention_items(
-    state: State<'_, AppState>,
-) -> shared_types::AttentionQueueSnapshot {
-    crate::attention::current_snapshot(state.inner())
-}
-
-#[tauri::command]
 pub(crate) fn set_attention_flow_mode(
     state: State<'_, AppState>,
     enabled: bool,
@@ -3855,14 +3780,6 @@ pub(crate) async fn watch_current_orca_thread(
     state: State<'_, AppState>,
 ) -> Result<shared_types::AttentionQueueSnapshot, String> {
     crate::attention::watch_current_orca_thread_impl(state.inner()).await
-}
-
-#[tauri::command]
-pub(crate) fn push_attention_item(
-    state: State<'_, AppState>,
-    request: shared_types::PushAttentionItemRequest,
-) -> Result<shared_types::AttentionItem, String> {
-    crate::attention::upsert_item(state.inner(), request)
 }
 
 #[tauri::command]
@@ -3899,6 +3816,56 @@ pub(crate) async fn return_focus_to_previous_app(
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
     Ok(crate::background::return_focus_to_previous_app_impl(state.inner()).await)
+}
+
+#[tauri::command]
+pub(crate) async fn get_work_brief(
+    state: State<'_, AppState>,
+) -> Result<Option<context_engine::CachedWorkBrief>, String> {
+    let store = state.store.clone();
+    let aliases = state.settings.read().work_context.project_aliases.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<Option<context_engine::CachedWorkBrief>> {
+        if let Some(cached) = store.load_cached_work_brief()? {
+            return Ok(Some(cached));
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let data = store.build_work_brief_data(&aliases, None, now_ms)?;
+        let Some(md) = context_engine::render_deterministic_work_brief(&data, now_ms, 2200) else {
+            return Ok(None);
+        };
+        Ok(Some(context_engine::CachedWorkBrief {
+            generated_at_ms: now_ms,
+            source_max_episode_ms: data.source_max_episode_ms,
+            brief_markdown: md,
+            alias_fingerprint: context_engine::alias_fingerprint(&aliases),
+            is_llm_compiled: false,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn refresh_work_brief(
+    state: State<'_, AppState>,
+) -> Result<Option<context_engine::CachedWorkBrief>, String> {
+    crate::work_context::refresh_work_brief(state.inner(), true)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn list_thread_catchup_cards(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<context_engine::ThreadCatchupCard>, String> {
+    let store = state.store.clone();
+    let cap = limit.unwrap_or(20).clamp(1, 100);
+    tokio::task::spawn_blocking(move || store.list_thread_catchup_cards(cap))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

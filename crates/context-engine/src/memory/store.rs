@@ -2220,6 +2220,70 @@ impl ContextStore {
         Ok(super::work_traces::list_attention_events(&conn, limit)?)
     }
 
+    pub fn build_work_brief_data(
+        &self,
+        aliases: &[shared_types::ProjectAlias],
+        since_minutes: Option<u32>,
+        now_ms: i64,
+    ) -> anyhow::Result<super::work_brief::WorkBriefBuildData> {
+        let conn = self.db.lock();
+        super::work_brief::build_work_brief_data(&conn, aliases, since_minutes, now_ms)
+    }
+
+    pub fn load_cached_work_brief(&self) -> anyhow::Result<Option<super::work_brief::CachedWorkBrief>> {
+        let conn = self.db.lock();
+        super::work_brief::load_cached_work_brief(&conn)
+    }
+
+    pub fn save_cached_work_brief(
+        &self,
+        brief: &super::work_brief::CachedWorkBrief,
+    ) -> anyhow::Result<()> {
+        let conn = self.db.lock();
+        super::work_brief::save_cached_work_brief(&conn, brief)
+    }
+
+    pub fn upsert_thread_catchup_card(
+        &self,
+        card: super::work_brief::ThreadCatchupCard,
+    ) -> anyhow::Result<super::work_brief::ThreadCatchupCard> {
+        let conn = self.db.lock();
+        super::work_brief::upsert_thread_catchup_card(&conn, card)
+    }
+
+    pub fn get_thread_catchup_card(
+        &self,
+        thread_key: &str,
+    ) -> anyhow::Result<Option<super::work_brief::ThreadCatchupCard>> {
+        let conn = self.db.lock();
+        super::work_brief::get_thread_catchup_card(&conn, thread_key)
+    }
+
+    pub fn find_thread_catchup_by_context_key(
+        &self,
+        context_key: &str,
+    ) -> anyhow::Result<Option<super::work_brief::ThreadCatchupCard>> {
+        let conn = self.db.lock();
+        super::work_brief::find_thread_catchup_by_context_key(&conn, context_key)
+    }
+
+    pub fn list_thread_catchup_cards(
+        &self,
+        limit: usize,
+    ) -> anyhow::Result<Vec<super::work_brief::ThreadCatchupCard>> {
+        let conn = self.db.lock();
+        super::work_brief::list_thread_catchup_cards(&conn, limit)
+    }
+
+    pub fn record_thread_auto_rename(
+        &self,
+        thread_key: &str,
+        new_title: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.db.lock();
+        super::work_brief::record_thread_auto_rename(&conn, thread_key, new_title)
+    }
+
     pub fn record_work_event(
         &self,
         input: &super::work_traces::WorkEventInput,
@@ -2563,6 +2627,7 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     super::dev_telemetry::init_dev_telemetry_schema(conn)?;
     super::transcript_sessions::init_transcript_sessions_schema(conn)?;
     super::work_traces::init_work_traces_schema(conn)?;
+    super::work_brief::init_work_brief_schema(conn)?;
 
     // Migration / self-healing sync: if an older build wrote to `memory_fts` without updating
     // `fts_item_map`, rebuild `fts_item_map` atomically on open so rowid lookups are always exact.

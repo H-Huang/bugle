@@ -1,4 +1,4 @@
-"""Unit tests for the standalone whisper-lora pipeline (no network/model downloads required)."""
+"""Unit tests for the standalone voice-lora pipeline (no network/model downloads required)."""
 
 from __future__ import annotations
 
@@ -9,21 +9,21 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from whisper_lora.dataset import (
+from voice_lora.dataset import (
     WHISPER_SAMPLE_RATE,
     collect_samples,
     expand_weighted_samples,
     split_train_val,
     trim_silence,
 )
-from whisper_lora.evaluate import compute_wer_cer, evaluate_promotion_gate
-from whisper_lora.export_ggml import (
+from voice_lora.evaluate import compute_wer_cer, evaluate_promotion_gate
+from voice_lora.export_ggml import (
     GGML_MAGIC,
     map_hf_key_to_ggml,
     read_ggml_header_assets,
     write_ggml_model,
 )
-from whisper_lora.tiering import AdaptationTier, DatasetSummary, select_training_plan
+from voice_lora.tiering import AdaptationTier, DatasetSummary, select_training_plan
 
 
 def _write_tone_wav(path: Path, speech_secs: float = 1.5, pad_silence_secs: float = 0.0) -> None:
@@ -302,7 +302,7 @@ def test_ggml_key_mapping_and_binary_roundtrip(tmp_path: Path) -> None:
 
 
 def test_low_memory_profile_downgrades_large_model_and_gates_low_ram() -> None:
-    from whisper_lora.resources import (
+    from voice_lora.resources import (
         SystemResources,
         parse_linux_meminfo,
         parse_macos_vm_stat,
@@ -360,12 +360,12 @@ Pages purgeable:                                   0.
 def test_background_readiness_gates_and_launchd_plist(tmp_path: Path) -> None:
     import plistlib
 
-    from whisper_lora.background import (
+    from voice_lora.background import (
         BackgroundPolicy,
         evaluate_background_readiness,
         render_launchd_plist,
     )
-    from whisper_lora.resources import SystemResources
+    from voice_lora.resources import SystemResources
 
     summary = DatasetSummary(
         total_clips=80, gold_clips=10, silver_clips=5, pseudo_clips=65, total_speech_secs=500.0

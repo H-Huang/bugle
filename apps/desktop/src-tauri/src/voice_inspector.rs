@@ -17,7 +17,6 @@ use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 use crate::AppState;
 
-pub const VOICE_INSPECTOR_WINDOW_LABEL: &str = "data-explorer";
 pub const DATA_EXPLORER_WINDOW_LABEL: &str = "data-explorer";
 const AUDIT_CACHE_FILENAME: &str = "audit-cache.json";
 
@@ -590,7 +589,7 @@ pub async fn run_voice_dataset_audit(
 
     tokio::task::spawn_blocking(move || -> Result<VoiceInspectorState, String> {
         let trainer = personal_lora::discover_trainer_command().ok_or_else(|| {
-            "Standalone trainer (`tools/whisper-lora` + `uv` or `whisper-lora` on PATH) was not found."
+            "Standalone trainer (`tools/voice-lora` + `uv` or `voice-lora` on PATH) was not found."
                 .to_string()
         })?;
         let mut args = vec![

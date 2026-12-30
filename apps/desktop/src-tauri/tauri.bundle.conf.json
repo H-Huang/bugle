@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "externalBin": [
+      "binaries/bugle-llm",
+      "binaries/bugle-mcp"
+    ]
+  }
+}

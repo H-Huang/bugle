@@ -2537,68 +2537,6 @@ where
     Ok((res.text, res.inference_ms, res.model_id))
 }
 
-/// Low-latency direct-PCM transcription for live streaming dictation.
-/// Skips WAV encode/decode, reuses the persistent Metal WhisperState, and returns `(transcript, inference_ms)`.
-pub async fn transcribe_embedded_whisper_pcm<F>(
-    config: &SttConfig,
-    pcm_16k: Vec<f32>,
-    streaming_mode: bool,
-    on_download_progress: F,
-) -> Result<(String, f64)>
-where
-    F: FnMut(DownloadProgress) + Send,
-{
-    let (text, ms, _) = transcribe_embedded_whisper_pcm_with_options(
-        config,
-        pcm_16k,
-        None,
-        streaming_mode,
-        streaming_mode,
-        None,
-        on_download_progress,
-    )
-    .await?;
-    Ok((text, ms))
-}
-
-/// Low-latency direct-PCM transcription with optional rolling `initial_prompt` context.
-/// Used by Call Mode for both real-time streaming interim captions and zero-WAV finalized chunks.
-pub async fn transcribe_embedded_whisper_pcm_with_prompt<F>(
-    config: &SttConfig,
-    pcm_16k: Vec<f32>,
-    initial_prompt: Option<&str>,
-    streaming_mode: bool,
-    on_download_progress: F,
-) -> Result<(String, f64)>
-where
-    F: FnMut(DownloadProgress) + Send,
-{
-    let (text, ms, _) = transcribe_embedded_whisper_pcm_with_options(
-        config,
-        pcm_16k,
-        initial_prompt,
-        streaming_mode,
-        streaming_mode,
-        None,
-        on_download_progress,
-    )
-    .await?;
-    Ok((text, ms))
-}
-
-/// Transcribe 16kHz PCM WAV audio using the embedded in-process whisper.cpp engine.
-/// Automatically downloads the configured curated model if not present on disk.
-pub async fn transcribe_embedded_whisper<F>(
-    config: &SttConfig,
-    wav_bytes: &[u8],
-    on_download_progress: F,
-) -> Result<String>
-where
-    F: FnMut(DownloadProgress) + Send,
-{
-    transcribe_embedded_whisper_with_prompt(config, wav_bytes, None, on_download_progress).await
-}
-
 /// Transcribe 16kHz PCM WAV audio with optional rolling `initial_prompt` context so
 /// consecutive call chunks preserve technical terms, names, and sentence continuity.
 pub async fn transcribe_embedded_whisper_with_prompt<F>(

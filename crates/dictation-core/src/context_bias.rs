@@ -456,10 +456,6 @@ impl ContextBiasTrie {
         self.term_count
     }
 
-    pub fn node_count(&self) -> usize {
-        self.nodes.len()
-    }
-
     fn insert_sequence(&mut self, tokenizer: &BpeTokenizer, seq: &[usize], is_canonical: bool) {
         let seq_len = seq.len();
         let mut cur = 0usize;

@@ -3,8 +3,10 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/H-Huang/bugle/main/scripts/install-macos.sh | bash
-#   ./scripts/install-macos.sh            # install latest release
-#   ./scripts/install-macos.sh v0.1.0     # install a specific release tag
+#   ./scripts/install-macos.sh            # install latest stable release
+#   ./scripts/install-macos.sh --beta     # install latest beta/RC prerelease
+#   ./scripts/install-macos.sh --nightly  # install latest nightly prerelease
+#   ./scripts/install-macos.sh v0.2.0     # install a specific release tag
 
 set -euo pipefail
 
@@ -33,6 +35,25 @@ case "$ARCH" in
     ;;
 esac
 
+# Resolve --beta / --nightly via their rolling updater manifest's version tag.
+if [[ "$VERSION" == "--beta" || "$VERSION" == "beta" || "$VERSION" == "--nightly" || "$VERSION" == "nightly" ]]; then
+  CHANNEL="${VERSION#--}"
+  MANIFEST_URL="https://github.com/${REPO}/releases/download/${CHANNEL}/latest.json"
+  echo "==> Resolving latest ${CHANNEL} release..."
+  MANIFEST_JSON="$(curl -fsSL "$MANIFEST_URL" 2>/dev/null || true)"
+  RESOLVED_VER="$(
+    printf '%s\n' "$MANIFEST_JSON" \
+      | grep -Eo '"version"[[:space:]]*:[[:space:]]*"[^"]+"' \
+      | head -n 1 \
+      | sed -E 's/^"version"[[:space:]]*:[[:space:]]*"([^"]+)"$/\1/'
+  )"
+  if [[ -z "$RESOLVED_VER" ]]; then
+    echo "Error: no published ${CHANNEL} release manifest found at ${MANIFEST_URL}." >&2
+    exit 1
+  fi
+  VERSION="v${RESOLVED_VER#v}"
+fi
+
 if [[ "$VERSION" == "latest" ]]; then
   API_URL="https://api.github.com/repos/${REPO}/releases/latest"
 else
@@ -47,22 +68,26 @@ if [[ -z "$RELEASE_JSON" ]]; then
   exit 1
 fi
 
-DMG_URL="$(
+extract_download_url() {
+  local pattern="$1"
   printf '%s\n' "$RELEASE_JSON" \
     | grep -Eo '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' \
     | sed -E 's/^"browser_download_url"[[:space:]]*:[[:space:]]*"([^"]+)"$/\1/' \
-    | grep -F "$ASSET_SUFFIX" \
-    | head -n 1
-)"
+    | grep -F "$pattern" \
+    | head -n 1 || true
+}
 
+DMG_URL="$(extract_download_url "$ASSET_SUFFIX")"
 if [[ -z "$DMG_URL" ]]; then
   echo "Error: no macOS installer matching '*${ASSET_SUFFIX}' was found in release '${VERSION}'." >&2
   exit 1
 fi
+CHECKSUMS_URL="$(extract_download_url "SHA256SUMS.txt")"
 
 TMP_DIR="$(mktemp -d /tmp/bugle-install.XXXXXX)"
 MOUNT_DIR="${TMP_DIR}/mnt"
-DMG_PATH="${TMP_DIR}/bugle.dmg"
+DMG_NAME="$(basename "$DMG_URL")"
+DMG_PATH="${TMP_DIR}/${DMG_NAME}"
 mkdir -p "$MOUNT_DIR"
 
 cleanup() {
@@ -73,8 +98,27 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> Downloading $(basename "$DMG_URL")..."
+echo "==> Downloading ${DMG_NAME}..."
 curl -fL --progress-bar "$DMG_URL" -o "$DMG_PATH"
+
+if [[ -n "$CHECKSUMS_URL" ]]; then
+  echo "==> Verifying SHA-256 checksum..."
+  CHECKSUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
+  curl -fsSL "$CHECKSUMS_URL" -o "$CHECKSUMS_PATH"
+  EXPECTED_SHA="$(awk -v file="$DMG_NAME" '$2 == file { print $1; exit }' "$CHECKSUMS_PATH")"
+  if [[ -n "$EXPECTED_SHA" ]]; then
+    ACTUAL_SHA="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
+    if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+      echo "Error: SHA-256 checksum mismatch for ${DMG_NAME}!" >&2
+      echo "  expected: ${EXPECTED_SHA}" >&2
+      echo "  actual:   ${ACTUAL_SHA}" >&2
+      exit 1
+    fi
+    echo "    SHA-256 verified (${ACTUAL_SHA:0:12}…)."
+  else
+    echo "    Warning: ${DMG_NAME} not listed in SHA256SUMS.txt; continuing."
+  fi
+fi
 
 echo "==> Mounting disk image..."
 hdiutil attach "$DMG_PATH" -nobrowse -quiet -mountpoint "$MOUNT_DIR"
@@ -108,8 +152,10 @@ echo "==> Installing to ${DEST_APP}..."
 rm -rf "$DEST_APP"
 ditto "$SRC_APP" "$DEST_APP"
 
-# Remove macOS download quarantine attribute so unsigned alpha builds open cleanly without Gatekeeper errors.
-xattr -cr "$DEST_APP" 2>/dev/null || true
+# Only strip quarantine when the bundle is not Developer-ID notarized yet.
+if ! spctl --assess --type execute "$DEST_APP" >/dev/null 2>&1; then
+  xattr -cr "$DEST_APP" 2>/dev/null || true
+fi
 
 echo ""
 echo "Installed Bugle to ${DEST_APP}."

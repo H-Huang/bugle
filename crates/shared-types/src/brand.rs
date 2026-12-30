@@ -4,7 +4,7 @@
 //! files). Legacy names/slugs remain recognized for self-window matching, MCP cleanup, and one-time
 //! data-directory migration so existing installs keep all settings, models, and clips.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 include!(concat!(env!("OUT_DIR"), "/brand_generated.rs"));
 
@@ -15,44 +15,6 @@ pub fn mcp_binary_filename() -> String {
     } else {
         MCP_BINARY_NAME.to_string()
     }
-}
-
-/// Primary app config directory (`<config_dir>/<APP_SLUG>`, falling back to `.` if unavailable).
-pub fn app_config_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(APP_SLUG)
-}
-
-/// Primary local data directory (`<data_local_dir>/<APP_SLUG>`, falling back to `.` if unavailable).
-pub fn app_data_local_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(APP_SLUG)
-}
-
-/// Primary OS cache directory (`<cache_dir>/<APP_SLUG>`), if available.
-pub fn app_cache_dir() -> Option<PathBuf> {
-    dirs::cache_dir().map(|d| d.join(APP_SLUG))
-}
-
-/// Cross-platform dot-cache directory (`~/.cache/<APP_SLUG>`), if a home directory is available.
-pub fn app_dot_cache_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".cache").join(APP_SLUG))
-}
-
-/// Default saved Dashcam clips directory (`~/Documents/<CLIPS_FOLDER_NAME>/Clips`).
-pub fn app_clips_dir() -> PathBuf {
-    dirs::document_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(CLIPS_FOLDER_NAME)
-        .join("Clips")
-}
-
-/// Temp directory namespaced under `<APP_SLUG>`.
-pub fn app_temp_dir() -> PathBuf {
-    std::env::temp_dir().join(APP_SLUG)
 }
 
 /// All recognized product display names (current `APP_NAME` + any distinct `LEGACY_NAMES`).

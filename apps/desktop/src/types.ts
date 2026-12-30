@@ -384,41 +384,6 @@ export interface DashcamStatus {
   hotMomentBytes?: number;
 }
 
-export interface MemorySearchHit {
-  kind: string;
-  id: string;
-  timestamp: string;
-  appName?: string | null;
-  windowTitle?: string | null;
-  url?: string | null;
-  speakerLabel?: string | null;
-  snippet: string;
-  score: number;
-  screenshotPath?: string | null;
-}
-
-export type TimelineItem =
-  | {
-      kind: "screen";
-      id: string;
-      timestamp: string;
-      appName: string;
-      windowTitle: string;
-      url?: string | null;
-      contextLabel?: string | null;
-      excerpt: string;
-      screenshotPath?: string | null;
-      redacted: boolean;
-    }
-  | {
-      kind: "transcript";
-      id: string;
-      timestamp: string;
-      speaker: "user" | "system";
-      speakerLabel: string;
-      text: string;
-    };
-
 export interface SavedDashcamClip {
   id: string;
   title: string;
@@ -795,6 +760,46 @@ export interface AppSettings {
   traceSharing?: TraceSharingConfig;
   updater?: UpdaterSettings;
   ghostCursor?: GhostCursorSettings;
+  workContext?: WorkContextSettings;
+}
+
+export interface ProjectAlias {
+  alias: string;
+  name: string;
+  mission: string;
+}
+
+export interface WorkContextSettings {
+  workBriefEnabled: boolean;
+  threadReentryCardEnabled: boolean;
+  reentryAwayMins: number;
+  autoRenameAgentThreads: boolean;
+  projectAliases: ProjectAlias[];
+}
+
+export interface CachedWorkBrief {
+  generatedAtMs: number;
+  sourceMaxEpisodeMs: number;
+  briefMarkdown: string;
+  aliasFingerprint: string;
+  isLlmCompiled: boolean;
+}
+
+export interface ThreadCatchupCard {
+  threadKey: string;
+  contextKey?: string | null;
+  sourceKind: string;
+  displaySource: string;
+  initialTitle: string;
+  observedTitle: string;
+  liveTitle: string;
+  whatHappened: string;
+  nextStep: string;
+  lastTurnHash: string;
+  isLlmRefined: boolean;
+  lastAutoRenamedTitle?: string | null;
+  userTitleLocked: boolean;
+  updatedAtMs: number;
 }
 
 export type GhostCursorPacing = "cautious" | "balanced" | "fast";
@@ -1023,20 +1028,6 @@ export interface AttentionItem {
   createdAt: string;
   updatedAt: string;
   expiresAt?: string | null;
-}
-
-export interface PushAttentionItemRequest {
-  dedupeKey?: string | null;
-  sourceId?: string | null;
-  sourceLabel?: string | null;
-  priority?: AttentionPriority;
-  reason?: string | null;
-  title: string;
-  subtitle?: string | null;
-  preview?: string;
-  focusTarget: AttentionFocusTarget;
-  autoResolve?: AttentionAutoResolve | null;
-  ttlSecs?: number | null;
 }
 
 export type AttentionAutoNextMode = "needsInput" | "allWaiting";

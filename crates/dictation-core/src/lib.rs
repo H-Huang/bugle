@@ -83,5 +83,5 @@ pub use voiceprint::{
 };
 pub use wake_word::{
     build_wake_word_whisper_prompt, match_leading_wake_word, parse_wake_word_variants,
-    primary_wake_word, strip_leading_wake_word, WakeWordMatch, DEFAULT_WAKE_WORD,
+    strip_leading_wake_word, WakeWordMatch, DEFAULT_WAKE_WORD,
 };

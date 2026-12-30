@@ -1,4 +1,4 @@
-"""CLI entrypoint for `whisper-lora` (`inspect`, `train`, `eval`, `export`, `background`)."""
+"""CLI entrypoint for `voice-lora` (`parakeet`, `inspect`, `train`, `eval`, `export`, `background`)."""
 
 from __future__ import annotations
 
@@ -58,8 +58,8 @@ def _add_dataset_args(parser: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="whisper-lora",
-        description="Data-gated personal Whisper LoRA training, regression eval, GGML export, and non-disruptive background worker.",
+        prog="voice-lora",
+        description="Data-gated personal Voice LoRA training (Parakeet TDT & Whisper), regression eval, export, and non-disruptive background worker.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

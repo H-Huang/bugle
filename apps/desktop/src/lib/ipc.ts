@@ -39,6 +39,7 @@ import type {
   AttentionQueueSnapshot,
   AudioInputDeviceInfo,
   BootstrapState,
+  CachedWorkBrief,
   CallInspectLens,
   ContextOverride,
   ContextSnapshot,
@@ -54,6 +55,7 @@ import type {
   InstalledAdapter,
   InstalledTool,
   ResolvedAdapter,
+  ThreadCatchupCard,
   McpClientStatus,
   McpInstallResult,
   McpToolUsageAnalyticsSummary,
@@ -79,7 +81,6 @@ import type {
   PersonalLoraStatus,
   PromptBarVoiceEvent,
   ProviderKind,
-  PushAttentionItemRequest,
   RecentWindowEntry,
   RecordAssistMode,
   RecordWordCorrectionResult,
@@ -351,12 +352,6 @@ export const api = {
   clearVoiceDataset: () => invoke<VoiceDatasetStats>("clear_voice_dataset"),
   clearLearnedVocabulary: () =>
     invoke<VoiceDatasetStats>("clear_learned_vocabulary"),
-  submitVoiceCorrection: (args: {
-    cardId: string;
-    clipId?: string | null;
-    rawText: string;
-    correctedText: string;
-  }) => invoke<VoiceDatasetStats>("submit_voice_correction", args),
   flagDictationDrop: (args: {
     cardId: string;
     expectedNote?: string | null;
@@ -554,10 +549,6 @@ export const api = {
     invoke<ToolRouteState>("set_tool_overrides", { overrides }),
   setVoiceAppAction: (appName: string, action: "type" | "ask" | "auto") =>
     invoke<ToolRouteState>("set_voice_app_action", { appName, action }),
-  getAlwaysOnVoiceStatus: () =>
-    invoke<AlwaysOnVoiceStatus>("get_always_on_voice_status"),
-  setAlwaysOnVoiceMuted: (muted: boolean) =>
-    invoke<AlwaysOnVoiceStatus>("set_always_on_voice_muted", { muted }),
   toggleAlwaysOnVoiceMute: () =>
     invoke<AlwaysOnVoiceStatus>("toggle_always_on_voice_mute"),
   listInstalledTools: () => invoke<InstalledTool[]>("list_installed_tools"),
@@ -706,16 +697,6 @@ export const api = {
           : null,
       contextOverride: args?.contextOverride ?? null,
     }),
-  pasteContextToApp: (args?: {
-    contextOverride?: ContextOverride | null;
-    includeTranscript?: boolean;
-    rawScreenshotOnly?: boolean;
-  }) =>
-    invoke<void>("paste_context_to_app", {
-      contextOverride: args?.contextOverride ?? null,
-      includeTranscript: args?.includeTranscript ?? false,
-      rawScreenshotOnly: args?.rawScreenshotOnly ?? false,
-    }),
   startVoiceRecording: () => invoke<void>("start_voice_recording"),
   stopVoiceAndSubmit: () => invoke<void>("stop_voice_and_submit"),
   setPromptBarFocused: (focused: boolean) =>
@@ -778,8 +759,6 @@ export const api = {
       channel: args?.channel ?? null,
       restartAfter: args?.restartAfter ?? true,
     }),
-  listAttentionItems: () =>
-    invoke<AttentionQueueSnapshot>("list_attention_items"),
   setAttentionFlowMode: (enabled: boolean, appScope?: string | null) =>
     invoke<AttentionQueueSnapshot>("set_attention_flow_mode", {
       enabled,
@@ -787,8 +766,6 @@ export const api = {
     }),
   watchCurrentOrcaThread: () =>
     invoke<AttentionQueueSnapshot>("watch_current_orca_thread"),
-  pushAttentionItem: (request: PushAttentionItemRequest) =>
-    invoke<AttentionItem>("push_attention_item", { request }),
   focusAttentionItem: (id: string) =>
     invoke<boolean>("focus_attention_item", { id }),
   focusNextAttentionItem: () =>
@@ -1393,6 +1370,12 @@ export const api = {
       button: args.button ?? "left",
       clickCount: args.clickCount ?? 1,
       label: args.label ?? null,
+    }),
+  getWorkBrief: () => invoke<CachedWorkBrief | null>("get_work_brief"),
+  refreshWorkBrief: () => invoke<CachedWorkBrief | null>("refresh_work_brief"),
+  listThreadCatchupCards: (limit?: number) =>
+    invoke<ThreadCatchupCard[]>("list_thread_catchup_cards", {
+      limit: limit ?? 20,
     }),
   onAnchorPillState: (
     cb: (payload: AnchorPillPayload) => void

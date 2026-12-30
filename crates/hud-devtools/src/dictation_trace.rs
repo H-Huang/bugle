@@ -568,7 +568,6 @@ impl DictationTraceRecorder {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn record_turn_eval(
         &mut self,
         candidate: &str,

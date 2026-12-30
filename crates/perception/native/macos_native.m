@@ -4704,35 +4704,6 @@ char *hud_macos_copy_selected_text_from_pid(int32_t target_pid) {
     }
 }
 
-// Copies raw PNG image bytes onto the macOS general pasteboard (NSPasteboardTypePNG)
-// so Cmd+V pastes the screenshot directly into Orca, browsers, Slack, IDEs, etc.
-bool hud_macos_copy_png_to_clipboard(const uint8_t *bytes, size_t len) {
-    if (bytes == NULL || len == 0) {
-        return false;
-    }
-
-    @autoreleasepool {
-        NSData *pngData = [NSData dataWithBytes:bytes length:len];
-        if (pngData == nil || pngData.length == 0) {
-            return false;
-        }
-
-        __block BOOL ok = NO;
-        dispatch_block_t copyBlock = ^{
-            NSPasteboard *pb = [NSPasteboard generalPasteboard];
-            [pb clearContents];
-            ok = [pb setData:pngData forType:NSPasteboardTypePNG];
-        };
-
-        if ([NSThread isMainThread]) {
-            copyBlock();
-        } else {
-            dispatch_sync(dispatch_get_main_queue(), copyBlock);
-        }
-        return ok ? true : false;
-    }
-}
-
 // --- Native macOS System / Call Audio Capture ---
 // Uses CoreAudio Process Tap (`AudioHardwareCreateProcessTap`, macOS 14.2+) by default so Record
 // mode captures system audio with ZERO ScreenCaptureKit stream (no purple screen-recording pill
@@ -6536,10 +6507,6 @@ static void hud_coreml_spk_clear_cache_locked(void) {
     g_coreml_spk_cached_bins = 0;
     g_coreml_spk_cached_out = nil;
     g_coreml_spk_cached_opts = nil;
-}
-
-bool hud_macos_coreml_speaker_is_loaded(void) {
-    return atomic_load(&g_coreml_spk_loaded);
 }
 
 void hud_macos_coreml_speaker_input_spec(int32_t *out_rank, int32_t *out_frames, int32_t *out_bins) {

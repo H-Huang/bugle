@@ -6,7 +6,6 @@
 //! strictly behind `#[cfg(target_os = "linux")]`.
 
 /// Official AT-SPI2 `AtspiStateType` bit positions (`atspi/atspi-constants.h`).
-pub const ATSPI_STATE_ACTIVE: u32 = 1;
 pub const ATSPI_STATE_EDITABLE: u32 = 7;
 pub const ATSPI_STATE_FOCUSED: u32 = 12;
 pub const ATSPI_STATE_READ_ONLY: u32 = 41;

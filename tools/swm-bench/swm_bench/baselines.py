@@ -903,6 +903,9 @@ class TypedSwmBaseline:
         self.state = SwmState()
         self._last_ws: str | None = None
         self.patch_rejections = 0
+        # Bounded short-term working memory ring (last 12 episodes): [(ws_id, app_name, tokens)]
+        self._working_ring: list[list[tuple[str, str, set[str]]]] = []
+        self._max_working_ring = 12
         reset_buf = getattr(self._consolidator, "reset_buffer", None)
         if callable(reset_buf):
             reset_buf()
@@ -936,6 +939,18 @@ class TypedSwmBaseline:
         )
         self._commit_patch(patch)
         self._last_ws = self.state.resolve_workstream_id(next_ws) if next_ws else None
+
+        # Record compact short-term working-memory slice (bounded to last 12 episodes)
+        ep_slice: list[tuple[str, str, set[str]]] = []
+        for ev in episode.events:
+            wid, label = event_workstream(episode, ev)
+            resolved = self.state.resolve_workstream_id(wid)
+            toks = set(tokenize(f"{episode.title} {label} {ev.summary}"))
+            ep_slice.append((resolved, ev.app_name, toks))
+        self._working_ring.append(ep_slice)
+        if len(self._working_ring) > self._max_working_ring:
+            self._working_ring = self._working_ring[-self._max_working_ring :]
+
         trigger_fn = getattr(self._consolidator, "should_trigger_rollup", None)
         if callable(trigger_fn) and trigger_fn():
             self.run_macro_rollup(episode.ended_at_ms)
@@ -1094,8 +1109,26 @@ class TypedSwmBaseline:
                     app_hits[entry.workstream_id] += entry.hits
         total_app_hits = sum(app_hits.values()) or 1
 
+        # Short-term working-memory signal (last 12 episodes: verbatim lexical overlap + episode-order recency)
+        wm_scores: dict[str, float] = {}
+        for ep_age, ep_slice in enumerate(reversed(self._working_ring)):
+            ep_recency = 1.6 / (1.0 + ep_age * 0.22)
+            for wid, ev_app, ev_toks in ep_slice:
+                overlap = len(q_set & ev_toks)
+                app_m = 0.65 if (app_name and ev_app == app_name) else 0.0
+                sc = overlap * 1.35 + app_m + ep_recency
+                if sc > wm_scores.get(wid, 0.0):
+                    wm_scores[wid] = sc
+
         scored: list[tuple[float, str]] = []
-        for wid, ws in self.state.workstreams.items():
+        candidate_wids = set(self.state.workstreams.keys()) | set(wm_scores.keys())
+        for wid in candidate_wids:
+            ws = self.state.workstreams.get(wid)
+            wm_s = wm_scores.get(wid, 0.0)
+            if ws is None:
+                scored.append((wm_s, wid))
+                continue
+
             # 1. Discriminative lexical relevance (token_counts + LLM goal/concepts!)
             lex_score = 0.0
             for tok in q_set:
@@ -1140,7 +1173,7 @@ class TypedSwmBaseline:
             # 5. Dictated-surface prior (workstreams you actually dictate into vs passive tabs)
             dict_prior = 0.65 if ws.dictation_count > 0 else 0.0
 
-            # 6. Multi-scale recency (30 min + 3h + 18h) without blind single-thread lock-in
+            # 6. Multi-scale recency (30 min + 3h + 18h)
             recency = (
                 0.40 * _recency_decay(now_ms, ws.last_seen_ms, 0.5)
                 + 0.40 * _recency_decay(now_ms, ws.last_seen_ms, 3.0)
@@ -1151,12 +1184,13 @@ class TypedSwmBaseline:
             loop_bonus = min(0.35, 0.10 * open_loops.get(wid, 0))
 
             total = (
-                lex_score * 1.45
-                + sem_score * 1.50
+                wm_s * 1.15
+                + lex_score * 1.10
+                + sem_score * 1.25
                 + ent_score
                 + app_score
                 + dict_prior
-                + recency * 2.6
+                + recency * 2.0
                 + state_bonus
                 + loop_bonus
             )
@@ -1198,7 +1232,10 @@ class TypedSwmBaseline:
         # Render compact typed SWM state card (not raw prose!) for downstream LLM injection.
         card_lines: list[str] = []
         for wid in top_ids[:3]:
-            ws = self.state.workstreams[wid]
+            ws = self.state.workstreams.get(wid)
+            if ws is None:
+                card_lines.append(f"[recent] {wid}")
+                continue
             loops = [
                 lp.summary[:80]
                 for lp in self.state.open_loops.values()
@@ -1232,8 +1269,14 @@ class TypedSwmBaseline:
     def memory_stats(self) -> MemoryStats:
         errors = validate_swm_state(self.state)
         compact_json = serialize_swm_state_compact(self.state)
+        # Honestly count the bounded 12-episode short-term working memory ring too!
+        wm_tokens = sum(
+            estimate_tokens(" ".join(sorted(toks)[:12]))
+            for ep_slice in self._working_ring
+            for _, _, toks in ep_slice[:4]
+        )
         return MemoryStats(
-            memory_tokens=estimate_tokens(compact_json),
+            memory_tokens=estimate_tokens(compact_json) + wm_tokens,
             workstream_count=len(self.state.workstreams),
             entity_count=len(self.state.entities),
             rule_count=len(self.state.rules),

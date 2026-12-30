@@ -459,12 +459,6 @@ fn resolve_process_cwd(pid: u32) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-#[allow(dead_code)]
-fn resolve_process_cwd(_pid: u32) -> Option<String> {
-    None
-}
-
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 struct CachedTerminalProcess {
     pid: u32,

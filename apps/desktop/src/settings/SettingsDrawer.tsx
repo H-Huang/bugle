@@ -60,6 +60,7 @@ import type {
   AppResourceUsage,
   AppSettings,
   AudioInputDeviceInfo,
+  CachedWorkBrief,
   DashcamSettings,
   DashcamStatus,
   DevRecorderStats,
@@ -86,6 +87,7 @@ import type {
   VoiceDataCollectionMode,
   VoiceDatasetStats,
   WhisperModelInfo,
+  WorkContextSettings,
 } from "../types";
 import {
   ChipInput,
@@ -171,6 +173,14 @@ const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
   ignoredAudioApps: ["Spotify", "Music", "Apple Music", "Tidal"],
   clipsDir: null,
   saveRawAudioInClips: false,
+};
+
+const DEFAULT_WORK_CONTEXT_SETTINGS: WorkContextSettings = {
+  workBriefEnabled: true,
+  threadReentryCardEnabled: true,
+  reentryAwayMins: 3,
+  autoRenameAgentThreads: false,
+  projectAliases: [],
 };
 
 const DEFAULT_ANCHOR_LOCAL_MODEL = {
@@ -433,7 +443,16 @@ export const SettingsDrawer = memo(function SettingsDrawer({
       ...DEFAULT_DASHCAM_SETTINGS,
       ...(settings.dashcam ?? {}),
     },
+    workContext: {
+      ...DEFAULT_WORK_CONTEXT_SETTINGS,
+      ...(settings.workContext ?? {}),
+    },
   }));
+  const [newAliasSlug, setNewAliasSlug] = useState("");
+  const [newAliasName, setNewAliasName] = useState("");
+  const [newAliasMission, setNewAliasMission] = useState("");
+  const [workBriefPreview, setWorkBriefPreview] = useState<CachedWorkBrief | null>(null);
+  const [workBriefLoading, setWorkBriefLoading] = useState(false);
   const [retentionHoursText, setRetentionHoursText] = useState(
     String(
       settings.dashcam?.retentionHours ?? DEFAULT_DASHCAM_SETTINGS.retentionHours
@@ -4756,6 +4775,270 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                 </SettingRow>
 
                 <SettingRow
+                  settingId="work-brief-enabled"
+                  highlighted={highlightedSettingId === "work-brief-enabled"}
+                  title="Multi-Day Work Brief (Ask HUD)"
+                  description='Maintains a compact Projects → Themes brief across days so asking "What am I working on?" or "What are my top priorities?" sees beyond your last few episodes.'
+                  vertical
+                  badge={
+                    <ToggleSwitch
+                      tone="sky"
+                      ariaLabel="Multi-Day Work Brief"
+                      checked={
+                        draft.workContext?.workBriefEnabled ??
+                        DEFAULT_WORK_CONTEXT_SETTINGS.workBriefEnabled
+                      }
+                      onChange={(workBriefEnabled) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          workContext: {
+                            ...DEFAULT_WORK_CONTEXT_SETTINGS,
+                            ...(prev.workContext ?? {}),
+                            workBriefEnabled,
+                          },
+                        }))
+                      }
+                    />
+                  }
+                >
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] text-slate-400">
+                        Project Aliases (map old folder slugs to canonical names)
+                      </span>
+                      <button
+                        type="button"
+                        disabled={workBriefLoading}
+                        onClick={async () => {
+                          setWorkBriefLoading(true);
+                          try {
+                            const brief = await api.refreshWorkBrief();
+                            setWorkBriefPreview(brief);
+                          } catch {
+                            // Ignore transient refresh errors in UI
+                          } finally {
+                            setWorkBriefLoading(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] text-slate-200 hover:bg-white/10 disabled:opacity-50"
+                      >
+                        {workBriefLoading ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3 w-3" />
+                        )}
+                        Refresh Brief
+                      </button>
+                    </div>
+                    {(draft.workContext?.projectAliases ?? []).length > 0 && (
+                      <div className="space-y-1">
+                        {(draft.workContext?.projectAliases ?? []).map((item, idx) => (
+                          <div
+                            key={`${item.alias}-${idx}`}
+                            className="flex items-center justify-between gap-2 rounded border border-white/10 bg-black/25 px-2 py-1 text-[10.5px]"
+                          >
+                            <div className="min-w-0 truncate text-slate-200">
+                              <span className="font-mono text-slate-400">
+                                {item.alias}
+                              </span>
+                              <span className="mx-1.5 text-slate-500">→</span>
+                              <span className="font-medium text-sky-200">
+                                {item.name}
+                              </span>
+                              {item.mission ? (
+                                <span className="ml-1.5 text-slate-400">
+                                  · {item.mission}
+                                </span>
+                              ) : null}
+                            </div>
+                            <button
+                              type="button"
+                              aria-label={`Remove alias ${item.alias}`}
+                              onClick={() =>
+                                commitDraft((prev) => {
+                                  const wc = {
+                                    ...DEFAULT_WORK_CONTEXT_SETTINGS,
+                                    ...(prev.workContext ?? {}),
+                                  };
+                                  return {
+                                    ...prev,
+                                    workContext: {
+                                      ...wc,
+                                      projectAliases: wc.projectAliases.filter(
+                                        (_, i) => i !== idx
+                                      ),
+                                    },
+                                  };
+                                })
+                              }
+                              className="text-slate-400 hover:text-rose-300"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="grid grid-cols-12 gap-1.5">
+                      <input
+                        type="text"
+                        value={newAliasSlug}
+                        onChange={(e) => setNewAliasSlug(e.target.value)}
+                        placeholder="Folder slug (e.g. old-repo)"
+                        className="col-span-4 rounded border border-white/10 bg-black/30 px-2 py-1 text-[10.5px] text-slate-100 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={newAliasName}
+                        onChange={(e) => setNewAliasName(e.target.value)}
+                        placeholder="Project name"
+                        className="col-span-3 rounded border border-white/10 bg-black/30 px-2 py-1 text-[10.5px] text-slate-100 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={newAliasMission}
+                        onChange={(e) => setNewAliasMission(e.target.value)}
+                        placeholder="1-line mission (optional)"
+                        className="col-span-4 rounded border border-white/10 bg-black/30 px-2 py-1 text-[10.5px] text-slate-100 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={!newAliasSlug.trim() || !newAliasName.trim()}
+                        onClick={() => {
+                          const alias = newAliasSlug.trim();
+                          const name = newAliasName.trim();
+                          const mission = newAliasMission.trim();
+                          if (!alias || !name) return;
+                          commitDraft((prev) => {
+                            const wc = {
+                              ...DEFAULT_WORK_CONTEXT_SETTINGS,
+                              ...(prev.workContext ?? {}),
+                            };
+                            const filtered = wc.projectAliases.filter(
+                              (a) =>
+                                a.alias.toLowerCase() !== alias.toLowerCase()
+                            );
+                            return {
+                              ...prev,
+                              workContext: {
+                                ...wc,
+                                projectAliases: [
+                                  ...filtered,
+                                  { alias, name, mission },
+                                ],
+                              },
+                            };
+                          });
+                          setNewAliasSlug("");
+                          setNewAliasName("");
+                          setNewAliasMission("");
+                        }}
+                        className="col-span-1 flex items-center justify-center rounded border border-sky-400/40 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30 disabled:opacity-40"
+                        title="Add project alias"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    {workBriefPreview?.briefMarkdown && (
+                      <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded border border-white/10 bg-black/35 p-2 text-[10px] leading-relaxed text-slate-300">
+                        {workBriefPreview.briefMarkdown}
+                      </pre>
+                    )}
+                  </div>
+                </SettingRow>
+
+                <SettingRow
+                  settingId="thread-reentry-catchup"
+                  highlighted={highlightedSettingId === "thread-reentry-catchup"}
+                  title="Thread Re-Entry Catch-Up Card"
+                  description="When switching back to a parallel agent thread you've been away from, flashes a compact 2-line catch-up card that auto-dismisses when you speak or after 12s."
+                  vertical
+                  badge={
+                    <ToggleSwitch
+                      tone="emerald"
+                      ariaLabel="Thread Re-Entry Catch-Up Card"
+                      checked={
+                        draft.workContext?.threadReentryCardEnabled ??
+                        DEFAULT_WORK_CONTEXT_SETTINGS.threadReentryCardEnabled
+                      }
+                      onChange={(threadReentryCardEnabled) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          workContext: {
+                            ...DEFAULT_WORK_CONTEXT_SETTINGS,
+                            ...(prev.workContext ?? {}),
+                            threadReentryCardEnabled,
+                          },
+                        }))
+                      }
+                    />
+                  }
+                >
+                  {(draft.workContext?.threadReentryCardEnabled ?? true) && (
+                    <div className="flex items-center gap-1.5 pt-1">
+                      <span className="text-[10px] text-slate-400">
+                        Show after away for:
+                      </span>
+                      {[1, 3, 5, 10].map((mins) => {
+                        const active =
+                          (draft.workContext?.reentryAwayMins ?? 3) === mins;
+                        return (
+                          <button
+                            key={mins}
+                            type="button"
+                            onClick={() =>
+                              commitDraft((prev) => ({
+                                ...prev,
+                                workContext: {
+                                  ...DEFAULT_WORK_CONTEXT_SETTINGS,
+                                  ...(prev.workContext ?? {}),
+                                  reentryAwayMins: mins,
+                                },
+                              }))
+                            }
+                            className={`rounded border px-2 py-0.5 text-[10px] transition ${
+                              active
+                                ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100"
+                                : "border-white/10 bg-black/20 text-slate-300 hover:bg-white/[0.06]"
+                            }`}
+                          >
+                            {mins}m
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </SettingRow>
+
+                <SettingRow
+                  settingId="auto-rename-agent-threads"
+                  highlighted={
+                    highlightedSettingId === "auto-rename-agent-threads"
+                  }
+                  title="Auto-Rename Drifted Agent Threads"
+                  description="Opt-in: updates stale Orca tabs/panes and Antigravity thread titles to match their live topic after a turn finishes. Never overwrites titles you manually edited."
+                >
+                  <ToggleSwitch
+                    tone="amber"
+                    ariaLabel="Auto-Rename Drifted Agent Threads"
+                    checked={
+                      draft.workContext?.autoRenameAgentThreads ??
+                      DEFAULT_WORK_CONTEXT_SETTINGS.autoRenameAgentThreads
+                    }
+                    onChange={(autoRenameAgentThreads) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        workContext: {
+                          ...DEFAULT_WORK_CONTEXT_SETTINGS,
+                          ...(prev.workContext ?? {}),
+                          autoRenameAgentThreads,
+                        },
+                      }))
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow
                   settingId="voice-wake-word"
                   highlighted={highlightedSettingId === "voice-wake-word"}
                   title="Ask HUD Wake Word"
@@ -8625,7 +8908,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           }
                           title={
                             !personalLoraStatus?.toolAvailable
-                              ? "Requires tools/whisper-lora + uv (or whisper-lora on PATH)"
+                              ? "Requires tools/voice-lora + uv (or voice-lora on PATH)"
                               : !personalLoraStatus?.trainable
                                 ? personalLoraStatus?.tierReason
                                 : "Train a personalized local voice model now"
@@ -8645,7 +8928,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           }
                           title={
                             !personalLoraStatus?.toolAvailable
-                              ? "Requires tools/whisper-lora + uv (or whisper-lora on PATH)"
+                              ? "Requires tools/voice-lora + uv (or voice-lora on PATH)"
                               : "Benchmark accuracy across personal fixes, clean speech, and the general-English canary set"
                           }
                           onClick={() => void handleRunPersonalLoraEval()}

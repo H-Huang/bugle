@@ -8,6 +8,7 @@ _site/
 apps/desktop/dist/
 apps/desktop/src-tauri/target/
 apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/binaries/
 
 # Local runtime data & downloaded models
 .computer-hud/
@@ -22,7 +23,7 @@ apps/desktop/src-tauri/gen/
 .env
 .env.local
 
-# Python tooling (tools/whisper-lora)
+# Python tooling (tools/voice-lora)
 .venv/
 __pycache__/
 *.py[cod]

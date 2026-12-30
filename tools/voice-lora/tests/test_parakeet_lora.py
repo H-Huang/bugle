@@ -11,20 +11,20 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from whisper_lora.dataset import VoiceSample
-from whisper_lora.parakeet_mel import (
+from voice_lora.dataset import VoiceSample
+from voice_lora.parakeet_mel import (
     NEMO_N_MELS,
     ParakeetVocab,
     extract_nemo_128_mel_features,
 )
-from whisper_lora.parakeet_onnx import (
+from voice_lora.parakeet_onnx import (
     _dequantize_per_col_int8,
     _infer_template_qmax,
     _quantize_per_col_int8,
     audio_cache_key,
     load_cached_encoder_features,
 )
-from whisper_lora.parakeet_train import (
+from voice_lora.parakeet_train import (
     ParakeetTrainConfig,
     _disjoint_train_val_split,
     _prepare_encoded_items,
@@ -249,7 +249,7 @@ def test_inspect_parakeet_readiness_reports_missing_assets_and_gold_gate(tmp_pat
 
 def test_torch_lora_duration_freeze_tdt_loss_and_kl_anchor():
     torch = pytest.importorskip("torch")
-    from whisper_lora.parakeet_tdt import (
+    from voice_lora.parakeet_tdt import (
         ParakeetDecoderJoint,
         kl_anchor_loss,
         select_parakeet_device,
@@ -327,7 +327,7 @@ def test_torch_lora_duration_freeze_tdt_loss_and_kl_anchor():
 
 def test_lora_preserves_model_device_and_dtype_when_applied_after_to():
     torch = pytest.importorskip("torch")
-    from whisper_lora.parakeet_tdt import ParakeetDecoderJoint
+    from voice_lora.parakeet_tdt import ParakeetDecoderJoint
 
     # 1. Dtype preservation on CPU (runs everywhere, including CPU-only CI)
     m64 = ParakeetDecoderJoint(
@@ -368,7 +368,7 @@ def test_lora_preserves_model_device_and_dtype_when_applied_after_to():
 def test_load_voice_dataset_manifest_skips_excluded_pseudo_but_keeps_gold(tmp_path: Path) -> None:
     import json
     import soundfile as sf
-    from whisper_lora.dataset import load_voice_dataset_manifest
+    from voice_lora.dataset import load_voice_dataset_manifest
 
     wav_path = tmp_path / "clips" / "sample.wav"
     wav_path.parent.mkdir(parents=True, exist_ok=True)
@@ -415,7 +415,7 @@ def test_load_voice_dataset_manifest_skips_excluded_pseudo_but_keeps_gold(tmp_pa
 def test_discover_builtin_oss_canary_samples_and_progress_jsonl(capsys):
     import json
 
-    from whisper_lora.parakeet_train import (
+    from voice_lora.parakeet_train import (
         discover_builtin_oss_canary_samples,
         emit_progress_jsonl,
     )

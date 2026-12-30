@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "whisper-lora"
+name = "voice-lora"
 version = "0.1.0"
-description = "Standalone, data-gated personal Whisper LoRA training, regression-gated evaluation, and whisper.cpp GGML export pipeline for local voice datasets."
+description = "Standalone, data-gated personal Voice LoRA training (Parakeet TDT & Whisper), regression-gated evaluation, and local export pipeline for Bugle voice datasets."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
@@ -30,10 +30,10 @@ dev = [
 ]
 
 [project.scripts]
-whisper-lora = "whisper_lora.cli:main"
+voice-lora = "voice_lora.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["whisper_lora"]
+packages = ["voice_lora"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

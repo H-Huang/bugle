@@ -146,10 +146,6 @@ impl McpUsageStats {
         self.last_client.clone()
     }
 
-    pub fn record_tool_call(&mut self, tool_name: &str) {
-        self.record_tool_call_outcome(tool_name, 0.0, 0, true);
-    }
-
     pub fn record_tool_call_with_metrics(
         &mut self,
         tool_name: &str,

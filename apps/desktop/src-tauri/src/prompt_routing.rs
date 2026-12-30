@@ -609,23 +609,14 @@ pub(crate) fn format_auto_context_subtitle_badge(
     }
 }
 
-pub(crate) fn is_manual_context_already_attached_for_session(
-    manual_session_gen: u64,
-    session_gen: Option<u64>,
-) -> bool {
-    session_gen.is_some_and(|g| g != 0 && manual_session_gen == g)
-}
-
 /// Evaluates our 100% local progressive context router for Input mode (`⌥1` live dictation / paste).
 /// Returns `Some((trailer, decision, screenshot_path))` ONLY when:
 /// 1. `settings.input_context_mode` allows this focused app (`CodingApps` = IDEs/terminals/AI web apps, `Always` = any app, `Off` = disabled), AND
-/// 2. Context was not already manually attached (`⌥S`) for this exact voice session, AND
-/// 3. The dictated text actually warrants context (HUD self-reference, recent window match, visual/UI cues, or explicit transcript reference).
+/// 2. The dictated text actually warrants context (HUD self-reference, recent window match, visual/UI cues, or explicit transcript reference).
 pub(crate) async fn maybe_build_input_context_trailer(
     state: &AppState,
     target_win: &shared_types::ActiveWindowInfo,
     dictated_text: &str,
-    session_gen: Option<u64>,
 ) -> Option<(String, ContextDecision, Option<String>)> {
     let mode = state.settings.read().input_context_mode;
     match mode {
@@ -640,13 +631,6 @@ pub(crate) async fn maybe_build_input_context_trailer(
 
     let trimmed = dictated_text.trim();
     if trimmed.is_empty() {
-        return None;
-    }
-
-    if is_manual_context_already_attached_for_session(
-        state.manual_context_session_gen.load(Ordering::SeqCst),
-        session_gen,
-    ) {
         return None;
     }
 
@@ -876,10 +860,8 @@ pub(crate) fn spawn_route_prompt_with_capture(
 
             let mut final_payload = payload.clone();
             let mut pasted_subtitle = format!("Pasted into {app_name}");
-            let cur_session_gen = state.voice_session_gen.load(Ordering::SeqCst);
             if let Some((trailer, decision, screenshot_path)) =
-                maybe_build_input_context_trailer(&state, &target_win, &payload, Some(cur_session_gen))
-                    .await
+                maybe_build_input_context_trailer(&state, &target_win, &payload).await
             {
                 if trailer.contains('\n') {
                     final_payload = format!("{payload}\n\n{trailer}");
@@ -1154,8 +1136,15 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 // entirely and omit the "screenshot attached" system prompt claim.
                 let store_for_fts = state.store.clone();
                 let prompt_for_fts = prompt_text.clone();
+                let wc_for_fts = state.settings.read().work_context.clone();
                 let fts_fut = tokio::task::spawn_blocking(move || {
-                    retrieve_dashcam_context(&store_for_fts, &prompt_for_fts, 2800)
+                    retrieve_dashcam_context_with_options(
+                        &store_for_fts,
+                        &prompt_for_fts,
+                        2800,
+                        wc_for_fts.work_brief_enabled,
+                        &wc_for_fts.project_aliases,
+                    )
                 });
                 let img_fut = async move {
                     if !use_local_embedded {
@@ -1188,6 +1177,9 @@ pub(crate) fn spawn_route_prompt_with_capture(
                 }
                 let is_activity_recap_with_memory = has_dashcam_memory
                     && retrieved_intent == Some(context_engine::MemoryQueryIntent::ActivityRecap);
+                if retrieved_intent == Some(context_engine::MemoryQueryIntent::ActivityRecap) {
+                    crate::work_context::maybe_trigger_async_work_brief_refresh(&state);
+                }
 
                 if use_local_embedded && !is_activity_recap_with_memory {
                     // For local embedded inference, place the query-independent `[Observed Screen Context]`
@@ -1693,551 +1685,6 @@ pub(crate) fn spawn_route_prompt_with_capture(
     });
 
     *slot_guard = Some(handle);
-}
-
-/// Ensures an explicit `Attach Context` (`⌥S`) action always resolves to a concrete decision:
-/// - When `has_override` is true, honor the user's explicit selection directly.
-/// - When auto-routing returns nothing (e.g. plain speech like "Test, test, test." or typed text):
-///   - In coding/agent apps, fall back to the active WorkspaceSubject (or focused window) with
-///     page header + screenshot path.
-///   - In non-coding apps (Slack, Chrome, Mail, Notes), return `None` to signal PNG screenshot
-///     paste fallback since chat/browser apps cannot read local `/Users/.../snap.png` file paths.
-pub(crate) fn finalize_explicit_paste_decision(
-    mut decision: ContextDecision,
-    target_win: &shared_types::ActiveWindowInfo,
-    recent_windows: &[RecentWindowEntry],
-    now_ms: u64,
-    has_override: bool,
-    has_recent_hint: bool,
-    include_transcript: bool,
-) -> Option<ContextDecision> {
-    if include_transcript && decision.transcript == TranscriptAttachment::None {
-        decision.transcript = TranscriptAttachment::Recent;
-    }
-
-    if has_override {
-        if !matches!(decision.window, ContextWindowChoice::None) {
-            decision.attach_page_header = true;
-        }
-        decision.attach_context_json = false;
-        let wants_anything = decision.attach_page_header
-            || decision.attach_screenshot
-            || decision.transcript != TranscriptAttachment::None;
-        return wants_anything.then_some(decision);
-    }
-
-    if !is_coding_agent_input_window(target_win) {
-        return None;
-    }
-
-    let wants_anything = decision.attach_page_header
-        || decision.attach_screenshot
-        || decision.transcript != TranscriptAttachment::None;
-    let should_prefer_subject = !wants_anything
-        || (!has_recent_hint && matches!(decision.window, ContextWindowChoice::Focused));
-    if should_prefer_subject {
-        if let Some(subject) = resolve_workspace_subject(Some(target_win), recent_windows, now_ms) {
-            decision.window = subject.window;
-            decision.window_label = Some(subject.label);
-            decision.reason = format!("Explicit attach · {}", subject.reason);
-        } else if !wants_anything {
-            decision.window = ContextWindowChoice::Focused;
-            decision.window_label = Some(window_display_label(target_win));
-            decision.reason = "Explicit attach · current window".to_string();
-        }
-        decision.attach_page_header = true;
-        decision.attach_screenshot = true;
-    }
-
-    decision.attach_context_json = false;
-    Some(decision)
-}
-
-pub(crate) fn spawn_paste_context(
-    state: AppState,
-    source_label: String,
-    context_override: Option<ContextOverride>,
-    include_transcript: bool,
-    raw_screenshot_only: bool,
-) {
-    if raw_screenshot_only {
-        spawn_paste_screenshot(state, source_label);
-        return;
-    }
-
-    // Record the active voice session generation so if the user pressed Attach Context (`⌥S`)
-    // during or while finalizing a dictation, its stop handler won't append a duplicate trailer —
-    // without blocking any subsequent new dictation session with an arbitrary timer.
-    let cur_gen = state.voice_session_gen.load(Ordering::SeqCst);
-    if cur_gen != 0 {
-        state
-            .manual_context_session_gen
-            .store(cur_gen, Ordering::SeqCst);
-    }
-    if let Some(sess) = state.live_dictation.lock().as_ref() {
-        sess.user_touched_after_inject
-            .store(true, Ordering::Relaxed);
-    }
-
-    tauri::async_runtime::spawn(async move {
-        // Defer inserting the Context Activity Log card until after capture/assembly so
-        // capturing Computer HUD itself never includes a transient "Context · Thinking..." card.
-        let card_source = format!("context:{source_label}");
-        let upsert_result_card = |state: &AppState,
-                                  status: HudCardStatus,
-                                  subtitle: Option<String>,
-                                  markdown: String,
-                                  meta: Option<serde_json::Value>| {
-            let mut card = HudCard::new("Context", subtitle, markdown, card_source.clone(), status);
-            if let Some(m) = meta {
-                card.metadata = m;
-            }
-            state.upsert_card(card);
-        };
-
-        let privacy = state.settings.read().privacy.clone();
-        let cached_focused = state.focused_window.read().clone();
-        let cached_redaction = state.focused_window_redaction.read().clone();
-        let latest_snap_redacted = state
-            .store
-            .latest_snapshot()
-            .is_some_and(|s| s.redacted);
-        let own_pid = std::process::id();
-
-        let privacy_for_win = privacy.clone();
-        let win_res = tokio::task::spawn_blocking(move || {
-            if perception::is_secure_event_input_enabled() {
-                return Err(Box::new((
-                    shared_types::ActiveWindowInfo::default(),
-                    "Secure Event Input active (password or protected field)".to_string(),
-                )));
-            }
-            let live_win = inspect_focused_window_for_privacy(true);
-            if live_win.pid != Some(own_pid) {
-                if let Some(reason) =
-                    context_engine::PrivacyGuard::check(&live_win, &privacy_for_win)
-                {
-                    return Err(Box::new((live_win, reason)));
-                }
-            }
-            let used_cached =
-                live_win.pid == Some(own_pid) || live_win.app_name.trim().is_empty();
-            let target_win = if used_cached {
-                cached_focused.unwrap_or(live_win)
-            } else {
-                live_win
-            };
-            if used_cached {
-                if let Some(reason) = cached_redaction.or_else(|| {
-                    latest_snap_redacted
-                        .then(|| "Focused background window is redacted".to_string())
-                }) {
-                    return Err(Box::new((target_win, reason)));
-                }
-            }
-            if let Some(reason) =
-                context_engine::PrivacyGuard::check(&target_win, &privacy_for_win)
-            {
-                return Err(Box::new((target_win, reason)));
-            }
-            Ok(target_win)
-        })
-        .await;
-
-        let target_win = match win_res {
-            Ok(Ok(win)) => win,
-            Ok(Err(blocked)) => {
-                let (mut blocked_win, reason) = *blocked;
-                crate::scrub_sensitive_window_fields(&mut blocked_win);
-                let meta = build_card_context_metadata(
-                    &blocked_win,
-                    Some(&state.settings.read().active_target),
-                    None,
-                    None,
-                );
-                upsert_result_card(
-                    &state,
-                    HudCardStatus::Info,
-                    Some("Paused for privacy".to_string()),
-                    format!("Context attach skipped for privacy: {reason}"),
-                    Some(meta),
-                );
-                return;
-            }
-            Err(err) => {
-                upsert_result_card(
-                    &state,
-                    HudCardStatus::Error,
-                    None,
-                    format!("**Context Attach Error:** {err}"),
-                    None,
-                );
-                return;
-            }
-        };
-
-        let has_override = context_override.is_some();
-        let recent_hint = if has_override {
-            String::new()
-        } else {
-            let cards_snapshot = state.cards.read().clone();
-            recent_dictation_hint_from_cards(&cards_snapshot, Utc::now())
-        };
-        let has_recent_hint = !recent_hint.is_empty();
-        let dedup_key = format!("input:{}", window_context_key(&target_win));
-        let raw_decision = resolve_local_context_decision(
-            &state,
-            &recent_hint,
-            0,
-            &dedup_key,
-            context_override,
-        )
-        .await;
-
-        let recent_windows = state.recent_windows.lock().list();
-        let now_ms = state.app_boot_instant.elapsed().as_millis() as u64;
-        let Some(decision) = finalize_explicit_paste_decision(
-            raw_decision,
-            &target_win,
-            &recent_windows,
-            now_ms,
-            has_override,
-            has_recent_hint,
-            include_transcript,
-        ) else {
-            // Non-coding app with no explicit text override: paste raw PNG screenshot instead
-            // of local file paths the target app cannot read.
-            let target_win_for_cap = target_win.clone();
-            let privacy_recheck = state.settings.read().privacy.clone();
-            let cached_redaction_recheck = state.focused_window_redaction.read().clone();
-            let cap_res = tokio::task::spawn_blocking(move || {
-                // Re-check PrivacyGuard immediately before full-display PNG capture in case the
-                // user switched to a blocked app/URL while `resolve_local_context_decision` ran.
-                if perception::is_secure_event_input_enabled() {
-                    return Ok::<_, anyhow::Error>(Err(
-                        "Secure Event Input active (password or protected input)".to_string(),
-                    ));
-                }
-                let need_url = !privacy_recheck.blocked_url_patterns.is_empty()
-                    || privacy_recheck.pause_on_incognito;
-                let live_win = inspect_focused_window_for_privacy(need_url);
-                if live_win.pid != Some(own_pid) {
-                    if let Some(reason) =
-                        context_engine::PrivacyGuard::check(&live_win, &privacy_recheck)
-                    {
-                        return Ok::<_, anyhow::Error>(Err(reason));
-                    }
-                } else if let Some(reason) = cached_redaction_recheck {
-                    return Ok(Err(reason));
-                }
-                let excluded = context_engine::find_excluded_visible_windows(
-                    Some(&target_win_for_cap),
-                    &privacy_recheck,
-                );
-                let (png_bytes, width, height, saved_path) =
-                    perception::capture_screen_png_excluding(
-                        Some(&target_win_for_cap),
-                        1920,
-                        &excluded,
-                    )?;
-                if !copy_png_to_clipboard(&png_bytes) {
-                    return Err(anyhow::anyhow!(
-                        "failed to copy screenshot PNG to OS clipboard"
-                    ));
-                }
-                let pasted = paste_into_focused_app(target_win_for_cap.pid, false);
-                Ok(Ok((width, height, saved_path, pasted)))
-            })
-            .await;
-
-            match cap_res {
-                Ok(Ok(Err(reason))) => {
-                    let mut blocked_win = target_win.clone();
-                    crate::scrub_sensitive_window_fields(&mut blocked_win);
-                    let meta = build_card_context_metadata(
-                        &blocked_win,
-                        Some(&state.settings.read().active_target),
-                        None,
-                        None,
-                    );
-                    upsert_result_card(
-                        &state,
-                        HudCardStatus::Info,
-                        Some("Paused for privacy".to_string()),
-                        format!("Context attach skipped for privacy: {reason}"),
-                        Some(meta),
-                    );
-                    return;
-                }
-                Ok(Ok(Ok((width, height, saved_path, pasted)))) => {
-                    let app_name = if target_win.app_name.trim().is_empty() {
-                        "focused app".to_string()
-                    } else {
-                        target_win.app_name.clone()
-                    };
-                    let (status, subtitle) = if pasted {
-                        (
-                            HudCardStatus::Done,
-                            format!("Pasted screenshot PNG into {app_name} ({width}×{height})"),
-                        )
-                    } else {
-                        (
-                            HudCardStatus::Info,
-                            format!(
-                                "Copied screenshot ({width}×{height}) — press {PASTE_SHORTCUT_LABEL} in {app_name} to paste"
-                            ),
-                        )
-                    };
-                    let body = saved_path
-                        .map(|p| format!("Attached `{width}×{height}` PNG (`{p}`)."))
-                        .unwrap_or_else(|| format!("Attached `{width}×{height}` PNG screenshot."));
-                    let meta = build_card_context_metadata(
-                        &target_win,
-                        Some(&state.settings.read().active_target),
-                        None,
-                        None,
-                    );
-                    upsert_result_card(&state, status, Some(subtitle), body, Some(meta));
-                }
-                Ok(Err(err)) => {
-                    upsert_result_card(
-                        &state,
-                        HudCardStatus::Error,
-                        None,
-                        format!("**Context Screenshot Error:** {err}"),
-                        None,
-                    );
-                }
-                Err(err) => {
-                    upsert_result_card(
-                        &state,
-                        HudCardStatus::Error,
-                        None,
-                        format!("**Context Worker Error:** {err}"),
-                        None,
-                    );
-                }
-            }
-            return;
-        };
-
-        let latest_snap = state.store.latest_snapshot();
-        let (trailer_raw, screenshot_path, _) = assemble_routed_agent_brief(
-            &state,
-            "",
-            &[],
-            &dedup_key,
-            &decision,
-            decision.attach_screenshot,
-            latest_snap.as_ref(),
-        )
-        .await;
-        let trailer = trailer_raw.trim().to_string();
-        if trailer.is_empty() {
-            upsert_result_card(
-                &state,
-                HudCardStatus::Info,
-                None,
-                "No context selected to attach.".to_string(),
-                None,
-            );
-            return;
-        }
-
-        let target_pid = target_win.pid;
-        let injected = if !trailer.contains('\n') {
-            let inline_suffix = format!(" {trailer}");
-            let suffix_for_type = inline_suffix.clone();
-            let typed = tokio::task::spawn_blocking(move || {
-                replace_tail_in_focused_app(target_pid, 0, &suffix_for_type)
-            })
-            .await
-            .unwrap_or(false);
-            if typed {
-                true
-            } else {
-                copy_and_paste_into_focused_app(&inline_suffix, target_pid, false)
-                    .await
-                    .unwrap_or(false)
-            }
-        } else {
-            let multi_suffix = format!("\n\n{trailer}");
-            copy_and_paste_into_focused_app(&multi_suffix, target_pid, false)
-                .await
-                .unwrap_or(false)
-        };
-
-        let app_name = if target_win.app_name.trim().is_empty() {
-            "focused app".to_string()
-        } else {
-            target_win.app_name.clone()
-        };
-        let badge = format_auto_context_subtitle_badge(&decision, screenshot_path.as_deref());
-        let (status, subtitle) = if injected {
-            (
-                HudCardStatus::Done,
-                format!("Attached into {app_name} · +{badge}"),
-            )
-        } else {
-            let _ = copy_text_to_clipboard(&trailer).await;
-            (
-                HudCardStatus::Info,
-                format!("Copied context ({badge}) — press {PASTE_SHORTCUT_LABEL} in {app_name} to paste"),
-            )
-        };
-        let mut meta = build_card_context_metadata(
-            &target_win,
-            Some(&state.settings.read().active_target),
-            None,
-            None,
-        );
-        if let Some(obj) = meta.as_object_mut() {
-            obj.insert("autoContextBadge".to_string(), serde_json::json!(badge));
-            if let Some(path) = screenshot_path {
-                obj.insert("autoContextScreenshot".to_string(), serde_json::json!(path));
-            }
-        }
-        upsert_result_card(&state, status, Some(subtitle), trailer, Some(meta));
-    });
-}
-
-pub(crate) fn spawn_paste_screenshot(state: AppState, source_label: String) {
-    tauri::async_runtime::spawn(async move {
-        let card = state.upsert_card(HudCard::new(
-            "Screenshot",
-            Some("Capturing current page...".to_string()),
-            String::new(),
-            format!("screenshot:{source_label}"),
-            HudCardStatus::Streaming,
-        ));
-        let card_id = card.id.clone();
-        let privacy = state.settings.read().privacy.clone();
-        let cached_focused = state.focused_window.read().clone();
-        let cached_redaction = state.focused_window_redaction.read().clone();
-        let latest_snap_redacted = state
-            .store
-            .latest_snapshot()
-            .is_some_and(|s| s.redacted);
-        let own_pid = std::process::id();
-
-        let cap_res = tokio::task::spawn_blocking(move || {
-            let need_url =
-                !privacy.blocked_url_patterns.is_empty() || privacy.pause_on_incognito;
-            let live_win = inspect_focused_window_for_privacy(need_url);
-            if perception::is_secure_event_input_enabled() {
-                return Ok::<_, anyhow::Error>(Err((
-                    live_win,
-                    "Secure Event Input active (password or protected input)".to_string(),
-                )));
-            }
-            if live_win.pid != Some(own_pid) {
-                if let Some(reason) = context_engine::PrivacyGuard::check(&live_win, &privacy) {
-                    return Ok::<_, anyhow::Error>(Err((live_win, reason)));
-                }
-            }
-            let used_cached =
-                live_win.pid == Some(own_pid) || live_win.app_name.trim().is_empty();
-            let target_win = if used_cached {
-                cached_focused.unwrap_or(live_win)
-            } else {
-                live_win
-            };
-            if used_cached {
-                if let Some(reason) = cached_redaction.or_else(|| {
-                    latest_snap_redacted.then(|| "Focused background window is redacted".to_string())
-                }) {
-                    return Ok::<_, anyhow::Error>(Err((target_win, reason)));
-                }
-            }
-            if let Some(reason) = context_engine::PrivacyGuard::check(&target_win, &privacy) {
-                return Ok::<_, anyhow::Error>(Err((target_win, reason)));
-            }
-            let excluded =
-                context_engine::find_excluded_visible_windows(Some(&target_win), &privacy);
-            let (png_bytes, width, height, saved_path) =
-                perception::capture_screen_png_excluding(Some(&target_win), 1920, &excluded)?;
-            let copied = copy_png_to_clipboard(&png_bytes);
-            if !copied {
-                return Err(anyhow::anyhow!(
-                    "failed to copy screenshot PNG to OS clipboard"
-                ));
-            }
-            let pasted = paste_into_focused_app(target_win.pid, false);
-            Ok(Ok((target_win, width, height, saved_path, pasted)))
-        })
-        .await;
-
-        match cap_res {
-            Ok(Ok(Err((mut target_win, reason)))) => {
-                crate::scrub_sensitive_window_fields(&mut target_win);
-                let meta = build_card_context_metadata(
-                    &target_win,
-                    Some(&state.settings.read().active_target),
-                    None,
-                    None,
-                );
-                state.finish_card_with_details(
-                    &card_id,
-                    HudCardStatus::Info,
-                    Some(format!("Screenshot skipped for privacy: {reason}")),
-                    Some("Paused for privacy".to_string()),
-                    Some(meta),
-                    false,
-                );
-            }
-            Ok(Ok(Ok((target_win, width, height, saved_path, pasted)))) => {
-                let app_name = if target_win.app_name.trim().is_empty() {
-                    "focused app".to_string()
-                } else {
-                    target_win.app_name.clone()
-                };
-                let (status, subtitle) = if pasted {
-                    (
-                        HudCardStatus::Done,
-                        format!("Pasted screenshot into {app_name} ({width}×{height})"),
-                    )
-                } else {
-                    (
-                        HudCardStatus::Info,
-                        format!(
-                            "Copied screenshot ({width}×{height}) — press {PASTE_SHORTCUT_LABEL} in {app_name} to paste"
-                        ),
-                    )
-                };
-                let body = saved_path
-                    .map(|p| format!("Attached `{width}×{height}` PNG (`{p}`)."))
-                    .unwrap_or_else(|| format!("Attached `{width}×{height}` PNG screenshot."));
-                let screenshot_meta = build_card_context_metadata(
-                    &target_win,
-                    Some(&state.settings.read().active_target),
-                    None,
-                    None,
-                );
-                state.finish_card_with_details(
-                    &card_id,
-                    status,
-                    Some(body),
-                    Some(subtitle),
-                    Some(screenshot_meta),
-                    false,
-                );
-            }
-            Ok(Err(err)) => {
-                state.finish_card(
-                    &card_id,
-                    HudCardStatus::Error,
-                    Some(format!("**Screenshot Error:** {err}")),
-                );
-            }
-            Err(err) => {
-                state.finish_card(
-                    &card_id,
-                    HudCardStatus::Error,
-                    Some(format!("**Screenshot Worker Error:** {err}")),
-                );
-            }
-        }
-    });
 }
 
 struct CancelFlagOnDrop(Arc<AtomicBool>);

@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use shared_types::{
-    ActiveWindowInfo, AgentTargetKind, AppSettings, HotkeyConfig, HudCard, HudCardStatus,
+    ActiveWindowInfo, AgentTargetKind, AppSettings, HotkeyConfig, HudCard,
     SttConfig, SttProviderKind, TranscriptSegment,
 };
 
@@ -657,33 +657,6 @@ pub fn resolve_call_inspect_lens(lens: &str) -> CallInspectLensSpec {
     }
 }
 
-/// Returns the most recent dictated phrase (within 120s) from the HUD card feed so explicit
-/// post-input context attachment can route against what the user just spoke.
-pub fn recent_dictation_hint_from_cards(cards: &[HudCard], now: DateTime<Utc>) -> String {
-    for card in cards {
-        let is_voice_card = card.source == "live-dictation"
-            || card.source == "voice"
-            || card.source.starts_with("voice:");
-        if !is_voice_card || card.status == HudCardStatus::Error {
-            continue;
-        }
-        let age_secs = (now - card.created_at).num_seconds();
-        if !(0..=120).contains(&age_secs) {
-            continue;
-        }
-        let raw = card
-            .markdown
-            .split("\n\n[HUD Context")
-            .next()
-            .unwrap_or(&card.markdown)
-            .trim();
-        if !raw.is_empty() {
-            return raw.to_string();
-        }
-    }
-    String::new()
-}
-
 pub fn is_record_conversation_card(card: &HudCard) -> bool {
     if card.source.starts_with("call-inspect:") {
         return false;
@@ -1086,7 +1059,7 @@ mod tests {
     use super::*;
     use chrono::Duration;
     use serde_json::json;
-    use shared_types::{TranscriptSource, TranscriptSpeaker};
+    use shared_types::{HudCardStatus, TranscriptSource, TranscriptSpeaker};
 
     #[test]
     fn detects_call_questions_and_respects_cooldown() {

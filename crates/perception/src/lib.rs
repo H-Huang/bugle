@@ -25,17 +25,16 @@ pub use audio::{
     effective_mic_vad_threshold, encode_pcm_16khz_to_wav, encode_pcm_16khz_to_wav_base64,
     encode_pcm_to_wav_16khz, evaluate_always_on_wake_gate,
     evaluate_always_on_wake_gate_with_stats, is_record_stt_noise, list_input_devices,
-    passes_always_on_wake_gate, passes_always_on_wake_gate_with_stats, passes_silero_speech_gate,
+    passes_silero_speech_gate,
     process_mic_pcm, process_mic_pcm_with_tracker, sanitize_pcm_in_place, sanitize_sample,
-    transcribe_wav, transcribe_wav_with_context, transcribe_wav_with_progress,
+    transcribe_wav_with_context, transcribe_wav_with_progress,
     AlwaysOnWakeGateRejection, AudioRecorderHandle, CallSessionState, CallSessionTracker,
     DefaultSystemAudioCapturer, EchoDeduplicator, MicLevelTracker, RecordAudioChunker,
     RecoveryAction, SegmentDisposition, StreamRecoveryPolicy, SystemAudioCapturer,
     SystemAudioHandle, SystemAudioStatus, VadWakeSnapshot, DEV_RING_CAPACITY_SAMPLES,
 };
 pub use capture::{
-    capture_fast_preview, capture_fast_preview_excluding, capture_screen_png,
-    capture_screen_png_excluding, compute_dhash, compute_dhash_pixels, downsample_pixels_to_rgb,
+    capture_fast_preview_excluding, compute_dhash, compute_dhash_pixels, downsample_pixels_to_rgb,
     hamming_distance, list_visible_windows, mask_excluded_window_rects, select_best_window_index,
     CaptureProbe, CapturedFrame, DefaultScreenCapturer, ExcludedWindow, ScreenCapturer,
     WindowCaptureOutcome,
@@ -105,7 +104,7 @@ pub use process_tree::{
 };
 pub use platform_window::{
     activate_app_by_pid, check_permissions, configure_anchor_window, configure_hud_window,
-    copy_png_to_clipboard, copy_selected_text_transient_from_pid, copy_text_to_clipboard_native,
+    copy_selected_text_transient_from_pid, copy_text_to_clipboard_native,
     copy_text_to_clipboard_transient_native, cursor_ax_position, focus_app_window_by_title,
     paste_into_focused_app, press_submit_key_in_app, register_hud_dock_icon_png,
     replace_tail_in_focused_app, request_permission, seconds_since_last_keyboard_or_scroll,
@@ -124,9 +123,8 @@ pub use smart_turn::{
 };
 pub use tts::{
     clean_text_for_speech, is_speaking as is_tts_speaking,
-    is_speaking_or_recent as is_tts_speaking_or_recent, speak_chunk as speak_tts_chunk,
+    is_speaking_or_recent as is_tts_speaking_or_recent,
     speak_chunk_with_config as speak_tts_chunk_with_config,
-    speak_markdown_reply as speak_tts_markdown_reply,
     speak_markdown_reply_with_config as speak_tts_markdown_reply_with_config, stop as stop_tts,
     SpeechStreamChunker, TtsSpeakConfig, DEFAULT_TTS_RATE,
 };
@@ -147,9 +145,9 @@ pub use whisper::{
     list_whisper_models, loaded_whisper_models, prewarm_primary_whisper_model,
     prewarm_streaming_whisper_model,
     prewarm_whisper_model, resolve_streaming_whisper_model_target, resolve_whisper_model_target,
-    streaming_max_tokens_for_samples, transcribe_embedded_whisper_pcm,
+    streaming_max_tokens_for_samples,
     transcribe_embedded_whisper_pcm_configured, transcribe_embedded_whisper_pcm_detailed,
-    transcribe_embedded_whisper_pcm_with_options, transcribe_embedded_whisper_pcm_with_prompt,
+    transcribe_embedded_whisper_pcm_with_options,
     DownloadProgress, WhisperStageTimings, WhisperTimedSegment, WhisperTranscribeOptions,
     WhisperTranscriptionResult, DEFAULT_WHISPER_MODEL_ID, SLOW_WHISPER_PASS_THRESHOLD_MS,
 };

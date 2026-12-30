@@ -6401,6 +6401,7 @@ export default function App() {
                               isSpeaking={ttsSpeakingCardId === card.id}
                               onSpeak={handleSpeakCard}
                               onStopSpeaking={handleStopSpeaking}
+                              onReopenExplain={handleReopenExplainCard}
                               autoFlag={autoFlagCardId === card.id}
                               onAutoFlagConsumed={handleClearAutoFlag}
                             />

@@ -616,7 +616,7 @@ def summarize_samples(samples: Iterable[VoiceSample]) -> DatasetSummary:
 def split_train_val(
     samples: Sequence[VoiceSample],
     val_ratio: float = 0.15,
-    seed: str = "whisper-lora-v1",
+    seed: str = "voice-lora-v1",
 ) -> tuple[list[VoiceSample], list[VoiceSample]]:
     """Deterministic quality-stratified split grouped by normalized text to prevent leakage."""
     if len(samples) <= 1:

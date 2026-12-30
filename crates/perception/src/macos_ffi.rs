@@ -176,14 +176,12 @@ extern "C" {
     fn hud_macos_cursor_ax_position(out_x: *mut f64, out_y: *mut f64) -> bool;
     fn hud_macos_copy_text_to_clipboard(utf8_bytes: *const u8, len: usize) -> bool;
     fn hud_macos_copy_text_to_clipboard_transient(utf8_bytes: *const u8, len: usize) -> bool;
-    fn hud_macos_copy_png_to_clipboard(bytes: *const u8, len: usize) -> bool;
     fn hud_macos_system_audio_start(cb: MacosAudioPcmCb, ctx: *mut c_void) -> *mut c_char;
     fn hud_macos_system_audio_stop();
     fn hud_macos_system_audio_is_running() -> bool;
     fn hud_macos_system_audio_last_error() -> *mut c_char;
     fn hud_macos_system_audio_backend_name() -> *const c_char;
     fn hud_macos_coreml_speaker_load(model_path: *const c_char) -> *mut c_char;
-    fn hud_macos_coreml_speaker_is_loaded() -> bool;
     fn hud_macos_coreml_speaker_input_spec(
         out_rank: *mut i32,
         out_frames: *mut i32,
@@ -946,14 +944,6 @@ pub fn macos_copy_text_to_clipboard_transient(text: &str) -> bool {
     unsafe { hud_macos_copy_text_to_clipboard_transient(bytes.as_ptr(), bytes.len()) }
 }
 
-#[cfg(target_os = "macos")]
-pub fn macos_copy_png_to_clipboard(png_bytes: &[u8]) -> bool {
-    if png_bytes.is_empty() {
-        return false;
-    }
-    unsafe { hud_macos_copy_png_to_clipboard(png_bytes.as_ptr(), png_bytes.len()) }
-}
-
 /// # Safety
 /// `ctx` must remain valid until `macos_system_audio_stop()` completes.
 #[cfg(target_os = "macos")]
@@ -1024,11 +1014,6 @@ pub fn macos_coreml_speaker_load(model_path: &str) -> anyhow::Result<()> {
             Err(anyhow::anyhow!("{msg}"))
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-pub fn macos_coreml_speaker_is_loaded() -> bool {
-    unsafe { hud_macos_coreml_speaker_is_loaded() }
 }
 
 #[cfg(target_os = "macos")]

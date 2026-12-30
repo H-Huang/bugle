@@ -30,6 +30,7 @@ pub mod updater;
 pub mod voice_flag;
 pub mod voice_inspector;
 mod window_state;
+pub mod work_context;
 
 pub use dashcam::dev_recorder;
 pub use desktop_core::personal_lora;
@@ -52,7 +53,7 @@ pub(crate) use desktop_core::text_helpers::{
     format_ask_card_hint, format_ask_listening_message, format_focused_paste_payload,
     format_hotkey_label_for_platform, format_window_context_display,
     is_live_call_suppressing_auto_send, is_self_hud_window, is_stt_noise,
-    normalize_base_segment_id, recent_dictation_hint_from_cards,
+    normalize_base_segment_id,
     replace_excerpt_in_text, resolve_call_inspect_lens, resolve_preset,
     resolve_vad_call_session_id, resolve_voice_start_target,
     should_abort_mic_on_call_mode_start, should_trigger_ask_keyword_submit,
@@ -95,7 +96,7 @@ pub(crate) use anyhow::Result;
 pub(crate) use chrono::{DateTime, Utc};
 pub(crate) use context_engine::{
     is_coding_agent_input_window, refine_decision_with_ollama,
-    resolve_workspace_subject, retrieve_dashcam_context, route_context_local, window_context_key,
+    retrieve_dashcam_context_with_options, route_context_local, window_context_key,
     window_display_label, ChangeDetector, ContextDecision, ContextOverride, ContextRouteInput,
     ContextStore, ContextWindowChoice, DevFlagRow, DevFrictionSignalRow, DevUtteranceRow,
     RecentWindowBuffer, RecentWindowEntry, SentContextRecord, SentContextTracker, ToolOverrides,
@@ -112,7 +113,7 @@ pub(crate) use perception::configure_hud_window;
 pub(crate) use perception::ensure_coreml_speaker_model;
 pub(crate) use perception::{
     activate_app_by_pid, build_whisper_initial_prompt, check_permissions,
-    classify_app_category, clear_whisper_cache, copy_png_to_clipboard,
+    classify_app_category, clear_whisper_cache,
     dedup_overlap_prefix, delete_whisper_model as perception_delete_whisper_model,
     download_whisper_model as perception_download_whisper_model, encode_pcm_16khz_to_wav,
     enrich_granular_context, ensure_silero_vad_model,
@@ -173,6 +174,7 @@ pub struct AppState {
     pub cards: Arc<RwLock<Vec<HudCard>>>,
     pub attention_queue: Arc<RwLock<shared_types::AttentionQueueState>>,
     pub thread_watches: Arc<crate::attention::ThreadWatchManager>,
+    pub work_context: Arc<crate::work_context::WorkContextRuntime>,
     pub secrets: SecretStore,
     pub audio: AudioRecorderHandle,
     pub sys_audio: SystemAudioHandle,
@@ -277,7 +279,6 @@ pub struct AppState {
     ptt_release_pending: Arc<AtomicBool>,
     mode_lock: Arc<tokio::sync::Mutex<()>>,
     voice_session_gen: Arc<AtomicU64>,
-    manual_context_session_gen: Arc<AtomicU64>,
     voice_stopping: Arc<AtomicBool>,
     watcher_notify: Arc<tokio::sync::Notify>,
     whisper_preload_task: Arc<Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
@@ -957,6 +958,7 @@ pub fn run() {
         cards: Arc::new(RwLock::new(initial_cards)),
         attention_queue: Arc::new(RwLock::new(shared_types::AttentionQueueState::new())),
         thread_watches: Arc::new(crate::attention::ThreadWatchManager::new()),
+        work_context: Arc::new(crate::work_context::WorkContextRuntime::new()),
         secrets,
         audio: AudioRecorderHandle::spawn(),
         sys_audio: SystemAudioHandle::spawn(),
@@ -1035,7 +1037,6 @@ pub fn run() {
         ptt_release_pending: Arc::new(AtomicBool::new(false)),
         mode_lock: Arc::new(tokio::sync::Mutex::new(())),
         voice_session_gen: Arc::new(AtomicU64::new(0)),
-        manual_context_session_gen: Arc::new(AtomicU64::new(0)),
         voice_stopping: Arc::new(AtomicBool::new(false)),
         watcher_notify: Arc::new(tokio::sync::Notify::new()),
         whisper_preload_task: Arc::new(Mutex::new(None)),
@@ -1144,6 +1145,7 @@ pub fn run() {
             crate::always_on_voice::spawn_always_on_voice_watcher(setup_state.clone());
             crate::attention::spawn_orca_agent_poller(setup_state.clone());
             crate::attention::spawn_external_agent_poller(setup_state.clone());
+            crate::work_context::spawn_work_brief_scheduler(setup_state.clone());
             spawn_call_audio_consumer(setup_state.clone());
             spawn_call_live_interim_worker(setup_state.clone());
             spawn_whisper_preload(setup_state.clone(), true);
@@ -1291,7 +1293,6 @@ pub fn run() {
             voice_inspector::bulk_exclude_quarantined_clips,
             commands::clear_voice_dataset,
             commands::clear_learned_vocabulary,
-            commands::submit_voice_correction,
             commands::flag_dictation_drop,
             commands::flag_record_mishear,
             commands::flag_record_word_correction,
@@ -1336,7 +1337,6 @@ pub fn run() {
             commands::capture_and_ask,
             commands::get_recent_windows,
             commands::copy_agent_brief,
-            commands::paste_context_to_app,
             commands::start_voice_recording,
             commands::stop_voice_and_submit,
             commands::set_prompt_bar_focused,
@@ -1372,8 +1372,6 @@ pub fn run() {
             tools::get_tool_route_state,
             tools::set_tool_overrides,
             tools::set_voice_app_action,
-            always_on_voice::get_always_on_voice_status,
-            always_on_voice::set_always_on_voice_muted,
             always_on_voice::toggle_always_on_voice_mute,
             tools::extensibility::list_installed_tools,
             tools::extensibility::reload_installed_tools,
@@ -1425,15 +1423,16 @@ pub fn run() {
             updater::check_for_updates,
             updater::list_available_releases,
             updater::install_update,
-            commands::list_attention_items,
             commands::set_attention_flow_mode,
             commands::watch_current_orca_thread,
-            commands::push_attention_item,
             commands::focus_attention_item,
             commands::focus_next_attention_item,
             commands::snooze_attention_item,
             commands::dismiss_attention_item,
             commands::return_focus_to_previous_app,
+            commands::get_work_brief,
+            commands::refresh_work_brief,
+            commands::list_thread_catchup_cards,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| panic!("error while building {}: {e}", shared_types::brand::APP_NAME))

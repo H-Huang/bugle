@@ -776,10 +776,6 @@ impl DictationTextPipeline {
         self
     }
 
-    pub fn is_noop(&self) -> bool {
-        !self.remove_fillers && !self.collapse_disfluencies && self.entries.is_empty()
-    }
-
     /// Applies filler removal, consecutive spoken disfluency cleanup (`let's let's` -> `let's`,
     /// `check the check the` -> `check the`), unambiguous built-in compound joins
     /// (`work tree` -> `worktree`), and personal dictionary normalization in <1 ms.

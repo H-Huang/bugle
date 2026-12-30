@@ -8,8 +8,8 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from whisper_lora.audit import audit_dataset, diagnose_alignment
-from whisper_lora.dataset import (
+from voice_lora.audit import audit_dataset, diagnose_alignment
+from voice_lora.dataset import (
     WHISPER_SAMPLE_RATE,
     VoiceSample,
     check_sample_hygiene,

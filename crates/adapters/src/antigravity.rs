@@ -147,3 +147,91 @@ asyncio.run(main())
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
+
+/// Extracts the raw Antigravity conversation ID from a Bugle session/dedupe key
+/// (e.g. `"external-agent:antigravity:<id>"` or `"antigravity:<id>"`).
+pub fn extract_antigravity_conversation_id(session_or_key: &str) -> Option<&str> {
+    let trimmed = session_or_key.trim();
+    let rest = trimmed
+        .strip_prefix("external-agent:antigravity:")
+        .or_else(|| trimmed.strip_prefix("antigravity:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if rest.is_empty()
+        || !rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Updates an Antigravity conversation's user-visible title via the local
+/// `ConversationService/UpdateConversation` endpoint when `ANTIGRAVITY_LS_ADDRESS`
+/// and `ANTIGRAVITY_CSRF_TOKEN` are available in the environment.
+pub async fn rename_antigravity_conversation(conversation_id: &str, new_title: &str) -> Result<()> {
+    let conv_id = extract_antigravity_conversation_id(conversation_id)
+        .ok_or_else(|| anyhow!("invalid Antigravity conversation ID"))?;
+    let title = new_title.trim();
+    if title.is_empty() {
+        return Err(anyhow!("cannot rename Antigravity conversation to empty title"));
+    }
+    let (Some(addr), Some(csrf)) = (
+        non_empty_env("ANTIGRAVITY_LS_ADDRESS"),
+        non_empty_env("ANTIGRAVITY_CSRF_TOKEN"),
+    ) else {
+        return Err(anyhow!(
+            "ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN not set; skipping Antigravity rename"
+        ));
+    };
+    let base = if addr.starts_with("http://") || addr.starts_with("https://") {
+        addr.trim_end_matches('/').to_string()
+    } else {
+        format!("http://{}", addr.trim_end_matches('/'))
+    };
+    let url = format!("{base}/product.v1.ConversationService/UpdateConversation");
+    let body = json!({
+        "conversationId": conv_id,
+        "annotations": { "title": title }
+    });
+    let resp = tokio::time::timeout(
+        Duration::from_secs(6),
+        managed_http_client()
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Connect-Protocol-Version", "1")
+            .header("x-antigravity-csrf-token", csrf)
+            .json(&body)
+            .send(),
+    )
+    .await
+    .map_err(|_| anyhow!("Antigravity UpdateConversation timed out"))?
+    .context("failed to call Antigravity UpdateConversation")?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("UpdateConversation returned {status}: {text}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_antigravity_conversation_id_safely() {
+        assert_eq!(
+            extract_antigravity_conversation_id("external-agent:antigravity:08924817-74a7"),
+            Some("08924817-74a7")
+        );
+        assert_eq!(
+            extract_antigravity_conversation_id("antigravity:abc_123"),
+            Some("abc_123")
+        );
+        assert_eq!(extract_antigravity_conversation_id("bad/path/../id"), None);
+        assert_eq!(extract_antigravity_conversation_id(""), None);
+    }
+}

@@ -502,15 +502,6 @@ pub fn speak_chunk_with_config(text: &str, cfg: &TtsSpeakConfig) -> bool {
     speak_native_fallback(&cleaned, DEFAULT_TTS_RATE)
 }
 
-/// Convenience wrapper for native local TTS playback (no API key).
-pub fn speak_chunk(text: &str, rate_multiplier: f32) -> bool {
-    let cleaned = clean_text_for_speech(text);
-    if cleaned.is_empty() {
-        return false;
-    }
-    speak_native_fallback(&cleaned, rate_multiplier)
-}
-
 /// Immediately stops any in-flight or queued speech synthesis (<10 ms) across both PCM and native TTS.
 pub fn stop() {
     if let Some(rt) = TTS_RUNTIME.get() {
@@ -585,20 +576,6 @@ pub fn speak_markdown_reply_with_config(markdown: &str, cfg: &TtsSpeakConfig) ->
     let mut spoken = 0usize;
     for chunk in chunks {
         if speak_chunk_with_config(&chunk, cfg) {
-            spoken += 1;
-        }
-    }
-    spoken
-}
-
-pub fn speak_markdown_reply(markdown: &str, rate_multiplier: f32) -> usize {
-    stop();
-    let mut chunker = SpeechStreamChunker::new();
-    let mut chunks = chunker.push_delta(markdown);
-    chunks.extend(chunker.finish());
-    let mut spoken = 0usize;
-    for chunk in chunks {
-        if speak_chunk(&chunk, rate_multiplier) {
             spoken += 1;
         }
     }

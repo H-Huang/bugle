@@ -37,13 +37,13 @@ from .resources import (
 from .tiering import DatasetSummary, LoraTrainingPlan, select_training_plan
 from .train import TrainingInterruptedError, select_device, train_personal_lora
 
-LAUNCHD_LABEL = "com.bugle.whisper-lora"
+LAUNCHD_LABEL = "com.bugle.voice-lora"
 
 
 def default_work_dir() -> Path:
     if platform.system() == "Darwin":
-        return Path.home() / "Library" / "Caches" / "bugle" / "whisper-lora"
-    return Path.home() / ".cache" / "bugle" / "whisper-lora"
+        return Path.home() / "Library" / "Caches" / "bugle" / "voice-lora"
+    return Path.home() / ".cache" / "bugle" / "voice-lora"
 
 
 def launchd_plist_path() -> Path:
@@ -251,7 +251,7 @@ def run_background_cycle(
         if not got_lock:
             return {
                 "status": "skipped",
-                "reason": "Another whisper-lora background job is already running.",
+                "reason": "Another voice-lora background job is already running.",
                 "timestamp": now_iso,
             }
 
@@ -419,13 +419,13 @@ def render_launchd_plist(
             "run",
             "--project",
             str(project_dir),
-            "whisper-lora",
+            "voice-lora",
             "background",
             "run",
         ]
     else:
         py = python_executable or sys.executable
-        program_args = [py, "-m", "whisper_lora.cli", "background", "run"]
+        program_args = [py, "-m", "voice_lora.cli", "background", "run"]
 
     program_args.extend(
         [

@@ -98,10 +98,8 @@ describe("Frontend IPC bridge (`src/lib/ipc.ts`) & `mockHudApp` parity", () => {
       storeId: "dashcam",
     });
 
-    await api.setAlwaysOnVoiceMuted(true);
-    expect(invokeMock).toHaveBeenCalledWith("set_always_on_voice_muted", {
-      muted: true,
-    });
+    await api.toggleAlwaysOnVoiceMute();
+    expect(invokeMock).toHaveBeenCalledWith("toggle_always_on_voice_mute");
 
     await api.restartApp();
     expect(invokeMock).toHaveBeenCalledWith("restart_app");

@@ -94,84 +94,6 @@ export function resolveHudContextScope(
   return "reading";
 }
 
-export interface AutoMorphTransitionInput {
-  autoMorphEnabled: boolean;
-  prevScope: HudContextScope | null;
-  nextScope: HudContextScope;
-  manualOverrideScope: HudContextScope | null;
-  isCompact: boolean;
-  showSettings: boolean;
-  isStreaming: boolean;
-  ambientStreaming: boolean;
-  ambientExpanded: boolean;
-}
-
-export interface AutoMorphTransitionResult {
-  /** Target compact boolean, or `null` when the HUD should keep its current size. */
-  nextCompact: boolean | null;
-  /** Whether a scope transition occurred and any prior per-scope manual override should clear. */
-  clearManualOverride: boolean;
-  /** Whether the transition was deferred due to active UI work (settings/streaming/insight). */
-  deferred: boolean;
-}
-
-/**
- * Pure state-transition rule for Single Morphing HUD auto-morphing.
- *
- * - Morphs on `workspace <-> reading` transitions AND on initial hydration when
- *   already focused on a `"reading"` app (`prevScope === null`).
- * - Never collapses while the user is editing Settings, streaming a HUD answer,
- *   or actively viewing/streaming an expanded Page Insight card (marks `deferred: true`).
- * - Clears any manual override when leaving the scope where the user toggled it.
- */
-export function computeAutoMorphCompact(
-  input: AutoMorphTransitionInput
-): AutoMorphTransitionResult {
-  if (!input.autoMorphEnabled) {
-    return { nextCompact: null, clearManualOverride: false, deferred: false };
-  }
-
-  const isInitialReading =
-    input.prevScope === null && input.nextScope === "reading";
-  const scopeChanged =
-    input.prevScope !== null && input.prevScope !== input.nextScope;
-
-  if (!isInitialReading && !scopeChanged) {
-    return { nextCompact: null, clearManualOverride: false, deferred: false };
-  }
-
-  const clearManualOverride = scopeChanged && input.manualOverrideScope !== null;
-
-  if (input.nextScope === "reading") {
-    if (
-      !clearManualOverride &&
-      input.manualOverrideScope === "reading"
-    ) {
-      return { nextCompact: null, clearManualOverride: false, deferred: false };
-    }
-    if (
-      input.showSettings ||
-      input.isStreaming ||
-      input.ambientStreaming ||
-      input.ambientExpanded
-    ) {
-      return { nextCompact: null, clearManualOverride, deferred: true };
-    }
-    return {
-      nextCompact: input.isCompact ? null : true,
-      clearManualOverride,
-      deferred: false,
-    };
-  }
-
-  // Transitioned into `"workspace"` (e.g., Orca, Cursor, Terminal, Zoom/Meet).
-  return {
-    nextCompact: input.isCompact ? false : null,
-    clearManualOverride,
-    deferred: false,
-  };
-}
-
 /**
  * Returns deduplicated, non-empty suggested follow-up chip questions excluding the currently active question.
  */
@@ -559,7 +481,7 @@ export function cardMatchesFocusedContext(
   );
 }
 
-export function isDictationCard(
+function isDictationCard(
   card: Pick<HudCard, "source" | "metadata">
 ): boolean {
   return (

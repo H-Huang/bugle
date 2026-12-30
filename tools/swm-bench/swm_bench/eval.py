@@ -25,24 +25,28 @@ def format_scorecard_table(scorecards: Sequence[TaskScorecard]) -> str:
     headers = [
         "Agent",
         "T1 NDCG@5",
-        "T1 Rec@5",
         "T1 Top1",
         "T2 Top1",
         "T2 Top3",
         "T3 Top1",
         "T3 MRR",
-        "T3 CtxTok",
+        "T3 Tok",
         "T4 MemTok",
-        "T4 CompRat",
+        "T4 Comp",
+        "T5 P/T",
+        "T5 Dedup",
+        "T5 Cov",
         "Schema%",
     ]
     rows: list[list[str]] = []
     for sc in scorecards:
+        t5_pt = f"{sc.t5_projects}/{sc.t5_themes}" if (sc.t5_projects or sc.t5_themes) else "-"
+        t5_dd = f"{sc.t5_theme_dedup:.2f}" if sc.t5_themes else "-"
+        t5_cv = f"{sc.t5_coverage:.2f}" if sc.t5_themes else "-"
         rows.append(
             [
                 sc.agent_name,
                 f"{sc.t1_ndcg_at_5:.3f}",
-                f"{sc.t1_recall_at_5:.3f}",
                 f"{sc.t1_top1_hit:.3f}",
                 f"{sc.t2_top1_acc:.3f}",
                 f"{sc.t2_top3_acc:.3f}",
@@ -51,6 +55,9 @@ def format_scorecard_table(scorecards: Sequence[TaskScorecard]) -> str:
                 f"{sc.t3_avg_context_tokens:.0f}",
                 f"{sc.t4_final_memory_tokens:,}",
                 f"{sc.t4_compression_ratio:.2f}x",
+                t5_pt,
+                t5_dd,
+                t5_cv,
                 f"{sc.t4_schema_pass_rate * 100:.0f}%",
             ]
         )
