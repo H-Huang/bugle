@@ -1,0 +1,63 @@
+---
+title: Troubleshooting & FAQ
+description: Fast fixes for common microphone, Bluetooth stereo, wake gate, OS permission, Auto-Submit, and local MCP issues.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+## Voice &amp; Microphone
+
+### Why isn't Always-On Voice Type waking when I talk?
+Check these four guards in order:
+1. **Cursor inside an editable field:** Always-On only wakes when your cursor is inside a real text box (never on static webpages, the desktop, or password fields). Say **`"Bugle, ..."`** or press `⌥Space` to ask a question outside text boxes.
+2. **Muted state:** Tap `⌥Space` once to make sure Bugle isn't muted.
+3. **Owner Voice Lock:** If you enrolled Owner Voice Lock and your voice changed (e.g., hoarse voice or new microphone), try lowering `stt.ownerVoiceLockThreshold` slightly or re-enrolling in **Settings → Voice**.
+4. **Always-On Scope:** Check whether `stt.alwaysOnVoiceScope` is restricted to `aiAndCodingAppsOnly`.
+
+### My AirPods / Bluetooth headphones sound tinny or muffled
+Bluetooth switches from stereo (A2DP) to lower-quality headset mode (HFP) whenever any app holds open the Bluetooth microphone.
+- **Best fix:** In **Settings → Voice**, pin `stt.inputDevice` to your laptop or USB microphone while keeping system audio output on your headphones.
+- **Quick fix:** Tap `⌥Space` to mute when you aren't dictating — Bugle releases the OS mic handle immediately so Bluetooth returns to stereo.
+
+### Quiet USB or XLR microphones drop soft words
+Keep `stt.vadThreshold` at **`0.025`** (`<= 0.035`) so Bugle's adaptive ambient floor and automatic speech leveling stay active. See [Environments &amp; Mic Recipes](/bugle/guide/guides/environments-and-mics/) for desk-specific presets.
+
+## Auto-Submit &amp; Focus
+
+### Auto-Submit fires while I'm still thinking
+You have two instant ways to slow down or disable timers:
+- Keep speaking to pause an active countdown ring, or tap **`Esc`** to cancel it.
+- Switch **Auto-Submit Mode** to **Switch / keyword only** (`switchOnly`) in **Settings → Voice** — passive timers disappear completely while **Switch-to-Submit** and spoken `"submit"` still work.
+
+### Why didn't Auto-Submit press Enter in Slack, terminal, or my code editor?
+That is intentional safety design:
+- **Chat apps &amp; terminals** default to **Keyword-Only** — end with `"submit"`, `"send"`, or `"send it"`, or press `⌥↩`.
+- **Code editors &amp; docs** are **Manual-Only** so spoken thoughts never press Enter mid-file.
+
+## Permissions &amp; Screen Capture
+
+### Permissions look granted, but keystrokes or screen context stopped working after an update
+On macOS, re-signed app updates can occasionally leave a stale TCC permission entry:
+1. Open **System Settings → Privacy &amp; Security**.
+2. Toggle Bugle off and back on (or remove and re-add it) under **Accessibility** and **Screen &amp; System Audio Recording**.
+3. Quit and reopen Bugle.
+
+### Why did Bugle refuse to capture or transcribe a window?
+Bugle's **Privacy Guard** automatically disarms dictation in password fields (`AXSecureTextField` / Secure Input) and excludes password managers, Private/Incognito browser windows, and apps listed under `privacy.excludedApps`.
+
+## Agent MCP &amp; Bug Reports
+
+### My coding agent can't connect to Bugle's MCP server
+1. Confirm Bugle is running and **Settings → Integrations (MCP)** is enabled.
+2. Re-run the one-click connect button for your agent (or verify the path to the bundled `bugle-mcp` binary).
+3. If you recently rotated `mcp-token`, restart your agent's MCP connection so it reloads the updated local token.
+
+<Aside type="tip">
+  **Hit a subtle dictation miss or weird edge case?** Press **`⌘⌥⇧F`** (macOS) or **`Ctrl+Alt+Shift+F`** (Windows/Linux) right after it happens to save a local **Dev Flight Recorder** repro bundle (pre/post-cleanup audio + trace + logs) for easy diagnosis.
+</Aside>
+
+## Next Steps
+
+- [Environments &amp; Mic Recipes](/bugle/guide/guides/environments-and-mics/) — Copy-paste presets for noisy rooms, Bluetooth, and quiet mics.
+- [Settings &amp; Security Reference](/bugle/guide/architecture/end-of-turn-and-settings/) — Plain-English reference for every setting.
+- [Privacy, Security &amp; Permissions](/bugle/guide/reference/privacy-and-security/) — How OS permissions and local privacy boundaries work.

@@ -18,6 +18,9 @@ export default defineConfig({
       title: brand.name,
       description:
         "Local-first floating desktop HUD for hands-free voice typing, screen memory, and coding agent workflows.",
+      editLink: {
+        baseUrl: `${brand.repoUrl}/edit/main/apps/docs/`,
+      },
       favicon: "/favicon.svg",
       logo: {
         src: "./src/assets/logo.svg",
@@ -105,6 +108,63 @@ export default defineConfig({
             },
             { label: "Local AI & HUD", slug: "components/local-ai-and-hud" },
             { label: "Agent Bridge", slug: "components/agent-bridge" },
+          ],
+        },
+        {
+          label: "Integrations & SDK",
+          items: [
+            {
+              label: "Supported Coding Agents",
+              slug: "integrations/supported-agents",
+            },
+            {
+              label: "MCP Tools Reference",
+              slug: "integrations/mcp-tools",
+            },
+            {
+              label: "Custom Tools & App Adapters",
+              slug: "integrations/extensibility",
+            },
+          ],
+        },
+        {
+          label: "Recipes",
+          items: [
+            {
+              label: "Environments & Mic Recipes",
+              slug: "guides/environments-and-mics",
+            },
+            {
+              label: "Fire & Walk Away Across Agent Panes",
+              slug: "recipes/fire-and-walk-away",
+            },
+            {
+              label: "Turn a Call Into a PR Checklist",
+              slug: "recipes/call-to-pr-checklist",
+            },
+            {
+              label: "Open-Office Privacy & Voice Lock",
+              slug: "recipes/open-office-setup",
+            },
+          ],
+        },
+        {
+          label: "Reference & Support",
+          items: [
+            {
+              label: "Settings & Security Reference",
+              slug: "architecture/end-of-turn-and-settings",
+            },
+            {
+              label: "Privacy, Security & Permissions",
+              slug: "reference/privacy-and-security",
+            },
+            {
+              label: "Troubleshooting & FAQ",
+              slug: "reference/troubleshooting",
+            },
+            { label: "Privacy Policy", slug: "privacy" },
+            { label: "Terms of Use", slug: "terms" },
           ],
         },
       ],

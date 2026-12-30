@@ -1,0 +1,49 @@
+---
+title: Supported Coding Agents
+description: Connect Bugle's voice routing, Switch-to-Submit, Attention Queue, and local MCP server to Orca, Claude Code, Cursor, Codex, Antigravity, and terminals.
+---
+
+import { Aside, Steps } from "@astrojs/starlight/components";
+
+Bugle works with any desktop coding agent or terminal out of the box — combining hands-free voice dictation with a local loopback MCP server so agents can read your screen, timeline, and call transcripts privately.
+
+## Agent Support Matrix
+
+| Agent / Tool | Voice Typing &amp; Auto-Submit | Background Switch-to-Submit | One-Click MCP Setup | Attention Queue &amp; Jump |
+| --- | --- | --- | --- | --- |
+| **Orca** | Full Smart Auto-Submit | Targeted pane handle | Supported | Native pane jump + Auto-Next |
+| **Claude Code** | Full Smart Auto-Submit | Background window send | Supported | Via MCP `push_attention_item` |
+| **Cursor** | Full Smart Auto-Submit | Background window send | Supported | Via MCP `push_attention_item` |
+| **Codex** | Full Smart Auto-Submit | Background window send | Supported | Via MCP `push_attention_item` |
+| **Antigravity** | Full Smart Auto-Submit | Background window send | Supported | Via MCP `push_attention_item` |
+| **ChatGPT / Windsurf / Perplexity** | Full Smart Auto-Submit | Background window send | Custom stdio MCP | Via MCP `push_attention_item` |
+| **Terminal / iTerm2 / tmux** | Keyword-Only (`"submit"`) | Spoken keyword or `⌥↩` | Stdio MCP via CLI agent | Via MCP `push_attention_item` |
+
+## Connect an Agent in 30 Seconds
+
+<Steps>
+
+1. **Open MCP Settings**
+   Open Bugle **Settings → Integrations (MCP)** and verify the local MCP server is enabled.
+
+2. **Click Connect for your agent**
+   Use the one-click setup button for **Claude Code**, **Cursor**, **Antigravity**, **Codex**, or **Orca** — or copy the local stdio snippet for any other MCP-compatible client.
+
+3. **Test desktop grounding**
+   Ask your agent *"What window am I looking at right now?"* or *"Search my local memory for that error from ten minutes ago."*
+
+</Steps>
+
+## Bring Your Own Subscriptions
+
+Bugle is **not** an agent subscription or model host. It connects to the coding agents and subscriptions you already run locally — adding hands-free voice input, private screen/call memory, and multi-agent triage without changing how your agents authenticate.
+
+<Aside type="tip">
+  **Running multiple agents in parallel?** Use Orca worktrees alongside Bugle's **Switch-to-Submit** and **Attention Queue** so you can dictate a prompt into Pane A, immediately switch to Pane B, and jump back only when an agent needs your approval. See [Fire &amp; Walk Away Across Agent Panes](/bugle/guide/recipes/fire-and-walk-away/).
+</Aside>
+
+## Next Steps
+
+- [MCP Tools Reference](/bugle/guide/integrations/mcp-tools/) — See every desktop, memory, transcript, and HUD tool exposed to connected agents.
+- [Custom Tools &amp; App Adapters](/bugle/guide/integrations/extensibility/) — Add support for an internal IDE or custom agent workflow with JSON.
+- [Coding &amp; Development](/bugle/guide/use-cases/coding-and-development/) — Full end-to-end voice-to-agent workflow.

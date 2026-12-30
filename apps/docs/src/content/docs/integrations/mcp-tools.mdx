@@ -1,0 +1,55 @@
+---
+title: MCP Tools Reference
+description: Complete reference of Bugle's local loopback MCP tools for screen capture, Dashcam memory search, call transcripts, clips, HUD cards, and the Attention Queue.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Bugle exposes a local **Model Context Protocol (MCP)** server (`bugle-mcp`) bound strictly to `127.0.0.1` so coding agents can inspect your desktop context and surface notifications without cloud screenshot uploads.
+
+## Live Screen &amp; Window Context
+
+| Tool | What it does | Typical agent use |
+| --- | --- | --- |
+| `get_current_context` | Returns the active app, window title, URL/workspace metadata, and recent context summary. | Grounding a prompt without asking the user to repeat what file or page is open. |
+| `list_visible_windows` | Lists visible non-excluded desktop windows across all displays. | Finding which browser tab, terminal, or simulator window to inspect. |
+| `capture_screen` | Takes a fresh, non-focus-stealing screenshot of the active display or target window (respecting Privacy Guard exclusions). | Inspecting a visual layout bug, chart, or error dialog live. |
+| `list_context_history` | Lists recent window switches and active app transitions. | Understanding the sequence of apps leading up to an issue. |
+
+## Local Memory &amp; Dashcam Timeline
+
+| Tool | What it does | Typical agent use |
+| --- | --- | --- |
+| `search_memory` | Runs fast local full-text search across indexed screen OCR, window titles, and transcripts. | *"Find that 401 error I saw in Chrome 10 minutes ago."* |
+| `get_recent_moments` | Fetches hot recent UI moments (clicks, switches, interactions) from the RAM ring. | Debugging an action the user just performed seconds ago. |
+| `get_timeline` | Returns a chronological app/window activity timeline over a requested window. | Reconstructing recent debugging or review sessions. |
+| `get_snapshot_frame` | Retrieves a specific stored local snapshot frame referenced by timeline or search results. | Reading fine-grained visual details from a past moment. |
+| `list_work_episodes` / `get_work_episode` | Summarizes and inspects grouped local work episodes across the day. | Picking up where you left off after switching tasks. |
+| `get_dashcam_status` | Reports whether Dashcam indexing is active, retention settings, and local storage status. | Checking whether historical memory is available before querying. |
+
+## Voice, Calls &amp; Retroactive Clips
+
+| Tool | What it does | Typical agent use |
+| --- | --- | --- |
+| `get_transcript_window` | Pulls a time-bounded window of diarized call or voice transcripts (`Me`, `Speaker 1`, …). | Turning recent meeting feedback into tickets, docs, or a PR checklist. |
+| `save_clip` | Saves a retroactive local clip of recent screen and audio activity. | Preserving a flaky bug repro before rolling retention prunes it. |
+| `list_clips` / `read_clip` | Lists saved local clips and reads their metadata/transcripts. | Reviewing previously captured bug repros or handoff notes. |
+
+## Floating HUD Cards &amp; Attention Queue
+
+| Tool | What it does | Typical agent use |
+| --- | --- | --- |
+| `push_hud_card` | Displays a compact, non-focus-stealing status or answer card on the floating HUD. | Surfacing test results, build summaries, or reminders without interrupting focus. |
+| `update_hud_card` / `dismiss_hud_card` | Updates an active HUD card in place or clears it once resolved. | Showing live progress for long-running builds or deploys. |
+| `push_attention_item` | Adds a high-priority approval request, error, or completion item to the **Attention Queue**. | Alerting the user when a background agent is blocked on a decision. |
+| `list_attention_items` / `resolve_attention_item` | Lists open triage items or marks an item resolved once handled. | Keeping multi-agent queues clean automatically. |
+
+## Security Boundary
+
+- **Loopback Only (`127.0.0.1`):** Nothing listens on LAN or public interfaces.
+- **Scoped Rotatable Token:** MCP clients authenticate with a dedicated owner-only `mcp-token` that is separated from privileged host-control routes and can be rotated live in **Settings → Security &amp; Integrations**.
+- **Privacy Guard Enforced Everywhere:** Excluded apps, password managers, and Private/Incognito windows are never returned by `capture_screen`, `get_current_context`, or `search_memory`.
+
+<Aside type="note">
+  Want to build your own custom HUD action or app adapter on top of these capabilities? Continue to [Custom Tools &amp; App Adapters](/bugle/guide/integrations/extensibility/).
+</Aside>

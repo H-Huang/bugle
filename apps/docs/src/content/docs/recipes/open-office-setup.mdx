@@ -1,0 +1,38 @@
+---
+title: Open-Office Privacy & Voice Lock
+description: Configure Owner Voice Lock, Ghost Mode, Privacy Guard exclusions, and scoped Always-On rules for working comfortably in shared spaces.
+---
+
+import { Aside, Steps } from "@astrojs/starlight/components";
+
+Using always-on voice tools in a shared office or café requires two things: other people's voices must never wake your microphone, and private windows or screen shares must stay strictly protected.
+
+## Walkthrough
+
+<Steps>
+
+1. **Enroll Owner Voice Lock (10 seconds)**
+   Open **Settings → Voice → Owner Voice Lock**, record a few short phrases in your normal speaking voice, and toggle **Owner Voice Lock** on. Keep `ownerVoiceLockStrictManual` off so manual `⌥Space` Push-to-Talk always works even if you have a sore throat.
+
+2. **Tighten Always-On scope (optional)**
+   If you only want hands-free dictation inside coding agents and terminals while in the office, set `alwaysOnVoiceScope` to **`aiAndCodingAppsOnly`**. Regular chat apps and browsers stay keyboard-only until you tap `⌥Space`.
+
+3. **Verify Privacy Guard exclusions**
+   Open **Settings → Privacy** and confirm any internal HR portals, banking apps, or messaging tools you never want indexed are listed in `privacy.excludedApps`. Password managers and Private/Incognito browser windows are excluded automatically at the OS capture boundary.
+
+4. **Keep Ghost Mode ready for screen shares**
+   Before sharing your desktop on Zoom, Meet, or Slack, toggle **Ghost Mode** so Bugle's floating HUD cards, Attention Queue, and Transcript Drawer stay visible to you while hidden from screen-share streams.
+
+5. **Use a dedicated desk mic with Bluetooth headphones**
+   If you wear AirPods or Bluetooth earbuds, pin `stt.inputDevice` to your laptop or USB microphone while keeping system output on your headphones so music and calls stay in full-quality stereo.
+
+</Steps>
+
+<Aside type="tip">
+  Need exact sensitivity numbers for loud rooms or quiet USB/XLR microphones? Grab a one-click preset from [Environments &amp; Mic Recipes](/bugle/guide/guides/environments-and-mics/).
+</Aside>
+
+## Next Steps
+
+- [Privacy, Security &amp; Permissions](/bugle/guide/reference/privacy-and-security/) — Full breakdown of local storage, OS permissions, and security boundaries.
+- [Voice &amp; Speech Component](/bugle/guide/components/voice-and-speech/) — How the multi-layer wake funnel rejects background speech before transcription.

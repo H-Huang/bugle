@@ -1,0 +1,54 @@
+---
+title: Custom Tools & App Adapters
+description: Extend Bugle without forking using declarative JSON tools, custom app adapters, the local HTTP/WebSocket SDK, or native Rust traits.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Bugle is designed as an open local platform. You can add custom transcript lenses, slash actions, background automations, or app-specific window adapters across three tiers — from 15 lines of JSON up to native in-process Rust.
+
+## Three Extension Tiers
+
+| Tier | Format | Best for | Setup effort |
+| --- | --- | --- | --- |
+| **Tier 1 · Declarative JSON** | `tool.json` &amp; `adapter.json` | Custom HUD actions, transcript lenses, prompt templates, and app context/pane routing | Drop a JSON file in your local config folder |
+| **Tier 2 · HTTP + WebSocket SDK** | Local `127.0.0.1` API &amp; `HudEvent` stream | External Node, Python, or Go helper scripts reacting to live context &amp; transcripts | Scoped local bearer token |
+| **Tier 3 · Native Rust** | `crates/hud-sdk` (`HudTool` trait) | Zero-overhead in-process plugins compiled directly into custom builds | Rust crate implementation |
+
+## Example: Declarative Transcript Action (`tool.json`)
+
+Drop a `tool.json` manifest into your Bugle tools directory to add a one-click action directly inside the Transcript Drawer or HUD rail:
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "action-items",
+  "name": "Extract Action Items",
+  "version": "0.1.0",
+  "capabilities": ["transcript_read", "llm_stream", "ui_cards"],
+  "slots": [
+    {
+      "type": "transcriptAction",
+      "id": "extract-actions",
+      "label": "Action Items",
+      "hint": "Pull owners & next steps from this excerpt"
+    }
+  ],
+  "runtime": { "type": "declarative" },
+  "prompt": "Extract crisp action items with owner and due date from:\n{{selectedText}}\n\nRecent context:\n{{transcriptWindow}}"
+}
+```
+
+## Custom App Adapters (`adapter.json`)
+
+App adapters teach Bugle's **Context &amp; Target Routing** layer how to recognize a specialized desktop app, extract cleaner workspace metadata, or target a specific pane/window cleanly without stealing focus.
+
+<Aside type="caution">
+  **Cryptographic Manifest Pinning:** External `tool.json` and `adapter.json` manifests that execute local commands are pinned by cryptographic hash upon first approval. If a manifest file is modified on disk (for instance by an untrusted script), Bugle blocks execution until you explicitly review and re-approve the updated hash.
+</Aside>
+
+## Next Steps
+
+- [Supported Coding Agents](/bugle/guide/integrations/supported-agents/) — Connect built-in coding agents over local MCP.
+- [Agent Bridge Component](/bugle/guide/components/agent-bridge/) — Architectural overview of the local bridge and security boundaries.
+- [Coding Agent MCP &amp; Extensibility (Deep Dive)](/bugle/guide/surfaces/mcp-and-extensibility/) — Source layout and implementation details.

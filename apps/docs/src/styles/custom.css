@@ -163,17 +163,25 @@ site-search button[data-open-modal]:hover {
 }
 
 .sidebar-content summary .large {
-  font-size: 0.72rem;
+  font-size: 0.7rem;
   font-weight: 700;
-  letter-spacing: 0.09em;
+  letter-spacing: 0.085em;
   text-transform: uppercase;
   color: var(--sl-color-gray-3);
 }
 
+/* Crisp vertical guide rail on sidebar section lists (Orca / Fumadocs style) */
+.sidebar-content details > ul {
+  margin-inline-start: 0.45rem;
+  padding-inline-start: 0.65rem;
+  border-inline-start: 1px solid var(--sl-color-hairline);
+}
+
 .sidebar-content a {
-  border-radius: 9px;
-  padding: 0.38rem 0.68rem;
-  font-size: 0.86rem;
+  position: relative;
+  border-radius: 8px;
+  padding: 0.36rem 0.66rem;
+  font-size: 0.845rem;
   font-weight: 500;
   border: 1px solid transparent;
   transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
@@ -184,26 +192,33 @@ site-search button[data-open-modal]:hover {
   color: var(--sl-color-white);
 }
 
-/* Sleek glassmorphic active sidebar item (replaces blinding solid light-blue box) */
+/* Sleek glassmorphic active sidebar item with left guide tick */
 .sidebar-content a[aria-current="page"],
 .sidebar-content a[aria-current="page"]:hover,
 .sidebar-content a[aria-current="page"]:focus {
-  background: linear-gradient(
-    90deg,
-    rgba(56, 189, 248, 0.16),
-    rgba(52, 211, 153, 0.07)
-  );
+  background: rgba(56, 189, 248, 0.12);
   color: #bae6fd;
   font-weight: 600;
-  border: 1px solid rgba(56, 189, 248, 0.3);
+  border: 1px solid rgba(56, 189, 248, 0.24);
   box-shadow: inset 2.5px 0 0 var(--hud-sky);
 }
 
 :root[data-theme="light"] .sidebar-content a[aria-current="page"],
 :root[data-theme="light"] .sidebar-content a[aria-current="page"]:hover {
-  background: rgba(2, 132, 199, 0.1);
+  background: rgba(2, 132, 199, 0.09);
   color: #0369a1;
-  border-color: rgba(2, 132, 199, 0.25);
+  border-color: rgba(2, 132, 199, 0.22);
+}
+
+/* Subtle GitHub Edit Link above pagination */
+.meta a[href*="/edit/"] {
+  font-size: 0.8rem;
+  color: var(--sl-color-gray-3);
+  transition: color 140ms ease;
+}
+
+.meta a[href*="/edit/"]:hover {
+  color: var(--hud-sky);
 }
 
 /* Right Table of Contents */

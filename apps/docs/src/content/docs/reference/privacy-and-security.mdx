@@ -1,0 +1,36 @@
+---
+title: Privacy, Security & Permissions
+description: What Bugle does and does not collect, why each OS permission is requested, and how local storage, prompt fencing, and loopback MCP are isolated.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Bugle is built to run **100% locally by default** — zero accounts, zero analytics telemetry, zero meeting bots, and zero cloud uploads of your voice or screen unless you explicitly configure a bring-your-own cloud provider.
+
+## What Bugle Is — and Is Not
+
+- **Local-first by default:** Speech recognition, wake gating, speaker labels, screen OCR, Dashcam search, and the bundled local LLM all run on your own machine.
+- **Not a cloud recorder or meeting bot:** Nothing joins your calls as an external participant, and passive Dashcam / call recording is hard-blocked from cloud speech uploads even if you opt into a cloud provider for active dictation.
+- **Not telemetry software:** Bugle never phones home with usage analytics, transcripts, or screenshots. The only optional outbound traffic in default mode is verifying/downloading pinned local model weights and checking GitHub Releases for app updates.
+
+## OS Permissions Explained
+
+| Permission | Required? | Exactly what Bugle uses it for |
+| --- | --- | --- |
+| **Microphone** | Required for voice | Captures your microphone locally for voice typing, Ask HUD, and call recording. The OS mic handle is closed completely whenever you mute. |
+| **Accessibility** | Recommended | Verifies your cursor is inside a real editable text field (never password inputs), reads native OS UI text cheaply before OCR, and injects keystrokes cleanly. |
+| **Screen Recording / System Audio** | Optional | Enables local OCR for sparse windows (terminals/canvas apps), rolling Dashcam memory, bot-free dual-stream call audio capture, and non-focus-stealing agent MCP captures. |
+
+## Security Boundaries
+
+| Layer | Protection |
+| --- | --- |
+| **Capture-Layer Privacy Guard** | Password managers, secure login fields, Private/Incognito browser windows, and apps in `privacy.excludedApps` are excluded at the OS capture boundary before frames ever hit memory, OCR, or disk. |
+| **Prompt-Injection &amp; Secret Fencing** | Before any captured screen or highlight text reaches a local or BYO LLM, Bugle scrubs detected API keys/tokens and wraps page text inside explicit untrusted-context fences so webpage content cannot hijack instructions. |
+| **Owner-Only Local Storage** | Local databases, transcripts, audio clips, voice datasets, and secrets are written atomically with owner-only (`0600`) file permissions — pruned automatically by your retention cap and clearable in one click from **Settings → My Data**. |
+| **Verified Local Weights** | Built-in local model downloads verify pinned cryptographic digests before loading. |
+| **Scoped Loopback MCP &amp; Manifest Pinning** | Local MCP binds strictly to `127.0.0.1` using a dedicated rotatable `mcp-token` isolated from host-control routes; external JSON tools/adapters that execute commands require cryptographic hash approval. |
+
+<Aside type="note">
+  For full legal disclosures, see the [Privacy Policy](/bugle/guide/privacy/) and [Terms of Use](/bugle/guide/terms/), or inspect every tunable knob in [Settings &amp; Security Reference](/bugle/guide/architecture/end-of-turn-and-settings/).
+</Aside>

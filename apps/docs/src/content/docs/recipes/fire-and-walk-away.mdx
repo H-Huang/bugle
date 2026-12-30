@@ -1,0 +1,46 @@
+---
+title: Fire & Walk Away Across Agent Panes
+description: Dictate a prompt into one coding agent pane, immediately switch to another window, and let Bugle submit in the background while triaging parallel agents.
+---
+
+import { Aside, Steps } from "@astrojs/starlight/components";
+
+When running multiple coding agents side by side (for example in Orca split panes or separate workspaces), waiting for an auto-submit countdown slows you down. **Switch-to-Submit** turns your natural window switch into the submit trigger.
+
+## What You'll Need
+
+- Bugle running with **Focus-Armed Always-On Voice Type** enabled.
+- **Smart Auto-Submit** enabled (`stt.dictationAutoSubmitEnabled: true`) and **Accelerate on context switch** enabled (`stt.autoSubmitAccelerateOnSwitch: true`).
+- Two or more agent panes or windows open (e.g., Orca, Claude Code, Cursor, or your browser).
+
+## Walkthrough
+
+<Steps>
+
+1. **Click into Agent Pane A and speak your task**
+   Say *"Add retry backoff to the webhook worker and run the unit tests."* Words stream live into Pane A with prefix-locked diffing.
+
+2. **Switch immediately to Pane B or your browser**
+   Don't wait for the Smart Turn countdown ring to finish — click directly into Pane B or `⌘Tab` back to Chrome.
+
+3. **Bugle dispatches Enter to Pane A in the background**
+   As soon as your focus leaves Pane A, Bugle finalizes the transcript and sends Enter strictly to Pane A's cached handle or background window — zero focus steal back to Pane A.
+
+4. **Jump back only when an agent needs you**
+   Keep working in Pane B. When Pane A finishes or hits an approval gate, it appears in Bugle's floating **Attention Queue**. Click the item (or hit **Auto-Next**) to jump straight back and respond by voice.
+
+</Steps>
+
+<Aside type="tip">
+  **Prefer zero countdown timers altogether?** Open **Settings → Voice** and set **Auto-Submit Mode** to **Switch / keyword only** (`switchOnly`). Nothing ever fires on a passive timer — prompts send only when you switch away, say `"submit"`, or press `⌥↩`.
+</Aside>
+
+## What If You Changed Your Mind Mid-Thought?
+
+- Press **`Esc`** before switching to cancel an active countdown without sending.
+- Remember that **Switch-to-Submit** only runs on allowlisted AI agent apps — switching out of Slack, email, or a source code file will **never** accidentally press Enter.
+
+## Next Steps
+
+- [Supported Coding Agents](/bugle/guide/integrations/supported-agents/) — Check pane targeting and one-click MCP setup for your agent.
+- [Coding &amp; Development](/bugle/guide/use-cases/coding-and-development/) — Explore the complete hands-free dev workflow.
