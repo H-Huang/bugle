@@ -6,6 +6,7 @@ import {
   Mic,
   Shield,
   Square,
+  Trash2,
   Volume2,
   X,
 } from "lucide-react";
@@ -31,8 +32,14 @@ export interface OwnerVoiceEnrollmentProps {
   initialStatus?: OwnerVoiceprintStatus | null;
   /** Called whenever enrollment status changes (e.g. sample added or cleared). */
   onStatusChange?: (status: OwnerVoiceprintStatus) => void;
+  /** Called after a new sample is saved (e.g. to refresh voice dataset stats). */
+  onSampleSaved?: (status: OwnerVoiceprintStatus) => void;
+  /** Called after the user clears their voiceprint in settings mode. */
+  onCleared?: (status: OwnerVoiceprintStatus) => void;
   /** Compact styling for the 380px WelcomeFlow onboarding card. */
   compact?: boolean;
+  /** `"settings"` enables extra-sample recording, Clear button, and backend details. */
+  variant?: "onboarding" | "settings";
 }
 
 export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
@@ -40,8 +47,12 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
   onRequestMicPermission,
   initialStatus = null,
   onStatusChange,
+  onSampleSaved,
+  onCleared,
   compact = false,
+  variant = "onboarding",
 }: OwnerVoiceEnrollmentProps) {
+  const isSettings = variant === "settings";
   const [status, setStatus] = useState<OwnerVoiceprintStatus | null>(
     initialStatus
   );
@@ -160,6 +171,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
       );
       setStatus(res.status);
       onStatusChange?.(res.status);
+      onSampleSaved?.(res.status);
       setPromptIdx((idx) => (idx + 1) % OWNER_VOICE_PROMPTS.length);
       setLastSampleWav(res.playbackWavBase64 ?? null);
       if (res.clipId && res.playbackWavBase64) {
@@ -170,8 +182,14 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
           [clipId]: wavB64,
         }));
       }
+      const simText =
+        isSettings && typeof res.similarityToExisting === "number"
+          ? ` · ${Math.round(res.similarityToExisting * 100)}% match to existing voiceprint`
+          : "";
       setFeedback({
-        text: `Sample ${res.status.sampleCount}/${targetSamples} saved (${res.durationSecs.toFixed(1)}s).`,
+        text: isSettings
+          ? `Sample #${res.status.sampleCount} saved (${res.durationSecs.toFixed(1)}s${simText}).`
+          : `Sample ${res.status.sampleCount}/${targetSamples} saved (${res.durationSecs.toFixed(1)}s).`,
         tone: "ok",
       });
     } catch (err) {
@@ -271,57 +289,124 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     }
   };
 
+  const handleClear = async () => {
+    wavPlayback.stop();
+    setFeedback(null);
+    setTestResult(null);
+    setLastSampleWav(null);
+    try {
+      const next = await api.clearOwnerVoiceprint();
+      setStatus(next);
+      setPromptIdx(0);
+      onStatusChange?.(next);
+      onCleared?.(next);
+      setFeedback({
+        text: "Voiceprint cleared.",
+        tone: "ok",
+      });
+    } catch (err) {
+      setFeedback({
+        text: err instanceof Error ? err.message : String(err),
+        tone: "err",
+      });
+    }
+  };
+
+  const showPromptBox = isSettings || !completedRecommended;
+  const showRecordButton = isSettings || !completedRecommended;
+
   return (
     <div
       data-testid="owner-voice-enrollment"
       className={`rounded-xl border ${
-        completedRecommended
+        completedRecommended && !isSettings
           ? "border-emerald-400/30 bg-emerald-500/[0.08]"
           : "border-white/10 bg-white/[0.03]"
       } ${compact ? "p-2.5" : "p-3"}`}
     >
       <div className="flex items-center justify-between gap-2">
-        <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-100">
-          {completedRecommended ? (
-            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-          ) : (
-            <Shield className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
-          )}
-          <span>
-            {completedRecommended
-              ? `Voice Lock ready (${sampleCount} samples)`
-              : status?.enrolled
-                ? `Voice Lock active (${sampleCount}/${targetSamples} samples)`
-                : "Recognize my voice (optional, ~10s)"}
-          </span>
-        </div>
-
-        {/* 3-step progress dots */}
-        <div className="flex items-center gap-1" aria-label="Voiceprint sample progress">
-          {OWNER_VOICE_PROMPTS.map((_, idx) => {
-            const done = idx < sampleCount;
-            const current = !done && idx === Math.min(sampleCount, targetSamples - 1);
-            return (
+        <div className="min-w-0">
+          <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-100">
+            {isSettings ? (
               <span
-                key={idx}
-                className={`h-1.5 w-4 rounded-full transition ${
-                  done
+                className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                  status?.enrolled
                     ? "bg-emerald-400"
-                    : current
-                      ? "bg-sky-400/70"
-                      : "bg-white/15"
+                    : status?.needsReEnroll
+                      ? "bg-amber-400"
+                      : "bg-slate-500"
                 }`}
               />
-            );
-          })}
+            ) : completedRecommended ? (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            ) : (
+              <Shield className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+            )}
+            <span>
+              {isSettings
+                ? status?.enrolled
+                  ? `Enrolled · ${sampleCount} ${sampleCount === 1 ? "sample" : "samples"}`
+                  : status?.needsReEnroll
+                    ? "Re-enrollment recommended (upgraded to Neural Engine)"
+                    : "Not enrolled yet (record 3 short sentences)"
+                : completedRecommended
+                  ? `Voice Lock ready (${sampleCount} samples)`
+                  : status?.enrolled
+                    ? `Voice Lock active (${sampleCount}/${targetSamples} samples)`
+                    : "Recognize my voice (optional, ~10s)"}
+            </span>
+          </div>
+          {isSettings && (
+            <div className="mt-0.5 text-[9.5px] text-slate-400">
+              {status?.neuralAneReady
+                ? "Apple Neural Engine 192-D CAM++ ready (~1.7 ms)"
+                : `Active backend: ${status?.activeBackendId ?? "initializing…"}`}
+            </div>
+          )}
         </div>
+
+        {isSettings ? (
+          status?.enrolled && (
+            <button
+              type="button"
+              disabled={captureMode !== "idle"}
+              onClick={() => void handleClear()}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/10 px-2 py-1 text-[10px] font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-40"
+            >
+              <Trash2 className="h-3 w-3" />
+              Clear
+            </button>
+          )
+        ) : (
+          /* 3-step progress dots */
+          <div className="flex items-center gap-1" aria-label="Voiceprint sample progress">
+            {OWNER_VOICE_PROMPTS.map((_, idx) => {
+              const done = idx < sampleCount;
+              const current = !done && idx === Math.min(sampleCount, targetSamples - 1);
+              return (
+                <span
+                  key={idx}
+                  className={`h-1.5 w-4 rounded-full transition ${
+                    done
+                      ? "bg-emerald-400"
+                      : current
+                        ? "bg-sky-400/70"
+                        : "bg-white/15"
+                  }`}
+                />
+              );
+            })}
+          </div>
+        )}
       </div>
 
-      <p className="mt-1 text-[10px] leading-relaxed text-slate-400">
-        {completedRecommended
-          ? "Your unique voiceprint is saved on-device to recognize only your voice and filter out background voices."
-          : "Read 3 short sentences to create your personal voiceprint and filter out background voices."}
-      </p>
+      {!isSettings && (
+        <p className="mt-1 text-[10px] leading-relaxed text-slate-400">
+          {completedRecommended
+            ? "Your unique voiceprint is saved on-device to recognize only your voice and filter out background voices."
+            : "Read 3 short sentences to create your personal voiceprint and filter out background voices."}
+        </p>
+      )}
 
       <div
         data-testid="owner-voice-biometric-notice"
@@ -331,7 +416,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
         Creates a 192-D speaker voiceprint stored strictly on your device (
         <code className="text-slate-300">voiceprints.json</code>) and never uploaded.
         Delete anytime here or in <strong className="text-slate-300">Settings → My Data</strong>.
-        {!completedRecommended && (
+        {showPromptBox && (
           <label className="mt-1 flex cursor-pointer items-center gap-1.5 text-slate-300">
             <input
               type="checkbox"
@@ -345,9 +430,30 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
         )}
       </div>
 
-      {!completedRecommended && (
-        <div className="mt-2 rounded-lg border border-white/8 bg-black/25 px-2.5 py-1.5 text-[10.5px] leading-snug text-slate-100">
-          &ldquo;{OWNER_VOICE_PROMPTS[promptIdx]}&rdquo;
+      {showPromptBox && (
+        <div className="mt-2">
+          {isSettings && (
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <div className="text-[10.5px] font-semibold text-slate-200">
+                {status?.enrolled
+                  ? `Add another sample (prompt ${promptIdx + 1}/${targetSamples})`
+                  : `Enrollment prompt ${promptIdx + 1} of ${targetSamples}`}
+              </div>
+              <button
+                type="button"
+                disabled={captureMode !== "idle"}
+                onClick={() =>
+                  setPromptIdx((idx) => (idx + 1) % OWNER_VOICE_PROMPTS.length)
+                }
+                className="text-[9.5px] text-slate-400 underline-offset-2 hover:text-slate-200 hover:underline disabled:opacity-40"
+              >
+                Next sentence
+              </button>
+            </div>
+          )}
+          <div className="rounded-lg border border-white/8 bg-black/25 px-2.5 py-1.5 text-[10.5px] leading-snug text-slate-100">
+            &ldquo;{OWNER_VOICE_PROMPTS[promptIdx]}&rdquo;
+          </div>
         </div>
       )}
 
@@ -413,7 +519,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
           </>
         ) : (
           <>
-            {!completedRecommended && (
+            {showRecordButton && (
               <button
                 type="button"
                 data-testid="owner-voice-record-btn"
@@ -433,7 +539,9 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
                       ? "Starting mic…"
                       : !micGranted
                         ? "Enable Microphone first"
-                        : `Record Sample ${Math.min(sampleCount + 1, targetSamples)}/${targetSamples}`}
+                        : isSettings && status?.enrolled
+                          ? "Record Extra Sample"
+                          : `Record Sample ${Math.min(sampleCount + 1, targetSamples)}/${targetSamples}`}
                 </span>
               </button>
             )}
@@ -447,7 +555,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
                 className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/[0.05] px-2 py-1 text-[10px] font-medium text-slate-200 transition hover:bg-white/10 disabled:opacity-40"
               >
                 <Shield className="h-3 w-3" />
-                <span>Test Voice</span>
+                <span>{isSettings ? "Test My Voice" : "Test Voice"}</span>
               </button>
             )}
           </>

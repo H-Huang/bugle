@@ -75,7 +75,6 @@ function createTestSettings(overrides?: Partial<AppSettings>): AppSettings {
       maxDiskMb: 500,
       ignoredAudioApps: ["Spotify"],
       clipsDir: null,
-      saveRawAudioInClips: false,
     },
     anchorPill: {
       enabled: true,

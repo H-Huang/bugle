@@ -1377,6 +1377,10 @@ export const api = {
     invoke<ThreadCatchupCard[]>("list_thread_catchup_cards", {
       limit: limit ?? 20,
     }),
+  revertThreadAutoRename: (threadKey: string) =>
+    invoke<ThreadCatchupCard | null>("revert_thread_auto_rename", {
+      threadKey,
+    }),
   onAnchorPillState: (
     cb: (payload: AnchorPillPayload) => void
   ): Promise<UnlistenFn> => listenCurrentWindow("anchor-pill-state", cb),

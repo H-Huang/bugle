@@ -1,4 +1,5 @@
 import { MousePointer2, Shield } from "lucide-react";
+import { DEFAULT_GHOST_CURSOR_SETTINGS } from "../lib/defaultSettings";
 import { detectIsMac } from "../lib/platform";
 import type { GhostCursorPacing, GhostCursorSettings } from "../types";
 import {
@@ -9,13 +10,7 @@ import {
   ToggleSwitch,
 } from "./controls";
 
-export const DEFAULT_GHOST_CURSOR_SETTINGS: GhostCursorSettings = {
-  enabled: false,
-  pacing: "balanced",
-  previewOnly: false,
-  allowlistOnly: true,
-  allowedApps: ["Orca", "Visual Studio Code", "Terminal"],
-};
+export { DEFAULT_GHOST_CURSOR_SETTINGS };
 
 const PACING_OPTIONS: Array<{
   value: GhostCursorPacing;

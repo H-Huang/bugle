@@ -23,7 +23,7 @@ const BINARIES_DIR = path.join(ROOT_DIR, "apps", "desktop", "src-tauri", "binari
 
 const SIDECARS = [
   { pkg: "hud-llm-worker", bin: "bugle-llm" },
-  { pkg: "agent-bus", bin: "bugle-mcp" },
+  { pkg: "bugle-mcp", bin: "bugle-mcp" },
 ];
 
 function parseArgs(argv) {

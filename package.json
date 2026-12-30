@@ -46,7 +46,7 @@
     "test:voice-submit": "cargo test -p hud-devtools --test voice_submit_pipeline_e2e --test voice_submit_real_audio_e2e",
     "test:voice-submit:live": "cargo test -p hud-devtools --test voice_submit_real_audio_e2e multi_voice_real_audio_submit_live_models -- --ignored --nocapture",
     "test:voice-submit:accents": "cargo test -p hud-devtools --test voice_submit_real_audio_e2e macos_local_extended_accent_sweep_live -- --ignored --nocapture",
-    "test:mcp-providers": "cargo test -p agent-bus --test mcp_stdio_and_providers_e2e",
+    "test:mcp-providers": "cargo test -p bugle-mcp --test mcp_stdio_e2e && cargo test -p agent-bus --test mcp_stdio_and_providers_e2e",
     "test:macos:ax": "cargo test -p perception --test macos_ax_editable_e2e -- --ignored --nocapture",
     "test:macos:e2e": "pnpm test:macos:ax && pnpm test:voice-submit:live && pnpm test:record",
     "test:llm:smoke": "cargo test -p embedded-llm --lib metal_gguf_two_turn_streaming_and_cancellation_smoke -- --ignored --nocapture",

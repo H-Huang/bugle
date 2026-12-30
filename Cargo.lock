@@ -604,6 +604,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bugle-mcp"
+version = "0.1.0"
+dependencies = [
+ "agent-bus",
+ "anyhow",
+ "context-engine",
+ "dirs 6.0.0",
+ "parking_lot",
+ "reqwest 0.12.28",
+ "serde_json",
+ "shared-types",
+ "tokio",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2371,10 +2386,12 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-plugin-clipboard-manager",
  "tauri-plugin-global-shortcut",
  "tauri-plugin-opener",
+ "tauri-plugin-updater",
  "tokio",
  "tower-http",
  "tracing",

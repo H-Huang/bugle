@@ -1544,9 +1544,6 @@ pub struct DashcamSettings {
     /// Music / media apps ignored by automatic system-audio transcription.
     #[serde(default = "default_ignored_audio_apps")]
     pub ignored_audio_apps: Vec<String>,
-    /// Whether saved Dashcam clips/sessions also bundle raw audio alongside Markdown + keyframes.
-    #[serde(default)]
-    pub save_raw_audio_in_clips: bool,
     /// Optional custom directory for saved Dashcam clips/sessions (defaults to `~/Documents/Bugle/Clips`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clips_dir: Option<String>,
@@ -1600,7 +1597,6 @@ impl Default for DashcamSettings {
             text_retention_days: default_dashcam_text_retention_days(),
             max_disk_mb: default_dashcam_max_disk_mb(),
             ignored_audio_apps: default_ignored_audio_apps(),
-            save_raw_audio_in_clips: false,
             clips_dir: None,
         }
     }
@@ -2149,9 +2145,10 @@ pub struct WorkContextSettings {
     /// Minimum minutes away from an agent thread before showing a Re-Entry Catch-Up card.
     #[serde(default = "default_reentry_away_mins")]
     pub reentry_away_mins: u32,
-    /// Opt-in: automatically update drifted Orca / Antigravity thread titles when Bugle compiles
-    /// a fresher topic title. Never overwrites titles manually edited by the user.
-    #[serde(default)]
+    /// Automatically update generic or clearly drifted Orca / Antigravity thread titles when Bugle
+    /// compiles a fresher topic title (with drift hysteresis & 10m cooldown). Never overwrites
+    /// titles manually edited or reverted by the user.
+    #[serde(default = "default_true")]
     pub auto_rename_agent_threads: bool,
     /// Optional user-defined workspace folder -> canonical project name & mission pins.
     #[serde(default)]
@@ -2164,7 +2161,7 @@ impl Default for WorkContextSettings {
             work_brief_enabled: true,
             thread_reentry_card_enabled: true,
             reentry_away_mins: default_reentry_away_mins(),
-            auto_rename_agent_threads: false,
+            auto_rename_agent_threads: true,
             project_aliases: Vec::new(),
         }
     }
@@ -2200,8 +2197,6 @@ pub struct UpdaterSettings {
     pub channel: UpdateChannel,
     #[serde(default = "default_true")]
     pub auto_check: bool,
-    #[serde(default)]
-    pub auto_download: bool,
     #[serde(default = "default_update_check_interval_hours")]
     pub check_interval_hours: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2213,7 +2208,6 @@ impl Default for UpdaterSettings {
         Self {
             channel: UpdateChannel::Stable,
             auto_check: true,
-            auto_download: false,
             check_interval_hours: default_update_check_interval_hours(),
             custom_endpoint: None,
         }

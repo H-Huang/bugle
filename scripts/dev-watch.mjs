@@ -2,6 +2,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -290,6 +291,94 @@ function resolveFixAgent() {
   return null;
 }
 
+function parseMacIpsCrashReport(ipsPath, maxFrames = 30) {
+  try {
+    const raw = fs.readFileSync(ipsPath, "utf8");
+    const lines = raw.split(/\r?\n/);
+    if (lines.length < 2) return null;
+    const header = JSON.parse(lines[0]);
+    const body = JSON.parse(lines.slice(1).join("\n"));
+    const proc = body.procName || header.app_name || "unknown";
+    const pid = body.pid ?? "?";
+    const ts = body.captureTime || header.timestamp || "unknown";
+    const exc = body.exception || {};
+    const term = body.termination || {};
+    const asi = body.asi || null;
+    const ftIdx = typeof body.faultingThread === "number" ? body.faultingThread : 0;
+    const imgs = Array.isArray(body.usedImages) ? body.usedImages : [];
+    const threads = Array.isArray(body.threads) ? body.threads : [];
+
+    const out = [
+      `macOS Crash Report: ${path.basename(ipsPath)}`,
+      `Process: ${proc} (pid ${pid}) at ${ts}`,
+      `Exception: ${exc.type || "?"} / ${exc.signal || "?"} (${exc.codes || "?"})`,
+    ];
+    if (term && (term.namespace || term.indicator || term.code != null)) {
+      out.push(
+        `Termination: ${term.namespace || "?"} ${term.indicator || term.code || "?"}`
+      );
+    }
+    if (asi && Object.keys(asi).length > 0) {
+      out.push(`ASI: ${JSON.stringify(asi)}`);
+    }
+    if (ftIdx >= 0 && ftIdx < threads.length) {
+      const t = threads[ftIdx] || {};
+      const frames = Array.isArray(t.frames) ? t.frames.slice(0, maxFrames) : [];
+      out.push(`Crashing thread #${ftIdx} (${t.name || t.queue || "main"}):`);
+      for (let i = 0; i < frames.length; i++) {
+        const fr = frames[i] || {};
+        const img =
+          typeof fr.imageIndex === "number" && imgs[fr.imageIndex]
+            ? imgs[fr.imageIndex].name || "?"
+            : "?";
+        const sym = fr.symbol || "<unknown>";
+        const loc = fr.symbolLocation != null ? `+${fr.symbolLocation}` : "";
+        const src = fr.sourceFile ? ` (${fr.sourceFile}:${fr.sourceLine ?? "?"})` : "";
+        out.push(`  #${String(i).padStart(2, "0")} ${img} :: ${sym}${loc}${src}`);
+      }
+    }
+    return out.join("\n");
+  } catch {
+    return null;
+  }
+}
+
+async function findRecentMacCrashSummary(sinceMs, waitMs = 1500) {
+  if (process.platform !== "darwin") return null;
+  const reportsDir = path.join(os.homedir(), "Library", "Logs", "DiagnosticReports");
+  const deadline = Date.now() + waitMs;
+  const thresholdMs = sinceMs - 2000;
+
+  while (true) {
+    try {
+      const entries = fs.readdirSync(reportsDir);
+      let newestPath = null;
+      let newestMtime = 0;
+      for (const name of entries) {
+        if (!/^(computer-hud-desktop|Bugle)-.*\.ips$/i.test(name)) continue;
+        const full = path.join(reportsDir, name);
+        try {
+          const st = fs.statSync(full);
+          if (st.isFile() && st.size > 0 && st.mtimeMs >= thresholdMs && st.mtimeMs > newestMtime) {
+            newestMtime = st.mtimeMs;
+            newestPath = full;
+          }
+        } catch {
+          // ignore races while ReportCrash writes
+        }
+      }
+      if (newestPath) {
+        const parsed = parseMacIpsCrashReport(newestPath);
+        if (parsed) return parsed;
+      }
+    } catch {
+      return null;
+    }
+    if (Date.now() >= deadline) return null;
+    await sleep(250);
+  }
+}
+
 function buildFixPrompt(reason, tailText) {
   return [
     `Computer HUD \`pnpm dev\` (${reason}) failed to build or launch.`,
@@ -308,7 +397,7 @@ function buildFixPrompt(reason, tailText) {
   ].join("\n");
 }
 
-function runAutoFix(reason, { allowWhileAppRunning = false } = {}) {
+function runAutoFix(reason, { allowWhileAppRunning = false, crashSummary = null } = {}) {
   if (!AUTOFIX_ENABLED || stopping || fixerRunning) return Promise.resolve(false);
   if (fixAttempts >= MAX_FIX_ATTEMPTS) {
     log(
@@ -339,7 +428,14 @@ function runAutoFix(reason, { allowWhileAppRunning = false } = {}) {
       }
 
       let tailText = logLines.slice(-140).join("\n");
+      if (crashSummary) {
+        tailText = `${crashSummary}\n\n--- App stdout/stderr tail ---\n${tailText}`;
+      }
+      const isRuntimeCrash =
+        Boolean(crashSummary) ||
+        /crashed with signal|runtime panic/i.test(reason);
       const looksLikeRustBuildErr =
+        !isRuntimeCrash &&
         /error(\[E\d+\])?:|could not compile|failed to compile|exited with code 101/.test(
           `${reason}\n${tailText}`
         );
@@ -1222,7 +1318,15 @@ async function launchDesktopBinary() {
     }
 
     if (AUTOFIX_ENABLED && !fixerRunning && fixAttempts < MAX_FIX_ATTEMPTS) {
-      const fixed = await runAutoFix(`desktop app exited with code ${code}`);
+      const crashTs = Date.now();
+      const crashReason = signal
+        ? `desktop app crashed with signal ${signal} (code ${code ?? "null"})`
+        : `desktop app exited with code ${code}`;
+      const crashSummary = await findRecentMacCrashSummary(crashTs, signal ? 1500 : 400);
+      if (crashSummary) {
+        log("Attached macOS .ips crash report stack trace to auto-fix context.");
+      }
+      const fixed = await runAutoFix(crashReason, { crashSummary });
       if (fixed && !stopping) {
         scheduleDebouncedBuild("post-autofix", 500);
         return;

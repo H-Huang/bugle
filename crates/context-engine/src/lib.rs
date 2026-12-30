@@ -1128,7 +1128,7 @@ mod tests {
                 _active_window: Option<&ActiveWindowInfo>,
             ) -> Result<CapturedFrame> {
                 let n = self.seq.fetch_add(1, Ordering::SeqCst);
-                let hash = if n % 2 == 0 {
+                let hash = if n.is_multiple_of(2) {
                     0x0000_0000_0000_0000
                 } else {
                     0xFFFF_FFFF_FFFF_FFFF

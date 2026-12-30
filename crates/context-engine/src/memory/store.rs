@@ -2278,10 +2278,20 @@ impl ContextStore {
     pub fn record_thread_auto_rename(
         &self,
         thread_key: &str,
+        previous_title: &str,
         new_title: &str,
+        now_ms: i64,
     ) -> anyhow::Result<()> {
         let conn = self.db.lock();
-        super::work_brief::record_thread_auto_rename(&conn, thread_key, new_title)
+        super::work_brief::record_thread_auto_rename(&conn, thread_key, previous_title, new_title, now_ms)
+    }
+
+    pub fn revert_thread_auto_rename(
+        &self,
+        thread_key: &str,
+    ) -> anyhow::Result<Option<super::work_brief::ThreadCatchupCard>> {
+        let conn = self.db.lock();
+        super::work_brief::revert_thread_auto_rename(&conn, thread_key)
     }
 
     pub fn record_work_event(

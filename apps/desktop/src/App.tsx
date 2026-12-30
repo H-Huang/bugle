@@ -66,6 +66,7 @@ import {
   formatFeedbackTagLabel,
   type DictationFeedbackTag,
 } from "./lib/dictationFeedback";
+import { DEFAULT_DASHCAM_SETTINGS } from "./lib/defaultSettings";
 import { api } from "./lib/ipc";
 import { getMcpAwarenessSuggestion } from "./lib/mcpDetection";
 import { useAmbientMorphingHud } from "./lib/useAmbientMorphingHud";
@@ -3250,15 +3251,8 @@ export default function App() {
           ? {
               ...prev,
               dashcam: {
+                ...DEFAULT_DASHCAM_SETTINGS,
                 ...(prev.dashcam ?? {}),
-                enabled: prev.dashcam?.enabled ?? true,
-                autoSystemAudio: prev.dashcam?.autoSystemAudio ?? false,
-                retentionHours: prev.dashcam?.retentionHours ?? 8,
-                textRetentionDays: prev.dashcam?.textRetentionDays ?? 14,
-                maxDiskMb: prev.dashcam?.maxDiskMb ?? 2048,
-                ignoredAudioApps: prev.dashcam?.ignoredAudioApps ?? [],
-                clipsDir: prev.dashcam?.clipsDir ?? null,
-                saveRawAudioInClips: prev.dashcam?.saveRawAudioInClips ?? false,
                 paused: !currentlyPaused,
               },
             }
@@ -3543,15 +3537,7 @@ export default function App() {
       const nextSettings: AppSettings = {
         ...cur,
         dashcam: {
-          enabled: cur.dashcam?.enabled ?? true,
-          paused: cur.dashcam?.paused ?? false,
-          autoSystemAudio: cur.dashcam?.autoSystemAudio ?? false,
-          retentionHours: cur.dashcam?.retentionHours ?? 8,
-          textRetentionDays: cur.dashcam?.textRetentionDays ?? 14,
-          maxDiskMb: cur.dashcam?.maxDiskMb ?? 2048,
-          ignoredAudioApps: cur.dashcam?.ignoredAudioApps ?? [],
-          clipsDir: cur.dashcam?.clipsDir ?? null,
-          saveRawAudioInClips: cur.dashcam?.saveRawAudioInClips ?? false,
+          ...DEFAULT_DASHCAM_SETTINGS,
           ...(cur.dashcam ?? {}),
           recordingConsentAcknowledged: true,
           recordingConsentAcknowledgedAt: acknowledgedAt,

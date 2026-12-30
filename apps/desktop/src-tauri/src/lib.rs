@@ -1433,6 +1433,7 @@ pub fn run() {
             commands::get_work_brief,
             commands::refresh_work_brief,
             commands::list_thread_catchup_cards,
+            commands::revert_thread_auto_rename,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| panic!("error while building {}: {e}", shared_types::brand::APP_NAME))

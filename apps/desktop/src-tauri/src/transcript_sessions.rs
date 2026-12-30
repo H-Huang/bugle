@@ -437,7 +437,7 @@ pub(crate) fn tick_session_lifecycle(
                         && idle_ms >= MEETING_ENDED_MIN_SPEECH_IDLE_MS
                     {
                         let state_clone = state.clone();
-                        tokio::task::spawn_blocking(move || {
+                        tauri::async_runtime::spawn_blocking(move || {
                             let _ = seal_active_session_and_sync(
                                 &state_clone,
                                 TranscriptSessionCutoffReason::MeetingEnded,

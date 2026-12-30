@@ -3868,6 +3868,14 @@ pub(crate) async fn list_thread_catchup_cards(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub(crate) async fn revert_thread_auto_rename(
+    state: State<'_, AppState>,
+    thread_key: String,
+) -> Result<Option<context_engine::ThreadCatchupCard>, String> {
+    crate::work_context::revert_thread_auto_rename(state.inner(), &thread_key).await
+}
+
 #[cfg(test)]
 mod resource_usage_tests {
     use super::*;

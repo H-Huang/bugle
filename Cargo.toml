@@ -12,9 +12,29 @@ members = [
     "crates/adapters",
     "crates/context-engine",
     "crates/agent-bus",
+    "crates/bugle-mcp",
     "crates/hud-devtools",
     "crates/hud-mcp-installer",
     "crates/hud-dev-dylib",
+    "apps/desktop/src-tauri",
+]
+# Exclude dev-only `hud-dev-dylib` from default `cargo build` / `cargo test` invocations
+# (it is only linked when `--features dev-dylib` is enabled for local `pnpm dev` / `cargo t-fast`).
+default-members = [
+    "crates/shared-types",
+    "crates/hud-sdk",
+    "crates/dictation-core",
+    "crates/call-core",
+    "crates/desktop-core",
+    "crates/embedded-llm",
+    "crates/hud-llm-worker",
+    "crates/perception",
+    "crates/adapters",
+    "crates/context-engine",
+    "crates/agent-bus",
+    "crates/bugle-mcp",
+    "crates/hud-devtools",
+    "crates/hud-mcp-installer",
     "apps/desktop/src-tauri",
 ]
 

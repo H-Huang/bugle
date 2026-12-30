@@ -47,7 +47,7 @@ You can extend Bugle without recompiling Rust by dropping JSON manifests into yo
 <details>
   <summary>Under the hood (source files & security boundaries)</summary>
 
-  - **MCP stdio bridge:** `crates/agent-bus/src/bin/computer_hud_mcp.rs` (`bugle-mcp` binary, 12 tool handlers proxying to localhost daemon with `mcp-token`)
+  - **MCP stdio bridge:** `crates/bugle-mcp/src/main.rs` (`bugle-mcp` binary, 12 tool handlers proxying to localhost daemon with `mcp-token`)
   - **Local HTTP daemon & token split:** `apps/desktop/src-tauri/src/http_server.rs` (separate `mcp-token` vs host-control token, `0600` token files, live rotation endpoint)
   - **Custom manifest pinning:** `crates/adapters/src/` and tool loader SHA-256 approval registry
 </details>

@@ -19,6 +19,10 @@ const HALF_LIFE_MS: f64 = 12.0 * 3600.0 * 1000.0;
 const MAX_SNIPPET_CHARS: usize = 110;
 const MAX_TITLE_CHARS: usize = 64;
 const MAX_LINE_CHARS: usize = 180;
+/// Minimum cooldown between consecutive non-generic auto-renames on the same thread (10 minutes).
+pub const AUTO_RENAME_COOLDOWN_MS: i64 = 10 * 60 * 1000;
+/// Maximum token Jaccard overlap allowed for a non-generic title to be considered a genuine topic pivot.
+const AUTO_RENAME_DRIFT_MAX_JACCARD: f64 = 0.40;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -57,7 +61,13 @@ pub struct ThreadCatchupCard {
     pub is_llm_refined: bool,
     /// Last title Bugle wrote back via Orca/Antigravity auto-rename, if any.
     pub last_auto_renamed_title: Option<String>,
-    /// Set to `true` automatically if the user manually edits the thread's title after Bugle observes it.
+    /// Epoch ms of the most recent Bugle auto-rename on this thread (used for cooldown hysteresis).
+    #[serde(default)]
+    pub last_auto_renamed_at_ms: Option<i64>,
+    /// Exact title replaced by the most recent Bugle auto-rename, so 1-click Revert restores it cleanly.
+    #[serde(default)]
+    pub previous_title_before_rename: Option<String>,
+    /// Set to `true` automatically if the user manually edits or reverts the thread's title.
     pub user_title_locked: bool,
     pub updated_at_ms: i64,
 }
@@ -114,6 +124,8 @@ pub(crate) fn init_work_brief_schema(conn: &Connection) -> rusqlite::Result<()> 
             last_turn_hash TEXT NOT NULL,
             is_llm_refined INTEGER NOT NULL DEFAULT 0,
             last_auto_renamed_title TEXT,
+            last_auto_renamed_at_ms INTEGER,
+            previous_title_before_rename TEXT,
             user_title_locked INTEGER NOT NULL DEFAULT 0,
             updated_at_ms INTEGER NOT NULL
         );
@@ -122,6 +134,15 @@ pub(crate) fn init_work_brief_schema(conn: &Connection) -> rusqlite::Result<()> 
         CREATE INDEX IF NOT EXISTS idx_thread_catchup_updated
             ON thread_catchup_cards(updated_at_ms DESC);",
     )?;
+    // Idempotent schema migrations for existing `memory.db` files created before cooldown/revert columns.
+    let _ = conn.execute(
+        "ALTER TABLE thread_catchup_cards ADD COLUMN last_auto_renamed_at_ms INTEGER",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE thread_catchup_cards ADD COLUMN previous_title_before_rename TEXT",
+        [],
+    );
     Ok(())
 }
 
@@ -201,6 +222,47 @@ fn is_generic_host_app(name: &str) -> bool {
             | "bugle"
             | "bugle debug"
             | "computer hud"
+    )
+}
+
+/// Returns `true` when `title` is an empty/placeholder/generic tab or pane label
+/// (e.g. `"New Chat"`, `"zsh"`, `"codex"`, `"terminal"`) that should be upgraded promptly
+/// once an LLM topic title is available.
+pub fn is_generic_thread_title(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    if low.is_empty() || is_generic_host_app(&low) {
+        return true;
+    }
+    matches!(
+        low.as_str(),
+        "new chat"
+            | "new thread"
+            | "new conversation"
+            | "new session"
+            | "new tab"
+            | "untitled"
+            | "untitled chat"
+            | "untitled thread"
+            | "untitled conversation"
+            | "chat"
+            | "thread"
+            | "conversation"
+            | "session"
+            | "agent"
+            | "pane"
+            | "bash"
+            | "zsh"
+            | "sh"
+            | "fish"
+            | "shell"
+            | "claude"
+            | "claude code"
+            | "codex"
+            | "antigravity"
+            | "cursor"
+            | "windsurf"
+            | "opencode"
+            | "gemini"
     )
 }
 
@@ -938,6 +1000,8 @@ pub fn build_deterministic_thread_card(
         last_turn_hash: turn_hash,
         is_llm_refined: false,
         last_auto_renamed_title: None,
+        last_auto_renamed_at_ms: None,
+        previous_title_before_rename: None,
         user_title_locked: false,
         updated_at_ms: now_ms,
     }
@@ -973,10 +1037,12 @@ pub fn parse_llm_thread_card_json(raw: &str) -> Option<(String, String, String)>
 /// thread to `card.live_title`.
 ///
 /// Guarantees:
-/// - NEVER overwrites a title manually edited by the user (`user_title_locked`).
+/// - NEVER overwrites a title manually edited or reverted by the user (`user_title_locked`).
 /// - Requires an LLM-refined title (never renames tabs using a rough deterministic heuristic).
-/// - Skips trivial/generic titles or titles already close to `observed_title` (Jaccard >= 0.65).
-pub fn should_auto_rename_thread(card: &ThreadCatchupCard) -> bool {
+/// - Generic placeholder titles (`"New Chat"`, `"zsh"`, `"codex"`, etc.) upgrade promptly.
+/// - Non-generic titles enforce both a 10-minute per-thread cooldown (`AUTO_RENAME_COOLDOWN_MS`)
+///   and strict drift hysteresis (`Jaccard < 0.40`) so tabs never suffer turn-by-turn title churn.
+pub fn should_auto_rename_thread(card: &ThreadCatchupCard, now_ms: i64) -> bool {
     if card.user_title_locked || !card.is_llm_refined {
         return false;
     }
@@ -988,7 +1054,7 @@ pub fn should_auto_rename_thread(card: &ThreadCatchupCard) -> bool {
     if !(2..=9).contains(&word_count) {
         return false;
     }
-    if is_generic_host_app(candidate) {
+    if is_generic_thread_title(candidate) {
         return false;
     }
     if card
@@ -1002,15 +1068,22 @@ pub fn should_auto_rename_thread(card: &ThreadCatchupCard) -> bool {
     if observed.eq_ignore_ascii_case(candidate) {
         return false;
     }
-    let obs_toks = theme_tokens(observed);
-    let cand_toks = theme_tokens(candidate);
-    if !obs_toks.is_empty() && token_jaccard(&obs_toks, &cand_toks) >= 0.65 {
-        return false;
+    if !is_generic_thread_title(observed) {
+        if let Some(last_ts) = card.last_auto_renamed_at_ms {
+            if now_ms.saturating_sub(last_ts) < AUTO_RENAME_COOLDOWN_MS {
+                return false;
+            }
+        }
+        let obs_toks = theme_tokens(observed);
+        let cand_toks = theme_tokens(candidate);
+        if !obs_toks.is_empty() && token_jaccard(&obs_toks, &cand_toks) >= AUTO_RENAME_DRIFT_MAX_JACCARD {
+            return false;
+        }
     }
     true
 }
 
-/// Upserts a `ThreadCatchupCard`, preserving `initial_title`, `last_auto_renamed_title`, and
+/// Upserts a `ThreadCatchupCard`, preserving `initial_title`, auto-rename history, and
 /// automatically detecting if the user manually renamed the thread outside Bugle.
 pub(crate) fn upsert_thread_catchup_card(
     conn: &Connection,
@@ -1020,6 +1093,12 @@ pub(crate) fn upsert_thread_catchup_card(
         card.initial_title = existing.initial_title.clone();
         if card.last_auto_renamed_title.is_none() {
             card.last_auto_renamed_title = existing.last_auto_renamed_title.clone();
+        }
+        if card.last_auto_renamed_at_ms.is_none() {
+            card.last_auto_renamed_at_ms = existing.last_auto_renamed_at_ms;
+        }
+        if card.previous_title_before_rename.is_none() {
+            card.previous_title_before_rename = existing.previous_title_before_rename.clone();
         }
         let obs = card.observed_title.trim();
         let user_edited = !obs.is_empty()
@@ -1047,8 +1126,10 @@ pub(crate) fn upsert_thread_catchup_card(
         "INSERT INTO thread_catchup_cards (
             thread_key, context_key, source_kind, display_source,
             initial_title, observed_title, live_title, what_happened, next_step,
-            last_turn_hash, is_llm_refined, last_auto_renamed_title, user_title_locked, updated_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            last_turn_hash, is_llm_refined, last_auto_renamed_title,
+            last_auto_renamed_at_ms, previous_title_before_rename,
+            user_title_locked, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(thread_key) DO UPDATE SET
             context_key = COALESCE(excluded.context_key, thread_catchup_cards.context_key),
             source_kind = excluded.source_kind,
@@ -1061,6 +1142,8 @@ pub(crate) fn upsert_thread_catchup_card(
             last_turn_hash = excluded.last_turn_hash,
             is_llm_refined = excluded.is_llm_refined,
             last_auto_renamed_title = excluded.last_auto_renamed_title,
+            last_auto_renamed_at_ms = excluded.last_auto_renamed_at_ms,
+            previous_title_before_rename = excluded.previous_title_before_rename,
             user_title_locked = excluded.user_title_locked,
             updated_at_ms = excluded.updated_at_ms",
         params![
@@ -1076,6 +1159,8 @@ pub(crate) fn upsert_thread_catchup_card(
             card.last_turn_hash,
             i64::from(card.is_llm_refined),
             card.last_auto_renamed_title,
+            card.last_auto_renamed_at_ms,
+            card.previous_title_before_rename,
             i64::from(card.user_title_locked),
             card.updated_at_ms,
         ],
@@ -1096,15 +1181,59 @@ pub(crate) fn upsert_thread_catchup_card(
 pub(crate) fn record_thread_auto_rename(
     conn: &Connection,
     thread_key: &str,
+    previous_title: &str,
     new_title: &str,
+    now_ms: i64,
 ) -> Result<()> {
     conn.execute(
         "UPDATE thread_catchup_cards
-         SET last_auto_renamed_title = ?2, observed_title = ?2
+         SET previous_title_before_rename = COALESCE(NULLIF(?2, ''), observed_title),
+             last_auto_renamed_title = ?3,
+             last_auto_renamed_at_ms = ?4,
+             observed_title = ?3
          WHERE thread_key = ?1",
-        params![thread_key, new_title.trim()],
+        params![thread_key, previous_title.trim(), new_title.trim(), now_ms],
     )?;
     Ok(())
+}
+
+/// Reverts the most recent Bugle auto-rename on `thread_key`, restoring its pre-rename title
+/// and permanently locking `user_title_locked = true` so Bugle never auto-renames it again.
+pub(crate) fn revert_thread_auto_rename(
+    conn: &Connection,
+    thread_key: &str,
+) -> Result<Option<ThreadCatchupCard>> {
+    let Some(existing) = get_thread_catchup_card(conn, thread_key)? else {
+        return Ok(None);
+    };
+    let restored = existing
+        .previous_title_before_rename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let init = existing.initial_title.trim();
+            if init.is_empty() {
+                None
+            } else {
+                Some(init)
+            }
+        })
+        .unwrap_or_else(|| existing.observed_title.trim())
+        .to_string();
+
+    conn.execute(
+        "UPDATE thread_catchup_cards
+         SET observed_title = ?2,
+             live_title = ?2,
+             last_auto_renamed_title = NULL,
+             last_auto_renamed_at_ms = NULL,
+             previous_title_before_rename = NULL,
+             user_title_locked = 1
+         WHERE thread_key = ?1",
+        params![thread_key, restored],
+    )?;
+    get_thread_catchup_card(conn, thread_key)
 }
 
 fn row_to_thread_card(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadCatchupCard> {
@@ -1121,8 +1250,10 @@ fn row_to_thread_card(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadCatchupCa
         last_turn_hash: r.get(9)?,
         is_llm_refined: r.get::<_, i64>(10).unwrap_or(0) != 0,
         last_auto_renamed_title: r.get(11)?,
-        user_title_locked: r.get::<_, i64>(12).unwrap_or(0) != 0,
-        updated_at_ms: r.get(13)?,
+        last_auto_renamed_at_ms: r.get(12)?,
+        previous_title_before_rename: r.get(13)?,
+        user_title_locked: r.get::<_, i64>(14).unwrap_or(0) != 0,
+        updated_at_ms: r.get(15)?,
     })
 }
 
@@ -1133,7 +1264,9 @@ pub(crate) fn get_thread_catchup_card(
     conn.query_row(
         "SELECT thread_key, context_key, source_kind, display_source,
                 initial_title, observed_title, live_title, what_happened, next_step,
-                last_turn_hash, is_llm_refined, last_auto_renamed_title, user_title_locked, updated_at_ms
+                last_turn_hash, is_llm_refined, last_auto_renamed_title,
+                last_auto_renamed_at_ms, previous_title_before_rename,
+                user_title_locked, updated_at_ms
          FROM thread_catchup_cards
          WHERE thread_key = ?1",
         params![thread_key],
@@ -1154,7 +1287,9 @@ pub(crate) fn find_thread_catchup_by_context_key(
     conn.query_row(
         "SELECT thread_key, context_key, source_kind, display_source,
                 initial_title, observed_title, live_title, what_happened, next_step,
-                last_turn_hash, is_llm_refined, last_auto_renamed_title, user_title_locked, updated_at_ms
+                last_turn_hash, is_llm_refined, last_auto_renamed_title,
+                last_auto_renamed_at_ms, previous_title_before_rename,
+                user_title_locked, updated_at_ms
          FROM thread_catchup_cards
          WHERE lower(context_key) = lower(?1)
          ORDER BY updated_at_ms DESC
@@ -1173,7 +1308,9 @@ pub(crate) fn list_thread_catchup_cards(
     let mut stmt = conn.prepare(
         "SELECT thread_key, context_key, source_kind, display_source,
                 initial_title, observed_title, live_title, what_happened, next_step,
-                last_turn_hash, is_llm_refined, last_auto_renamed_title, user_title_locked, updated_at_ms
+                last_turn_hash, is_llm_refined, last_auto_renamed_title,
+                last_auto_renamed_at_ms, previous_title_before_rename,
+                user_title_locked, updated_at_ms
          FROM thread_catchup_cards
          ORDER BY updated_at_ms DESC
          LIMIT ?1",
@@ -1328,12 +1465,23 @@ mod tests {
         card.is_llm_refined = true;
         let saved = upsert_thread_catchup_card(&conn, card).unwrap();
         assert!(!saved.user_title_locked);
-        assert!(should_auto_rename_thread(&saved));
+        assert!(should_auto_rename_thread(&saved, 1_000));
 
         // Simulate Bugle auto-renaming to `Work Brief Cache & Wiring`
-        record_thread_auto_rename(&conn, &saved.thread_key, "Work Brief Cache & Wiring").unwrap();
+        record_thread_auto_rename(
+            &conn,
+            &saved.thread_key,
+            &saved.observed_title,
+            "Work Brief Cache & Wiring",
+            1_000,
+        )
+        .unwrap();
         let after_auto = get_thread_catchup_card(&conn, &saved.thread_key).unwrap().unwrap();
-        assert!(!should_auto_rename_thread(&after_auto), "must not re-rename to same title");
+        assert_eq!(
+            after_auto.previous_title_before_rename.as_deref(),
+            Some("Old Stale Title From Monday")
+        );
+        assert!(!should_auto_rename_thread(&after_auto, 2_000), "must not re-rename to same title");
 
         // Now simulate the USER manually renaming the thread to "My Custom Pin"
         let mut next_turn = build_deterministic_thread_card(
@@ -1344,12 +1492,93 @@ mod tests {
             "My Custom Pin",
             "Added Settings UI controls and ran typecheck.",
             "Finished turn",
-            2_000,
+            2_000 + AUTO_RENAME_COOLDOWN_MS,
         );
         next_turn.live_title = "Settings UI Controls".to_string();
         next_turn.is_llm_refined = true;
         let locked = upsert_thread_catchup_card(&conn, next_turn).unwrap();
         assert!(locked.user_title_locked, "manual user rename must permanently lock auto-rename");
-        assert!(!should_auto_rename_thread(&locked));
+        assert!(!should_auto_rename_thread(&locked, 2_000 + AUTO_RENAME_COOLDOWN_MS));
+    }
+
+    #[test]
+    fn auto_rename_enforces_cooldown_hysteresis_generic_bypass_and_revert_lock() {
+        let conn = test_conn();
+        let t0 = 1_770_000_000_000i64;
+
+        // 1. Generic placeholder title ("New Chat") upgrades immediately.
+        let mut generic = build_deterministic_thread_card(
+            "orca:term_42",
+            Some("orca:wt|pane:42".to_string()),
+            "orca",
+            "Orca · bugle",
+            "New Chat",
+            "Implemented VAD threshold calibration and verified DSP tests.",
+            "Finished turn",
+            t0,
+        );
+        generic.live_title = "VAD Threshold Calibration".to_string();
+        generic.is_llm_refined = true;
+        let saved = upsert_thread_catchup_card(&conn, generic).unwrap();
+        assert!(is_generic_thread_title("New Chat"));
+        assert!(is_generic_thread_title("zsh"));
+        assert!(!is_generic_thread_title("VAD Threshold Calibration"));
+        assert!(should_auto_rename_thread(&saved, t0));
+
+        record_thread_auto_rename(
+            &conn,
+            &saved.thread_key,
+            &saved.observed_title,
+            "VAD Threshold Calibration",
+            t0,
+        )
+        .unwrap();
+
+        // 2. Within 10-min cooldown, even a completely different topic must NOT churn the title.
+        let mut soon = get_thread_catchup_card(&conn, &saved.thread_key).unwrap().unwrap();
+        soon.live_title = "Settings Drawer Layout".to_string();
+        soon.is_llm_refined = true;
+        assert!(
+            !should_auto_rename_thread(&soon, t0 + 60_000),
+            "cooldown must block rapid title churn"
+        );
+
+        // 3. After cooldown expires, minor wording tweak (Jaccard >= 0.40) must STILL not churn.
+        let mut minor = soon.clone();
+        minor.live_title = "VAD Threshold Tuning".to_string(); // overlap: vad, threshold (2/4 = 0.50 >= 0.40)
+        assert!(
+            !should_auto_rename_thread(&minor, t0 + AUTO_RENAME_COOLDOWN_MS + 1),
+            "minor wording drift should not churn an already accurate title"
+        );
+
+        // 4. After cooldown expires, a genuine topic pivot (Jaccard < 0.40) IS allowed.
+        assert!(
+            should_auto_rename_thread(&soon, t0 + AUTO_RENAME_COOLDOWN_MS + 1),
+            "true topic pivot after cooldown should be allowed"
+        );
+        record_thread_auto_rename(
+            &conn,
+            &saved.thread_key,
+            "VAD Threshold Calibration",
+            "Settings Drawer Layout",
+            t0 + AUTO_RENAME_COOLDOWN_MS + 1,
+        )
+        .unwrap();
+
+        // 5. Reverting restores the pre-rename title and permanently locks `user_title_locked`.
+        let reverted = revert_thread_auto_rename(&conn, &saved.thread_key)
+            .unwrap()
+            .expect("card should exist");
+        assert_eq!(reverted.observed_title, "VAD Threshold Calibration");
+        assert_eq!(reverted.live_title, "VAD Threshold Calibration");
+        assert!(reverted.last_auto_renamed_title.is_none());
+        assert!(reverted.user_title_locked);
+        let mut after_revert = reverted.clone();
+        after_revert.live_title = "Completely New Topic".to_string();
+        after_revert.is_llm_refined = true;
+        assert!(
+            !should_auto_rename_thread(&after_revert, t0 + 3 * AUTO_RENAME_COOLDOWN_MS),
+            "reverted thread must remain locked forever"
+        );
     }
 }

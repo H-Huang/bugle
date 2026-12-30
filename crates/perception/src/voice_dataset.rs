@@ -1938,8 +1938,13 @@ mod tests {
     fn trims_outer_silence_and_ignores_isolated_trailing_key_click() {
         // 1.5s dead silence + 2.0s speech + 4.0s trailing silence with a single 20ms key click at +3.0s
         let mut pcm = vec![0.0_f32; 16_000 * 7 + 8_000]; // 7.5s total
-        for i in (16_000 + 8_000)..(16_000 * 3 + 8_000) {
-            pcm[i] = ((i as f32) * 0.08).sin() * 0.18;
+        for (i, sample) in pcm
+            .iter_mut()
+            .enumerate()
+            .take(16_000 * 3 + 8_000)
+            .skip(16_000 + 8_000)
+        {
+            *sample = ((i as f32) * 0.08).sin() * 0.18;
         }
         // Isolated 20ms click (320 samples < 2 frames) near the end of trailing silence
         let click_start = 16_000 * 6 + 8_000;
@@ -1957,11 +1962,21 @@ mod tests {
 
         // Internal pause between two spoken phrases must be preserved intact.
         let mut two_clauses = vec![0.0_f32; 16_000 * 6];
-        for i in 16_000..(16_000 * 2) {
-            two_clauses[i] = ((i as f32) * 0.07).sin() * 0.15;
+        for (i, sample) in two_clauses
+            .iter_mut()
+            .enumerate()
+            .take(16_000 * 2)
+            .skip(16_000)
+        {
+            *sample = ((i as f32) * 0.07).sin() * 0.15;
         }
-        for i in (16_000 * 3 + 8_000)..(16_000 * 4 + 8_000) {
-            two_clauses[i] = ((i as f32) * 0.07).sin() * 0.15;
+        for (i, sample) in two_clauses
+            .iter_mut()
+            .enumerate()
+            .take(16_000 * 4 + 8_000)
+            .skip(16_000 * 3 + 8_000)
+        {
+            *sample = ((i as f32) * 0.07).sin() * 0.15;
         }
         let trimmed_two = trim_clip_outer_silence(&two_clauses);
         let two_secs = (trimmed_two.len() as f32) / 16_000.0;

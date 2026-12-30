@@ -361,7 +361,6 @@ export interface DashcamSettings {
   maxDiskMb: number;
   ignoredAudioApps: string[];
   clipsDir?: string | null;
-  saveRawAudioInClips: boolean;
 }
 
 export interface DashcamStatus {
@@ -798,6 +797,8 @@ export interface ThreadCatchupCard {
   lastTurnHash: string;
   isLlmRefined: boolean;
   lastAutoRenamedTitle?: string | null;
+  lastAutoRenamedAtMs?: number | null;
+  previousTitleBeforeRename?: string | null;
   userTitleLocked: boolean;
   updatedAtMs: number;
 }
@@ -834,7 +835,6 @@ export type UpdateChannel = "stable" | "beta" | "nightly";
 export interface UpdaterSettings {
   channel: UpdateChannel;
   autoCheck: boolean;
-  autoDownload: boolean;
   checkIntervalHours: number;
   customEndpoint?: string | null;
 }

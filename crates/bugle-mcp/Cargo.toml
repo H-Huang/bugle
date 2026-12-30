@@ -1,0 +1,25 @@
+[package]
+name = "bugle-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Lightweight stdio-to-HTTP MCP proxy binary connecting coding agents to Bugle's local HUD daemon."
+
+[[bin]]
+name = "bugle-mcp"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+anyhow = { workspace = true }
+dirs = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+shared-types = { path = "../shared-types" }
+tokio = { workspace = true }
+
+[dev-dependencies]
+agent-bus = { path = "../agent-bus" }
+context-engine = { path = "../context-engine" }
+parking_lot = { workspace = true }

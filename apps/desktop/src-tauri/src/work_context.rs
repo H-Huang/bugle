@@ -34,7 +34,8 @@ const THREAD_CARD_SYSTEM_PROMPT: &str = "\
 You summarize the CURRENT live topic and state of a coding/AI agent thread so the user can get back up to speed in 2 seconds after switching away.
 Rules:
 - Return ONLY valid JSON: {\"live_title\": \"3-6 word current topic title\", \"what_happened\": \"1 crisp sentence of what the agent just finished or found\", \"next_step\": \"1 crisp sentence of what it is waiting on or the next user decision\"}
-- Base `live_title` on the LATEST turn content, NOT the old/stale `observedTitle` if the conversation has moved on.
+- Stability rule for `live_title`: KEEP `observedTitle` verbatim whenever it still fits the overall task (especially if `latestAgentMessage` is a short status/meta reply or a single sub-step like running tests or checking git status). ONLY propose a different `live_title` when `observedTitle` is empty/generic (e.g. \"New Chat\", \"terminal\", \"zsh\", \"codex\") OR the conversation has clearly pivoted to a genuinely different task.
+- Use `previousSummary` (when provided) together with `latestAgentMessage` to understand the broader thread context.
 - Never include markdown fences, filler preambles, or raw code dumps.";
 
 #[derive(Debug, Default)]
@@ -118,6 +119,7 @@ pub struct WorkContextRuntime {
     reentry: Mutex<ReentryTracker>,
     brief_inflight: AtomicBool,
     thread_inflight: Mutex<HashSet<String>>,
+    rename_targets: Mutex<HashMap<String, ThreadRenameTarget>>,
     scheduler_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
@@ -133,6 +135,7 @@ impl WorkContextRuntime {
             reentry: Mutex::new(ReentryTracker::default()),
             brief_inflight: AtomicBool::new(false),
             thread_inflight: Mutex::new(HashSet::new()),
+            rename_targets: Mutex::new(HashMap::new()),
             scheduler_task: Mutex::new(None),
         }
     }
@@ -387,6 +390,24 @@ pub(crate) fn observe_agent_thread_turn(
     rename_target: ThreadRenameTarget,
 ) -> (String, String) {
     let now_ms = Utc::now().timestamp_millis();
+    if !matches!(rename_target, ThreadRenameTarget::None) {
+        let mut targets = state.work_context.rename_targets.lock();
+        if targets.len() >= 120 && !targets.contains_key(thread_key) {
+            if let Some(evict) = targets.keys().next().cloned() {
+                targets.remove(&evict);
+            }
+        }
+        targets.insert(thread_key.to_string(), rename_target.clone());
+    }
+
+    let previous_summary = state
+        .store
+        .get_thread_catchup_card(thread_key)
+        .ok()
+        .flatten()
+        .map(|prev| prev.what_happened)
+        .filter(|s| !s.trim().is_empty());
+
     let det_card = build_deterministic_thread_card(
         thread_key,
         context_key,
@@ -444,6 +465,7 @@ pub(crate) fn observe_agent_thread_turn(
         let user_prompt = serde_json::to_string(&json!({
             "source": base_card.display_source,
             "observedTitle": base_card.observed_title,
+            "previousSummary": previous_summary,
             "statusReason": reason_owned,
             "latestAgentMessage": msg_snippet,
         }))
@@ -496,9 +518,10 @@ pub(crate) fn observe_agent_thread_turn(
 
         update_live_attention_item_from_card(&st, &persisted.thread_key, &persisted);
 
-        // Opt-in live title sync (Orca chat/pane or Antigravity conversation)
+        // Live title sync (Orca chat/pane or Antigravity conversation) with cooldown & drift hysteresis
         let auto_rename = st.settings.read().work_context.auto_rename_agent_threads;
-        if auto_rename && should_auto_rename_thread(&persisted) {
+        let rename_now_ms = Utc::now().timestamp_millis();
+        if auto_rename && should_auto_rename_thread(&persisted, rename_now_ms) {
             let rename_res = match rename_target {
                 ThreadRenameTarget::Orca(ref sess) => {
                     adapters::rename_orca_agent_thread(sess, &persisted.live_title).await
@@ -522,9 +545,10 @@ pub(crate) fn observe_agent_thread_turn(
                     );
                     let store_rec = st.store.clone();
                     let tk = persisted.thread_key.clone();
+                    let prev_t = persisted.observed_title.clone();
                     let nt = persisted.live_title.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        store_rec.record_thread_auto_rename(&tk, &nt)
+                        store_rec.record_thread_auto_rename(&tk, &prev_t, &nt, rename_now_ms)
                     })
                     .await;
                 }
@@ -540,6 +564,91 @@ pub(crate) fn observe_agent_thread_turn(
     });
 
     (immediate_title, immediate_preview)
+}
+
+/// Reverts the most recent Bugle auto-rename for `thread_key`: restores the previous title in
+/// Orca / Antigravity when the target handle is available, and permanently sets
+/// `user_title_locked = true` in SQLite so Bugle never auto-renames that thread again.
+pub(crate) async fn revert_thread_auto_rename(
+    state: &AppState,
+    thread_key: &str,
+) -> Result<Option<ThreadCatchupCard>, String> {
+    let key = thread_key.trim().to_string();
+    if key.is_empty() {
+        return Ok(None);
+    }
+
+    let store_get = state.store.clone();
+    let key_get = key.clone();
+    let existing = tokio::task::spawn_blocking(move || store_get.get_thread_catchup_card(&key_get))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
+    let Some(existing) = existing else {
+        return Ok(None);
+    };
+
+    let restore_title = existing
+        .previous_title_before_rename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let init = existing.initial_title.trim();
+            if init.is_empty() { None } else { Some(init) }
+        })
+        .unwrap_or_else(|| existing.observed_title.trim())
+        .to_string();
+
+    if !restore_title.is_empty() {
+        let cached_target = state
+            .work_context
+            .rename_targets
+            .lock()
+            .get(&key)
+            .cloned()
+            .or_else(|| {
+                key.strip_prefix("external-agent:antigravity:")
+                    .filter(|id| !id.trim().is_empty())
+                    .map(|id| ThreadRenameTarget::Antigravity {
+                        conversation_id: id.to_string(),
+                    })
+            });
+
+        if let Some(target) = cached_target {
+            let res = match target {
+                ThreadRenameTarget::Orca(ref sess) => {
+                    adapters::rename_orca_agent_thread(sess, &restore_title).await
+                }
+                ThreadRenameTarget::Antigravity { ref conversation_id } => {
+                    adapters::rename_antigravity_conversation(conversation_id, &restore_title).await
+                }
+                ThreadRenameTarget::None => Ok(()),
+            };
+            if let Err(err) = res {
+                tracing::debug!(
+                    %err,
+                    thread_key = %key,
+                    restore_title = %restore_title,
+                    "Could not push reverted title to host app (tab may be closed); locking card locally"
+                );
+            }
+        }
+    }
+
+    let store_rev = state.store.clone();
+    let key_rev = key.clone();
+    let reverted = tokio::task::spawn_blocking(move || store_rev.revert_thread_auto_rename(&key_rev))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+
+    if let Some(ref card) = reverted {
+        update_live_attention_item_from_card(state, &card.thread_key, card);
+    }
+
+    Ok(reverted)
 }
 
 // ============================================================================

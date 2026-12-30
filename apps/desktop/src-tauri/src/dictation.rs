@@ -39,7 +39,7 @@ fn spawn_primary_whisper_rewarm_if_needed(stt_cfg: &SttConfig) {
         }
     }
     let primary_cfg = stt_cfg.clone();
-    tokio::task::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let _guard = ResetGuard;
         match prewarm_primary_whisper_model(&primary_cfg) {
             Ok(()) => tracing::info!(

@@ -38,6 +38,8 @@
   - **Full workspace inner-loop:** `cargo chk` (`check --workspace --lib --tests`) or `cargo cl` (`clippy --workspace --lib -- -D warnings`)
   - **Pre-commit full check:** `cargo cl-all` (`clippy --workspace --all-targets -- -D warnings`)
   - `cargo clippy` is already a superset of `cargo check`, and `cargo test` / `cargo t` / `cargo t-fast` already compiles; do not run `cargo check` redundantly right before them.
+- **Live `pnpm dev` auto-reloads changes automatically:**
+  - During development the user typically keeps `pnpm dev` (`tauri dev` + Vite) running in the background. It automatically hot-reloads frontend edits and rebuilds/relaunches `target/debug/computer-hud-desktop` on Rust edits — do **not** tell the user to manually rebuild or restart Bugle unless you verified `pnpm dev` isn't running or they are testing a packaged `.app` bundle.
 - **Avoiding `.cargo-lock` stalls while `pnpm dev` or concurrent agents are building:**
   - Prefer `./scripts/cargo-fast.sh ...` — it runs pure-Rust crates (`core` / `light`) in tiny `target-core` (~45 MB), and for heavy desktop builds probes `target-check/debug/.cargo-lock` first, seamlessly falling back to `target/` if `target-check` is locked while `target/` is idle (zero extra 30 GB target dirs).
   - Or explicitly pass `CARGO_TARGET_DIR=target-core` for `dictation-core` / `shared-types` / `hud-sdk` and `CARGO_TARGET_DIR=target-check` when you want manual control.
@@ -83,7 +85,7 @@ When the user mentions a recent dictation miss, dropped word, noise-gate choke, 
      cargo run -p perception --example replay_wav -- <bundle_dir>/raw.wav
      cargo run -p perception --example replay_wav -- <bundle_dir>/processed.wav
      ```
-   - If Whisper transcribes accurately in `replay_wav` but `trace.json` shows missing/scrambled words in `typedText`, the bug is in `LiveDictationEngine` (`crates/dictation-core/src/engine.rs` / `apps/desktop/src-tauri/src/tools/live_dictation.rs`) or OS keystroke injection (`crates/perception/src/platform_window.rs`).
+   - If Whisper transcribes accurately in `replay_wav` but `trace.json` shows missing/scrambled words in `typedText`, the bug is in `LiveDictationEngine` (`crates/dictation-core/src/engine.rs` / `crates/hud-devtools/src/live_dictation.rs`) or OS keystroke injection (`crates/perception/src/platform_window.rs`).
    - Inspect `logs.txt` for audio stream drops, IPC errors, or hotkey/window focus warnings.
 3. **Fix structurally and lock in a generalizable regression test:**
    - Fix the underlying architectural/algorithmic cause (not a one-off phrase patch — see *Engineering Discipline* above), and add a unit test in `crates/dictation-core/src/dsp.rs` (DSP/noise gate), `crates/dictation-core/src/engine.rs` (diff/rollover), `crates/perception/src/audio.rs` (stream/VAD), or `crates/hud-devtools/tests/live_dictation_e2e.rs` covering both the failure class and negative guards before closing out the fix.

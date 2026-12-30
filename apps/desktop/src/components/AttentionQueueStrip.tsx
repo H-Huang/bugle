@@ -411,7 +411,7 @@ export const AttentionQueueStrip: React.FC<AttentionQueueStripProps> = ({
             className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] font-medium text-zinc-300 transition hover:bg-white/[0.1] disabled:opacity-50"
           >
             <Clock className="h-3 w-3 shrink-0" />
-            15m
+            Snooze 15m
           </button>
         </div>
       </div>

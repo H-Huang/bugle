@@ -451,17 +451,26 @@ fn resolve_active_auto_next_scope(
         .or_else(|| fallback_items.first().and_then(auto_next_scope_for_item))
 }
 
-fn flush_pending_attention_history(state: &AppState) {
-    let entries = state.attention_queue.write().drain_pending_history();
+fn persist_attention_history_async(
+    store: Arc<context_engine::ContextStore>,
+    entries: Vec<shared_types::AttentionHistoryEntry>,
+) {
     if entries.is_empty() {
         return;
     }
-    let store = state.store.clone();
-    tokio::task::spawn_blocking(move || {
+    // Must use `tauri::async_runtime::spawn_blocking` (not `tokio::task::spawn_blocking`):
+    // sync `#[tauri::command]` handlers like `snooze_attention_item` and `dismiss_attention_item`
+    // run on the main WebKit/AppKit thread with no ambient Tokio runtime context.
+    tauri::async_runtime::spawn_blocking(move || {
         if let Err(err) = store.record_attention_events(&entries) {
             tracing::debug!(%err, count = entries.len(), "failed to persist attention_events");
         }
     });
+}
+
+fn flush_pending_attention_history(state: &AppState) {
+    let entries = state.attention_queue.write().drain_pending_history();
+    persist_attention_history_async(state.store.clone(), entries);
 }
 
 fn enrich_snapshot(
@@ -3761,5 +3770,51 @@ mod tests {
         assert_eq!(mgr.active_count(), 5);
         mgr.abort_all();
         assert_eq!(mgr.active_count(), 0);
+    }
+
+    #[test]
+    fn persist_attention_history_async_does_not_panic_outside_tokio_runtime() {
+        // Mirrors sync `#[tauri::command]` handlers (e.g. `snooze_attention_item` /
+        // `dismiss_attention_item`) invoked on the main WebKit/AppKit thread.
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "test must run outside an ambient Tokio runtime"
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "bugle-attn-history-sync-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = Arc::new(context_engine::ContextStore::new(
+            4,
+            4,
+            dir.join("latest.json"),
+        ));
+        let mut queue = shared_types::AttentionQueueState::default();
+        let now = chrono::Utc::now();
+        let req = PushAttentionItemRequest {
+            dedupe_key: Some("orca:snooze-test".into()),
+            source_id: Some("orca".into()),
+            source_label: Some("Orca".into()),
+            priority: AttentionPriority::Ready,
+            reason: Some("Ready for input".into()),
+            title: "Verify snooze".into(),
+            subtitle: None,
+            preview: "Ready for input".into(),
+            focus_target: AttentionFocusTarget::FocusWindow {
+                app_name: "Orca".into(),
+                pid: None,
+                window_title_contains: None,
+            },
+            auto_resolve: None,
+            ttl_secs: None,
+        };
+        let saved = queue.upsert(sanitize_attention_request(req, now).unwrap(), now);
+        assert!(queue.snooze(&saved.id, 15 * 60, now));
+        let entries = queue.drain_pending_history();
+        assert!(!entries.is_empty());
+
+        // Previously panicked with `TryCurrentError` -> SIGABRT via `tokio::task::spawn_blocking`.
+        persist_attention_history_async(store, entries);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

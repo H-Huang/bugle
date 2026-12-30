@@ -1221,11 +1221,347 @@ fn is_clause_introducer_before_subject(word: &str) -> bool {
         })
 }
 
+/// Returns `true` when an epistemic/propositional verb immediately before trailing `"that"`
+/// takes `"that"` as a complete demonstrative-pronoun direct object rather than introducing
+/// an unfinished clausal complement (`V + CP["that" ...]`).
+///
+/// Dual-subcategorization verbs (`know`, `believe`, `mean`, `notice`, `realize`, `feel`,
+/// `guarantee`) take bare demonstrative `"that"` as a complete object in four structural
+/// environments:
+/// 1. Explicit question termination (`?`): `"Should the AGENTS.md file know that?"`,
+///    `"Did you know that?"`, `"Can you believe that?"`.
+/// 2. Direct negation or retrospective `"already"` governing `V`: `"I didn't know that"`,
+///    `"It doesn't know that"`, `"I didn't mean that"`, `"You already know that"`.
+/// 3. Wh-questions (`how`/`why`/`who`) governing `V`: `"How would the agent know that"`,
+///    `"Why would anyone believe that"`, `"Who knew that"`.
+/// 4. Subject-auxiliary inversion (`[aux] + [subject NP] + ... + V + "that"`):
+///    `"Should the AGENTS.md file know that"`, `"Does the config know that"`,
+///    `"Can we guarantee that"`, `"Should Claude know that"`.
+///
+/// Predominantly clausal verbs (`think`, `guess`) stay guarded except in `"why"`/`"who"`
+/// questions or emphatic `?` questions (`"Do you really think that?"`), and inanimate
+/// `"this/that/it mean that"` entailment frames (`"Does that mean that..."`) stay incomplete.
+/// Noun-homonym NP antecedents (`"the notice that"`, `"a guarantee that"`) are filtered by
+/// Section 4 of `is_incomplete_trailing_that` when this function lets execution fall through.
+fn is_complete_epistemic_demonstrative_that(
+    clause: &[String],
+    prev: &str,
+    ends_question: bool,
+) -> bool {
+    let n = clause.len();
+    if n < 3 {
+        return false;
+    }
+    let prefix = &clause[..n - 2];
+
+    let is_strong_np_verb = matches_verb_lemma(prev, |w| {
+        matches!(
+            w,
+            "know" | "believe" | "mean" | "notice" | "realize" | "feel" | "guarantee"
+        )
+    });
+    let is_weak_epistemic_verb = matches_verb_lemma(prev, |w| matches!(w, "think" | "guess"));
+    if !is_strong_np_verb && !is_weak_epistemic_verb {
+        return false;
+    }
+
+    // Search a bounded local window before `V` so unpunctuated multi-sentence streaming
+    // transcripts (e.g. "...picked up Should the AGENTS.md file know that") still recognize
+    // the governing clause structure of the final sentence.
+    let local_start = prefix.len().saturating_sub(7);
+    let local = &prefix[local_start..];
+    let last_prefix = local.last().map(|s| s.as_str()).unwrap_or("");
+
+    // Guard against noun homonyms (`guarantee`, `notice`, `feel`, `mean`/`means`/`meaning`)
+    // functioning as the head of a determiner-headed object NP before relativizer `"that"`
+    // (e.g. "Is there a guarantee that", "Did you see the notice that",
+    // "Does it have a strong guarantee that?").
+    let is_noun_homonym_epistemic = matches_verb_lemma(prev, |w| {
+        matches!(w, "guarantee" | "notice" | "feel" | "mean")
+    });
+    if is_noun_homonym_epistemic {
+        if is_determiner(last_prefix) {
+            return false;
+        }
+        if local.len() >= 2 && is_determiner(local[local.len() - 2].as_str()) {
+            let before_det = local
+                .len()
+                .checked_sub(3)
+                .map(|idx| local[idx].as_str());
+            let det_starts_subject_after_aux = match before_det {
+                None => true,
+                Some("have" | "has" | "had") => {
+                    // Clause-initial "Have the users ..." is an auxiliary; after a subject
+                    // ("Does it have a strong guarantee that") it is a transitive main verb.
+                    local.len() == 3 && local_start == 0
+                }
+                Some(w) => is_clause_introducer_before_subject(w),
+            };
+            if !det_starts_subject_after_aux {
+                return false;
+            }
+        }
+    }
+
+    // Inanimate/propositional subject + "mean that" ("Does that mean that...",
+    // "Does this mean that...", "Would it mean that...") is an entailment complementizer,
+    // never a demonstrative pronoun object.
+    if matches_verb_lemma(prev, |w| w == "mean")
+        && matches!(last_prefix, "this" | "that" | "it")
+    {
+        return false;
+    }
+
+    let is_clause_boundary = |w: &str| {
+        matches!(
+            w,
+            "because"
+                | "since"
+                | "so"
+                | "and"
+                | "but"
+                | "or"
+                | "although"
+                | "though"
+                | "while"
+                | "when"
+                | "where"
+                | "unless"
+                | "until"
+                | "that"
+                | "if"
+                | "whether"
+                | "then"
+        )
+    };
+
+    // 1. Explicit terminal `?`.
+    if ends_question {
+        if is_strong_np_verb {
+            return true;
+        }
+        if is_weak_epistemic_verb
+            && local.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "really" | "actually" | "seriously" | "honestly" | "truly" | "ever"
+                )
+            })
+        {
+            return true;
+        }
+    }
+
+    // 2. Direct negation or retrospective `"already"` immediately governing a strong NP-object verb.
+    if is_strong_np_verb {
+        let is_neg_or_already = |w: &str| {
+            matches!(
+                w,
+                "not"
+                    | "never"
+                    | "don't"
+                    | "doesn't"
+                    | "didn't"
+                    | "can't"
+                    | "cannot"
+                    | "couldn't"
+                    | "won't"
+                    | "wouldn't"
+                    | "shouldn't"
+                    | "haven't"
+                    | "hasn't"
+                    | "hadn't"
+                    | "nobody"
+                    | "already"
+            )
+        };
+        let prev_prefix = local
+            .len()
+            .checked_sub(2)
+            .map(|i| local[i].as_str())
+            .unwrap_or("");
+        if is_neg_or_already(last_prefix)
+            || (is_neg_or_already(prev_prefix)
+                && matches!(
+                    last_prefix,
+                    "even"
+                        | "really"
+                        | "actually"
+                        | "fully"
+                        | "truly"
+                        | "quite"
+                        | "necessarily"
+                        | "already"
+                        | "still"
+                        | "ever"
+                        | "to"
+                ))
+        {
+            return true;
+        }
+    }
+
+    // 3. Wh-question (`how`/`why`/`who`) governing `V` without an intervening clause boundary.
+    if let Some(wh_pos) = local
+        .iter()
+        .rposition(|w| matches!(w.as_str(), "how" | "why" | "who"))
+    {
+        let wh = local[wh_pos].as_str();
+        let span = &local[wh_pos + 1..];
+        if !span.iter().any(|w| is_clause_boundary(w.as_str())) {
+            if is_strong_np_verb {
+                return true;
+            }
+            if is_weak_epistemic_verb && matches!(wh, "why" | "who") {
+                return true;
+            }
+        }
+    }
+
+    // 4. Subject-auxiliary inversion (`[aux] + [subject NP] + ... + V + "that"`) governing a
+    //    strong NP-object verb. In English SVO order, a subject pronoun or determiner-headed NP
+    //    between an auxiliary and its base verb is unambiguously an inverted question, whereas
+    //    declarative modals ("We should probably know that", "We will need to know that") place
+    //    only adverbs or auxiliary/infinitive verbs between `aux` and `V`.
+    if is_strong_np_verb {
+        for (i, tok) in local.iter().enumerate() {
+            let is_inv_aux = matches!(
+                tok.as_str(),
+                "should"
+                    | "shouldn't"
+                    | "does"
+                    | "doesn't"
+                    | "did"
+                    | "didn't"
+                    | "do"
+                    | "don't"
+                    | "can"
+                    | "can't"
+                    | "could"
+                    | "couldn't"
+                    | "would"
+                    | "wouldn't"
+                    | "will"
+                    | "won't"
+            );
+            if !is_inv_aux {
+                continue;
+            }
+            let between = &local[i + 1..];
+            if between.is_empty() || between.len() > 5 {
+                continue;
+            }
+            if between.iter().any(|w| is_clause_boundary(w.as_str())) {
+                continue;
+            }
+            // Reject run-on finite clauses after transitive main-verb `do`/`did`
+            // (e.g. "I did this I know that") where a fresh nominative pronoun starts a new clause,
+            // and reject a second determiner-headed NP between `aux` and `V` (e.g. "Does it have
+            // a strong guarantee that" where `V` is actually the head noun of an object NP).
+            if between[1..].iter().any(|w| {
+                matches!(w.as_str(), "i" | "we" | "he" | "she" | "they")
+                    || is_determiner(w.as_str())
+            }) {
+                continue;
+            }
+            let after_tok = between[0].as_str();
+            let after_is_subject_pronoun_or_det = matches!(
+                after_tok,
+                "i" | "we"
+                    | "you"
+                    | "they"
+                    | "he"
+                    | "she"
+                    | "it"
+                    | "this"
+                    | "that"
+                    | "these"
+                    | "those"
+                    | "anyone"
+                    | "anybody"
+                    | "everyone"
+                    | "everybody"
+                    | "someone"
+                    | "somebody"
+                    | "people"
+                    | "users"
+                    | "agents"
+                    | "the"
+                    | "a"
+                    | "an"
+                    | "my"
+                    | "your"
+                    | "our"
+                    | "their"
+                    | "his"
+                    | "her"
+                    | "its"
+                    | "each"
+                    | "every"
+                    | "both"
+                    | "all"
+                    | "other"
+            );
+            let aux_at_clause_start = (local_start + i) == 0
+                || local
+                    .get(i.wrapping_sub(1))
+                    .is_some_and(|prev_w| DISCOURSE_PREFIXES.contains(&prev_w.as_str()));
+            let after_is_non_subject_modifier = matches!(
+                after_tok,
+                "not"
+                    | "never"
+                    | "probably"
+                    | "possibly"
+                    | "definitely"
+                    | "certainly"
+                    | "likely"
+                    | "maybe"
+                    | "perhaps"
+                    | "also"
+                    | "still"
+                    | "just"
+                    | "only"
+                    | "even"
+                    | "really"
+                    | "actually"
+                    | "always"
+                    | "usually"
+                    | "normally"
+                    | "sometimes"
+                    | "barely"
+                    | "hardly"
+                    | "easily"
+                    | "clearly"
+                    | "obviously"
+                    | "simply"
+                    | "honestly"
+                    | "be"
+                    | "have"
+                    | "need"
+                    | "want"
+                    | "try"
+                    | "go"
+                    | "going"
+                    | "get"
+                    | "to"
+            );
+            if after_is_subject_pronoun_or_det
+                || (aux_at_clause_start && !after_is_non_subject_modifier)
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 /// Structurally distinguishes incomplete trailing `"that"` (subordinator, complementizer,
 /// phrasal-particle determiner, or relativizer after an NP antecedent) from complete
 /// demonstrative-pronoun `"that"` (e.g. `"Can we change that?"`, `"Explain that"`,
-/// `"Is there a shortcut for that?"`, `"Does the button change that?"`).
-fn is_incomplete_trailing_that(clause: &[String]) -> bool {
+/// `"Is there a shortcut for that?"`, `"Does the button change that?"`,
+/// `"Should the AGENTS.md file know that?"`).
+fn is_incomplete_trailing_that(clause: &[String], ends_question: bool) -> bool {
     let n = clause.len();
     if n < 2 {
         return true;
@@ -1242,7 +1578,12 @@ fn is_incomplete_trailing_that(clause: &[String]) -> bool {
     }
 
     // 2. Complementizer adjectives and epistemic/propositional verbs (across all inflections).
-    if matches!(
+    //    Complementizer adjectives and clausal-only verbs ("hope", "wish", "ensure") never take
+    //    bare demonstrative `"that"` as a direct object. Dual-subcategorization verbs (`know`,
+    //    `believe`, `mean`, `notice`, `realize`, `feel`, `guarantee`, and narrower `think`/`guess`)
+    //    are allowed to fall through to Section 4's NP-antecedent guard when used in an
+    //    interrogative, negated, or retrospective demonstrative-object frame.
+    let is_complementizer_adj = matches!(
         prev,
         "sure" | "clear"
             | "true"
@@ -1254,22 +1595,28 @@ fn is_incomplete_trailing_that(clause: &[String]) -> bool {
             | "sorry"
             | "afraid"
             | "worried"
-    ) || matches_verb_lemma(prev, |w| {
+    );
+    let is_strict_complementizer_verb =
+        matches_verb_lemma(prev, |w| matches!(w, "hope" | "wish" | "ensure"));
+    let is_dual_epistemic_verb = matches_verb_lemma(prev, |w| {
         matches!(
             w,
-            "think" | "know"
+            "think"
+                | "know"
                 | "believe"
                 | "feel"
                 | "guess"
-                | "hope"
-                | "wish"
                 | "realize"
                 | "notice"
                 | "mean"
-                | "ensure"
                 | "guarantee"
         )
-    }) {
+    });
+    if is_complementizer_adj
+        || is_strict_complementizer_verb
+        || (is_dual_epistemic_verb
+            && !is_complete_epistemic_demonstrative_that(clause, prev, ends_question))
+    {
         return true;
     }
 
@@ -2127,7 +2474,7 @@ fn is_valid_ambiguous_ending(
         } else {
             final_sentence
         };
-        if !is_incomplete_trailing_that(that_clause) {
+        if !is_incomplete_trailing_that(that_clause, ends_question) {
             return true;
         }
     }
@@ -5261,5 +5608,138 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn trailing_that_epistemic_demonstrative_object_vs_complementizer() {
+        let signals = TurnContextSignals {
+            has_selected_text: false,
+            idle_keyboard_secs: 1.5,
+            focused_element_editable: false,
+            in_active_call: false,
+            speech_duration_secs: 7.0,
+        };
+
+        // 1. Exact `flag-20261230-011328` repro across all 3 streaming punctuation states
+        //    (full punctuation, missing internal `.` with reattached `?`, and unpunctuated).
+        //    Acoustic Smart Turn reported `p_eou = 0.5588`, which previously deadlocked at
+        //    `syntactic = 0.42` / `combined = 0.514` (`Hold`).
+        for variant in [
+            "I thought that it's already automatically picked up. Should the AGENTS.md file know that?",
+            "I thought that it's already automatically picked up Should the AGENTS.md file know that?",
+            "I thought that it's already automatically picked up Should the AGENTS.md file know that",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.5588), variant, &signals);
+            assert_eq!(
+                eval.suppressed_reason, None,
+                "flagged variant `{variant}` must not be suppressed, got {eval:?}"
+            );
+            assert!(
+                eval.syntactic_score >= 0.60,
+                "expected syntactic >= 0.60 for `{variant}`, got {}",
+                eval.syntactic_score
+            );
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "expected WaitMs for `{variant}` at p_eou=0.5588, got {eval:?}"
+            );
+        }
+
+        // 2. Generalizable positive cases: inverted modal/aux questions, wh-questions,
+        //    negated / retrospective epistemic closures, and emphatic `?` questions.
+        for complete in [
+            "Should the AGENTS.md file know that?",
+            "Should the AGENTS.md file know that",
+            "Should Claude know that",
+            "Does the config know that?",
+            "Does the config know that",
+            "Does the agent need to know that",
+            "Did you know that?",
+            "Did you know that",
+            "Can you believe that?",
+            "Can you believe that",
+            "Did you mean that?",
+            "Did you mean that",
+            "Did you notice that?",
+            "Did anyone notice that",
+            "Did you realize that?",
+            "Can we guarantee that?",
+            "Can we guarantee that",
+            "How would the agent know that?",
+            "How does it know that",
+            "Why would anyone believe that?",
+            "Why would you think that?",
+            "Who knew that?",
+            "Do you really think that?",
+            "I didn't know that.",
+            "I didn't know that",
+            "It doesn't know that.",
+            "I didn't mean that.",
+            "I can't believe that.",
+            "We can't guarantee that.",
+            "You already know that.",
+            "The model should already know that.",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.75), complete, &signals);
+            assert_eq!(
+                eval.suppressed_reason, None,
+                "complete epistemic demonstrative `{complete}` must not be suppressed, got {eval:?}"
+            );
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "expected WaitMs for `{complete}`, got {eval:?}"
+            );
+        }
+
+        // 3. Negative guards: hanging complementizers, declarative modals, inanimate
+        //    entailment "mean that", noun-homonym NP antecedents, and clause-split run-ons
+        //    must still Hold even at high acoustic p_eou.
+        for incomplete in [
+            "I think that",
+            "I thought that",
+            "I know that",
+            "We know that",
+            "I believe that",
+            "I feel that",
+            "I guess that",
+            "I hope that",
+            "I wish that",
+            "I mean that",
+            "He realized that",
+            "We noticed that",
+            "I don't think that",
+            "We don't think that",
+            "Do you think that",
+            "Did you think that",
+            "How do you think that",
+            "We should know that",
+            "We should probably know that",
+            "We will need to know that",
+            "Should we make sure that",
+            "Should we ensure that",
+            "Do you hope that",
+            "Does that mean that",
+            "Does this mean that",
+            "Does it mean that",
+            "Would that mean that",
+            "Is there a guarantee that",
+            "Does it have a strong guarantee that",
+            "Did you see the notice that",
+            "What is the meaning that",
+            "Can you fix the bug because I know that",
+            "I did this I know that",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "incomplete utterance `{incomplete}` must Hold, got {eval:?}"
+            );
+            assert_eq!(
+                eval.suppressed_reason,
+                Some("incomplete_clause"),
+                "expected incomplete_clause for `{incomplete}`, got {eval:?}"
+            );
+        }
     }
 }

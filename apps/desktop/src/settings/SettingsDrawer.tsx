@@ -23,6 +23,7 @@ import {
   KeyRound,
   Keyboard,
   Loader2,
+  Lock,
   Maximize2,
   Mic,
   MicOff,
@@ -30,22 +31,26 @@ import {
   Plus,
   Puzzle,
   RefreshCw,
+  RotateCcw,
   Search,
   Shield,
   Sparkles,
-  Square,
   Terminal,
   Trash2,
-  Volume2,
   Wrench,
   X,
 } from "lucide-react";
-import { useWavPlayback } from "../lib/audioPlayback";
+import {
+  DEFAULT_ANCHOR_LOCAL_MODEL,
+  DEFAULT_ANCHOR_PILL_SETTINGS,
+  DEFAULT_DASHCAM_SETTINGS,
+  DEFAULT_UPDATER_SETTINGS,
+  DEFAULT_WORK_CONTEXT_SETTINGS,
+} from "../lib/defaultSettings";
 import { useTransientFlag } from "../lib/hooks";
 import { HUD_WINDOW_SIZE_PRESETS } from "../lib/hudSurface";
 import { api } from "../lib/ipc";
-import { EnrolledVoiceClipsList } from "../components/EnrolledVoiceClipsList";
-import { LiveVoiceWaveform } from "../components/LiveVoiceWaveform";
+import { OwnerVoiceEnrollment } from "../components/OwnerVoiceEnrollment";
 import {
   LEGAL_DOC_URLS,
   RecordingConsentModal,
@@ -56,12 +61,10 @@ import type {
   AgentTargetKind,
   AlwaysOnVoiceStatus,
   AnchorLocalModelStatus,
-  AnchorPillSettings,
   AppResourceUsage,
   AppSettings,
   AudioInputDeviceInfo,
   CachedWorkBrief,
-  DashcamSettings,
   DashcamStatus,
   DevRecorderStats,
   DiscoveredSession,
@@ -73,7 +76,6 @@ import type {
   McpToolUsageAnalyticsSummary,
   McpUsageStats,
   OwnerVoiceprintStatus,
-  OwnerVoiceTestResult,
   PermissionStatus,
   PersonalLoraStatus,
   PipelinePerfReport,
@@ -82,12 +84,12 @@ import type {
   SecretKeyStatus,
   StealthVerification,
   SttProviderKind,
+  ThreadCatchupCard,
   ToolCapability,
   TriggerRule,
   VoiceDataCollectionMode,
   VoiceDatasetStats,
   WhisperModelInfo,
-  WorkContextSettings,
 } from "../types";
 import {
   ChipInput,
@@ -116,7 +118,6 @@ const LazyMyDataTab = lazy(() =>
 const LazyUpdatesPanel = lazy(() =>
   import("./UpdatesPanel").then((m) => ({ default: m.UpdatesPanel }))
 );
-import { OWNER_VOICE_PROMPTS } from "../components/OwnerVoiceEnrollment";
 
 const STT_LANGUAGE_PRESETS: ReadonlyArray<{ code: string; label: string }> = [
   { code: "en", label: "English (en)" },
@@ -161,36 +162,6 @@ function formatResourceBytes(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-const DEFAULT_DASHCAM_SETTINGS: DashcamSettings = {
-  enabled: true,
-  paused: false,
-  autoSystemAudio: false,
-  recordingConsentAcknowledged: false,
-  recordingConsentAcknowledgedAt: null,
-  retentionHours: 8,
-  textRetentionDays: 14,
-  maxDiskMb: 2048,
-  ignoredAudioApps: ["Spotify", "Music", "Apple Music", "Tidal"],
-  clipsDir: null,
-  saveRawAudioInClips: false,
-};
-
-const DEFAULT_WORK_CONTEXT_SETTINGS: WorkContextSettings = {
-  workBriefEnabled: true,
-  threadReentryCardEnabled: true,
-  reentryAwayMins: 3,
-  autoRenameAgentThreads: false,
-  projectAliases: [],
-};
-
-const DEFAULT_ANCHOR_LOCAL_MODEL = {
-  provider: "embedded" as ProviderKind,
-  model: "qwen3.5-4b-q4",
-  baseUrl: null as string | null,
-  temperature: 0.2,
-  maxTokens: 480,
-};
-
 const ANCHOR_LOCAL_MODEL_PRESETS = [
   "qwen3.5:4b",
   "qwen3.5:2b",
@@ -198,16 +169,6 @@ const ANCHOR_LOCAL_MODEL_PRESETS = [
   "qwen3:4b",
   "gemma3:4b",
 ];
-
-const DEFAULT_ANCHOR_PILL_SETTINGS: AnchorPillSettings = {
-  enabled: true,
-  highlightToAsk: true,
-  rightClickToAsk: false,
-  ambientPill: true,
-  dwellMs: 1800,
-  preAnswer: true,
-  localModel: DEFAULT_ANCHOR_LOCAL_MODEL,
-};
 
 const DEFAULT_AUDIO_APP_SUGGESTIONS = [
   "Spotify",
@@ -453,6 +414,41 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   const [newAliasMission, setNewAliasMission] = useState("");
   const [workBriefPreview, setWorkBriefPreview] = useState<CachedWorkBrief | null>(null);
   const [workBriefLoading, setWorkBriefLoading] = useState(false);
+  const [threadCards, setThreadCards] = useState<ThreadCatchupCard[]>([]);
+  const [threadCardsLoading, setThreadCardsLoading] = useState(false);
+  const [revertingThreadKey, setRevertingThreadKey] = useState<string | null>(null);
+
+  const refreshThreadCards = useCallback(async () => {
+    setThreadCardsLoading(true);
+    try {
+      const cards = await api.listThreadCatchupCards(12);
+      setThreadCards(Array.isArray(cards) ? cards : []);
+    } catch {
+      // Non-fatal: keep existing list
+    } finally {
+      setThreadCardsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshThreadCards();
+  }, [refreshThreadCards]);
+
+  const handleRevertThreadRename = useCallback(async (threadKey: string) => {
+    setRevertingThreadKey(threadKey);
+    try {
+      const updated = await api.revertThreadAutoRename(threadKey);
+      if (updated) {
+        setThreadCards((prev) =>
+          prev.map((c) => (c.threadKey === updated.threadKey ? updated : c))
+        );
+      } else {
+        await refreshThreadCards();
+      }
+    } finally {
+      setRevertingThreadKey(null);
+    }
+  }, [refreshThreadCards]);
   const [retentionHoursText, setRetentionHoursText] = useState(
     String(
       settings.dashcam?.retentionHours ?? DEFAULT_DASHCAM_SETTINGS.retentionHours
@@ -620,67 +616,6 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     useState<VoiceDatasetStats | null>(null);
   const [ownerVoiceStatus, setOwnerVoiceStatus] =
     useState<OwnerVoiceprintStatus | null>(null);
-  const [ownerCaptureMode, setOwnerCaptureMode] = useState<
-    "idle" | "enroll" | "test" | "saving"
-  >("idle");
-  const ownerCaptureModeRef = useRef(ownerCaptureMode);
-  ownerCaptureModeRef.current = ownerCaptureMode;
-  const [ownerPromptIdx, setOwnerPromptIdx] = useState(0);
-  const [ownerVoiceFeedback, setOwnerVoiceFeedback] = useState<{
-    text: string;
-    tone: "ok" | "warn" | "err";
-  } | null>(null);
-  const [ownerTestResult, setOwnerTestResult] =
-    useState<OwnerVoiceTestResult | null>(null);
-  const [ownerLastSampleWav, setOwnerLastSampleWav] = useState<string | null>(
-    null
-  );
-  const [ownerPreloadedClipWavs, setOwnerPreloadedClipWavs] = useState<
-    Record<string, string>
-  >({});
-  const [ownerTestCountdownSecs, setOwnerTestCountdownSecs] = useState(4);
-  const ownerWavPlayback = useWavPlayback();
-  const playOwnerWav = ownerWavPlayback.play;
-  const handleFinishOwnerVoiceTest = useCallback(async () => {
-    if (ownerCaptureModeRef.current !== "test") return;
-    ownerCaptureModeRef.current = "saving";
-    setOwnerCaptureMode("saving");
-    setOwnerVoiceFeedback(null);
-    try {
-      const res = await api.testOwnerVoiceMatch();
-      setOwnerTestResult(res);
-      if (res.playbackWavBase64) {
-        playOwnerWav(res.playbackWavBase64, "test");
-      }
-    } catch (err) {
-      setOwnerVoiceFeedback({
-        text: err instanceof Error ? err.message : String(err),
-        tone: "err",
-      });
-    } finally {
-      ownerCaptureModeRef.current = "idle";
-      setOwnerCaptureMode("idle");
-    }
-  }, [playOwnerWav]);
-  useEffect(() => {
-    if (ownerCaptureMode !== "test") {
-      setOwnerTestCountdownSecs(4);
-      return;
-    }
-    setOwnerTestCountdownSecs(4);
-    let remaining = 4;
-    const timer = window.setInterval(() => {
-      remaining -= 1;
-      setOwnerTestCountdownSecs(Math.max(0, remaining));
-      if (remaining <= 0) {
-        window.clearInterval(timer);
-        void handleFinishOwnerVoiceTest();
-      }
-    }, 1000);
-    return () => {
-      window.clearInterval(timer);
-    };
-  }, [ownerCaptureMode, handleFinishOwnerVoiceTest]);
   const [personalLoraStatus, setPersonalLoraStatus] =
     useState<PersonalLoraStatus | null>(null);
   const [personalLoraBusy, setPersonalLoraBusy] = useState(false);
@@ -1347,15 +1282,6 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     }
     return () => {
       disposed = true;
-      if (
-        ownerCaptureModeRef.current === "enroll" ||
-        ownerCaptureModeRef.current === "test"
-      ) {
-        setOwnerCaptureMode("idle");
-        if (typeof api.cancelOwnerVoiceCapture === "function") {
-          void Promise.resolve(api.cancelOwnerVoiceCapture()).catch(() => {});
-        }
-      }
     };
   }, [tab, probeAnchorLocal, refreshEmbeddedLlmModels, refreshResourceUsage]);
 
@@ -4023,406 +3949,37 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   }
                 >
                   <div className="space-y-2.5 pt-1">
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/8 bg-white/[0.03] px-2.5 py-2">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-slate-200">
-                          <span
-                            className={`inline-block h-2 w-2 rounded-full ${
-                              ownerVoiceStatus?.enrolled
-                                ? "bg-emerald-400"
-                                : ownerVoiceStatus?.needsReEnroll
-                                  ? "bg-amber-400"
-                                  : "bg-slate-500"
-                            }`}
-                          />
-                          {ownerVoiceStatus?.enrolled
-                            ? `Enrolled · ${ownerVoiceStatus.sampleCount} ${
-                                ownerVoiceStatus.sampleCount === 1
-                                  ? "sample"
-                                  : "samples"
-                              }`
-                            : ownerVoiceStatus?.needsReEnroll
-                              ? "Re-enrollment recommended (upgraded to Neural Engine)"
-                              : "Not enrolled yet (record 3 short sentences)"}
-                        </div>
-                        <div className="mt-0.5 text-[9.5px] text-slate-400">
-                          {ownerVoiceStatus?.neuralAneReady
-                            ? "Apple Neural Engine 192-D CAM++ ready (~1.7 ms)"
-                            : `Active backend: ${
-                                ownerVoiceStatus?.activeBackendId ?? "initializing…"
-                              }`}
-                        </div>
-                      </div>
-                      {ownerVoiceStatus?.enrolled && (
-                        <button
-                          type="button"
-                          disabled={ownerCaptureMode !== "idle"}
-                          onClick={async () => {
-                            ownerWavPlayback.stop();
-                            setOwnerVoiceFeedback(null);
-                            setOwnerTestResult(null);
-                            setOwnerLastSampleWav(null);
-                            try {
-                              const next = await api.clearOwnerVoiceprint();
-                              setOwnerVoiceStatus(next);
-                              setOwnerPromptIdx(0);
-                              commitDraft((prev) => ({
-                                ...prev,
-                                stt: {
-                                  ...prev.stt,
-                                  ownerVoiceLockEnabled: false,
-                                },
-                              }));
-                              setOwnerVoiceFeedback({
-                                text: "Voiceprint cleared.",
-                                tone: "ok",
-                              });
-                            } catch (err) {
-                              setOwnerVoiceFeedback({
-                                text:
-                                  err instanceof Error
-                                    ? err.message
-                                    : String(err),
-                                tone: "err",
-                              });
-                            }
-                          }}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/10 px-2 py-1 text-[10px] font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-40"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                          Clear
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Guided 3-sentence enrollment recorder */}
-                    <div className="rounded-lg border border-white/8 bg-white/[0.03] p-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-[10.5px] font-semibold text-slate-200">
-                          {ownerVoiceStatus?.enrolled
-                            ? `Add another sample (prompt ${ownerPromptIdx + 1}/${OWNER_VOICE_PROMPTS.length})`
-                            : `Enrollment prompt ${ownerPromptIdx + 1} of ${OWNER_VOICE_PROMPTS.length}`}
-                        </div>
-                        <button
-                          type="button"
-                          disabled={ownerCaptureMode !== "idle"}
-                          onClick={() =>
-                            setOwnerPromptIdx(
-                              (idx) => (idx + 1) % OWNER_VOICE_PROMPTS.length
-                            )
-                          }
-                          className="text-[9.5px] text-slate-400 underline-offset-2 hover:text-slate-200 hover:underline disabled:opacity-40"
-                        >
-                          Next sentence
-                        </button>
-                      </div>
-                      <div className="mt-1.5 rounded-md border border-white/8 bg-black/25 px-2.5 py-2 text-[11px] leading-relaxed text-slate-100">
-                        &ldquo;{OWNER_VOICE_PROMPTS[ownerPromptIdx]}&rdquo;
-                      </div>
-
-                      {(ownerCaptureMode === "enroll" ||
-                        ownerCaptureMode === "test") && (
-                        <div className="mt-2">
-                          <LiveVoiceWaveform
-                            tone={ownerCaptureMode}
-                            idleLabel={
-                              ownerCaptureMode === "test"
-                                ? `Speak now… auto-playing back in ${ownerTestCountdownSecs}s`
-                                : "Recording… read the sentence above"
-                            }
-                            activeLabel={
-                              ownerCaptureMode === "test"
-                                ? `Hearing audio… playing back in ${ownerTestCountdownSecs}s`
-                                : "Hearing your voice — keep reading"
-                            }
-                          />
-                        </div>
-                      )}
-
-                      <div className="mt-2 flex flex-wrap items-center gap-2">
-                        {ownerCaptureMode === "enroll" ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                setOwnerCaptureMode("saving");
-                                setOwnerVoiceFeedback(null);
-                                try {
-                                  const res = await api.finishOwnerVoiceSample(
-                                    OWNER_VOICE_PROMPTS[ownerPromptIdx],
-                                    true
-                                  );
-                                  setOwnerVoiceStatus(res.status);
-                                  setOwnerPromptIdx(
-                                    (idx) =>
-                                      (idx + 1) % OWNER_VOICE_PROMPTS.length
-                                  );
-                                  if (res.status.enabled) {
-                                    commitDraft((prev) => ({
-                                      ...prev,
-                                      stt: {
-                                        ...prev.stt,
-                                        ownerVoiceLockEnabled: true,
-                                      },
-                                    }));
-                                  }
-                                  if (typeof api.getVoiceDatasetStats === "function") {
-                                    api
-                                      .getVoiceDatasetStats()
-                                      .then((stats) => setVoiceDatasetStats(stats))
-                                      .catch(() => {});
-                                  }
-                                  const simText =
-                                    typeof res.similarityToExisting === "number"
-                                      ? ` · ${Math.round(
-                                          res.similarityToExisting * 100
-                                        )}% match to existing voiceprint`
-                                      : "";
-                                  setOwnerLastSampleWav(
-                                    res.playbackWavBase64 ?? null
-                                  );
-                                  if (res.clipId && res.playbackWavBase64) {
-                                    const clipId = res.clipId;
-                                    const wavB64 = res.playbackWavBase64;
-                                    setOwnerPreloadedClipWavs((prev) => ({
-                                      ...prev,
-                                      [clipId]: wavB64,
-                                    }));
-                                  }
-                                  setOwnerVoiceFeedback({
-                                    text: `Sample #${res.status.sampleCount} saved (${res.durationSecs.toFixed(1)}s${simText}).`,
-                                    tone: "ok",
-                                  });
-                                } catch (err) {
-                                  setOwnerVoiceFeedback({
-                                    text:
-                                      err instanceof Error
-                                        ? err.message
-                                        : String(err),
-                                    tone: "err",
-                                  });
-                                } finally {
-                                  setOwnerCaptureMode("idle");
-                                }
-                              }}
-                              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/50 bg-emerald-500/20 px-2.5 py-1 text-[10.5px] font-semibold text-emerald-100 transition hover:bg-emerald-500/30"
-                            >
-                              <Check className="h-3 w-3" />
-                              Stop &amp; Save Sample
-                            </button>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                setOwnerCaptureMode("idle");
-                                try {
-                                  await api.cancelOwnerVoiceCapture();
-                                } catch {
-                                  // ignore cancel errors
-                                }
-                              }}
-                              className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2 py-1 text-[10.5px] text-slate-300 hover:bg-white/10"
-                            >
-                              <X className="h-3 w-3" />
-                              Cancel
-                            </button>
-                          </>
-                        ) : ownerCaptureMode === "test" ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => void handleFinishOwnerVoiceTest()}
-                              className="inline-flex items-center gap-1.5 rounded-md border border-sky-400/50 bg-sky-500/20 px-2.5 py-1 text-[10.5px] font-semibold text-sky-100 transition hover:bg-sky-500/30"
-                            >
-                              <Check className="h-3 w-3" />
-                              Stop &amp; Play Now
-                            </button>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                setOwnerCaptureMode("idle");
-                                try {
-                                  await api.cancelOwnerVoiceCapture();
-                                } catch {
-                                  // ignore cancel errors
-                                }
-                              }}
-                              className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2 py-1 text-[10.5px] text-slate-300 hover:bg-white/10"
-                            >
-                              <X className="h-3 w-3" />
-                              Cancel
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              disabled={ownerCaptureMode === "saving"}
-                              onClick={async () => {
-                                ownerWavPlayback.stop();
-                                setOwnerVoiceFeedback(null);
-                                setOwnerTestResult(null);
-                                setOwnerLastSampleWav(null);
-                                try {
-                                  await api.startOwnerVoiceCapture();
-                                  setOwnerCaptureMode("enroll");
-                                } catch (err) {
-                                  setOwnerVoiceFeedback({
-                                    text:
-                                      err instanceof Error
-                                        ? err.message
-                                        : String(err),
-                                    tone: "err",
-                                  });
-                                }
-                              }}
-                              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-[10.5px] font-semibold text-emerald-100 transition hover:bg-emerald-500/25 disabled:opacity-40"
-                            >
-                              {ownerCaptureMode === "saving" ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <Mic className="h-3 w-3" />
-                              )}
-                              {ownerCaptureMode === "saving"
-                                ? "Saving voiceprint…"
-                                : ownerVoiceStatus?.enrolled
-                                  ? "Record Extra Sample"
-                                  : `Record Sample ${Math.min(
-                                      (ownerVoiceStatus?.sampleCount ?? 0) + 1,
-                                      3
-                                    )}/3`}
-                            </button>
-
-                            {ownerVoiceStatus?.enrolled && (
-                              <button
-                                type="button"
-                                disabled={ownerCaptureMode === "saving"}
-                                onClick={async () => {
-                                  ownerWavPlayback.stop();
-                                  setOwnerVoiceFeedback(null);
-                                  setOwnerTestResult(null);
-                                  try {
-                                    await api.startOwnerVoiceCapture();
-                                    setOwnerCaptureMode("test");
-                                  } catch (err) {
-                                    setOwnerVoiceFeedback({
-                                      text:
-                                        err instanceof Error
-                                          ? err.message
-                                          : String(err),
-                                      tone: "err",
-                                    });
-                                  }
-                                }}
-                                className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/[0.05] px-2.5 py-1 text-[10.5px] font-medium text-slate-200 transition hover:bg-white/10 disabled:opacity-40"
-                              >
-                                <Shield className="h-3 w-3" />
-                                Test My Voice
-                              </button>
-                            )}
-                          </>
-                        )}
-                      </div>
-
-                      {ownerVoiceFeedback && (
-                        <div
-                          className={`mt-2 flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-[10px] ${
-                            ownerVoiceFeedback.tone === "ok"
-                              ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
-                              : ownerVoiceFeedback.tone === "warn"
-                                ? "border-amber-400/30 bg-amber-500/10 text-amber-200"
-                                : "border-rose-400/30 bg-rose-500/10 text-rose-200"
-                          }`}
-                        >
-                          <span className="min-w-0">{ownerVoiceFeedback.text}</span>
-                          {ownerVoiceFeedback.tone === "ok" &&
-                            ownerLastSampleWav && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  ownerWavPlayback.toggle(
-                                    ownerLastSampleWav,
-                                    "sample"
-                                  )
-                                }
-                                className="inline-flex shrink-0 items-center gap-1 rounded border border-emerald-300/35 bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-100 transition hover:bg-emerald-500/25"
-                              >
-                                {ownerWavPlayback.playingKey === "sample" ? (
-                                  <>
-                                    <Square className="h-2.5 w-2.5 fill-current" />
-                                    Stop
-                                  </>
-                                ) : (
-                                  <>
-                                    <Volume2 className="h-2.5 w-2.5" />
-                                    Play
-                                  </>
-                                )}
-                              </button>
-                            )}
-                        </div>
-                      )}
-
-                      {ownerTestResult && (
-                        <div
-                          className={`mt-2 flex items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-[10px] ${
-                            ownerTestResult.matched
-                              ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-100"
-                              : "border-amber-400/35 bg-amber-500/15 text-amber-100"
-                          }`}
-                        >
-                          <span className="min-w-0">
-                            <span className="font-semibold">
-                              {ownerTestResult.matched
-                                ? "Matched your voice"
-                                : "Did not match your voice"}
-                            </span>{" "}
-                            · similarity{" "}
-                            <span className="font-mono">
-                              {Math.round(ownerTestResult.similarity * 100)}%
-                            </span>{" "}
-                            (threshold{" "}
-                            <span className="font-mono">
-                              {Math.round(ownerTestResult.threshold * 100)}%
-                            </span>
-                            , {ownerTestResult.durationSecs.toFixed(1)}s)
-                          </span>
-                          {ownerTestResult.playbackWavBase64 && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                ownerWavPlayback.toggle(
-                                  ownerTestResult.playbackWavBase64!,
-                                  "test"
-                                )
-                              }
-                              className="inline-flex shrink-0 items-center gap-1 rounded border border-white/20 bg-white/10 px-2 py-0.5 text-[10px] font-medium text-white transition hover:bg-white/20"
-                            >
-                              {ownerWavPlayback.playingKey === "test" ? (
-                                <>
-                                  <Square className="h-2.5 w-2.5 fill-current" />
-                                  Stop
-                                </>
-                              ) : (
-                                <>
-                                  <Volume2 className="h-2.5 w-2.5" />
-                                  Replay
-                                </>
-                              )}
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    {ownerVoiceStatus?.enrollmentClips &&
-                      ownerVoiceStatus.enrollmentClips.length > 0 && (
-                        <EnrolledVoiceClipsList
-                          clips={ownerVoiceStatus.enrollmentClips}
-                          playback={ownerWavPlayback}
-                          preloadedWavs={ownerPreloadedClipWavs}
-                          disabled={ownerCaptureMode !== "idle"}
-                        />
-                      )}
+                    <OwnerVoiceEnrollment
+                      variant="settings"
+                      initialStatus={ownerVoiceStatus}
+                      onStatusChange={setOwnerVoiceStatus}
+                      onSampleSaved={(status) => {
+                        if (status.enabled) {
+                          commitDraft((prev) => ({
+                            ...prev,
+                            stt: {
+                              ...prev.stt,
+                              ownerVoiceLockEnabled: true,
+                            },
+                          }));
+                        }
+                        if (typeof api.getVoiceDatasetStats === "function") {
+                          api
+                            .getVoiceDatasetStats()
+                            .then((stats) => setVoiceDatasetStats(stats))
+                            .catch(() => {});
+                        }
+                      }}
+                      onCleared={() => {
+                        commitDraft((prev) => ({
+                          ...prev,
+                          stt: {
+                            ...prev.stt,
+                            ownerVoiceLockEnabled: false,
+                          },
+                        }));
+                      }}
+                    />
 
                     {ownerVoiceStatus?.enrolled && (
                       <div className="space-y-2">
@@ -5016,26 +4573,141 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                     highlightedSettingId === "auto-rename-agent-threads"
                   }
                   title="Auto-Rename Drifted Agent Threads"
-                  description="Opt-in: updates stale Orca tabs/panes and Antigravity thread titles to match their live topic after a turn finishes. Never overwrites titles you manually edited."
+                  description="Updates generic or clearly pivoted Orca tabs/panes and Antigravity thread titles to match their live topic (10m cooldown + drift guard). Never overwrites manually edited or reverted titles."
+                  vertical
+                  badge={
+                    <ToggleSwitch
+                      tone="amber"
+                      ariaLabel="Auto-Rename Drifted Agent Threads"
+                      checked={
+                        draft.workContext?.autoRenameAgentThreads ??
+                        DEFAULT_WORK_CONTEXT_SETTINGS.autoRenameAgentThreads
+                      }
+                      onChange={(autoRenameAgentThreads) =>
+                        commitDraft((prev) => ({
+                          ...prev,
+                          workContext: {
+                            ...DEFAULT_WORK_CONTEXT_SETTINGS,
+                            ...(prev.workContext ?? {}),
+                            autoRenameAgentThreads,
+                          },
+                        }))
+                      }
+                    />
+                  }
                 >
-                  <ToggleSwitch
-                    tone="amber"
-                    ariaLabel="Auto-Rename Drifted Agent Threads"
-                    checked={
-                      draft.workContext?.autoRenameAgentThreads ??
-                      DEFAULT_WORK_CONTEXT_SETTINGS.autoRenameAgentThreads
-                    }
-                    onChange={(autoRenameAgentThreads) =>
-                      commitDraft((prev) => ({
-                        ...prev,
-                        workContext: {
-                          ...DEFAULT_WORK_CONTEXT_SETTINGS,
-                          ...(prev.workContext ?? {}),
-                          autoRenameAgentThreads,
-                        },
-                      }))
-                    }
-                  />
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-medium text-slate-400">
+                        Live Thread Cards &amp; Auto-Renames ({threadCards.length})
+                      </span>
+                      <button
+                        type="button"
+                        disabled={threadCardsLoading}
+                        onClick={() => void refreshThreadCards()}
+                        className="inline-flex items-center gap-1 rounded border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-300 transition hover:bg-white/[0.09] disabled:opacity-50"
+                      >
+                        {threadCardsLoading ? (
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-2.5 w-2.5" />
+                        )}
+                        Refresh
+                      </button>
+                    </div>
+                    {threadCards.length === 0 ? (
+                      <p className="rounded border border-white/5 bg-black/20 px-2.5 py-2 text-[10px] text-slate-400">
+                        No agent turns captured yet. Completed Orca, Antigravity,
+                        Claude Code, and Codex turns appear here with 1-click
+                        Revert for any auto-rename.
+                      </p>
+                    ) : (
+                      <div className="max-h-60 space-y-1.5 overflow-y-auto pr-0.5">
+                        {threadCards.map((card) => {
+                          const wasAutoRenamed = Boolean(
+                            card.lastAutoRenamedTitle &&
+                              card.lastAutoRenamedTitle.trim().length > 0
+                          );
+                          const oldTitle = (
+                            card.previousTitleBeforeRename || card.initialTitle
+                          ).trim();
+                          const showRenameDiff =
+                            wasAutoRenamed &&
+                            oldTitle.length > 0 &&
+                            oldTitle.toLowerCase() !==
+                              (card.lastAutoRenamedTitle ?? "")
+                                .trim()
+                                .toLowerCase();
+                          const isReverting =
+                            revertingThreadKey === card.threadKey;
+                          return (
+                            <div
+                              key={card.threadKey}
+                              className="rounded border border-white/10 bg-black/25 px-2.5 py-2 text-[10px]"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="truncate font-medium text-slate-100">
+                                      {card.liveTitle}
+                                    </span>
+                                    <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-400">
+                                      {card.displaySource}
+                                    </span>
+                                    {wasAutoRenamed && (
+                                      <span className="rounded border border-amber-400/30 bg-amber-500/15 px-1.5 py-0.5 text-[9px] text-amber-200">
+                                        Auto-renamed
+                                      </span>
+                                    )}
+                                    {card.userTitleLocked && (
+                                      <span className="inline-flex items-center gap-0.5 rounded border border-white/15 bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-slate-300">
+                                        <Lock className="h-2.5 w-2.5" />
+                                        Locked
+                                      </span>
+                                    )}
+                                  </div>
+                                  {showRenameDiff && (
+                                    <div className="mt-0.5 truncate text-[9.5px] text-amber-200/80">
+                                      {oldTitle} &rarr;{" "}
+                                      {card.lastAutoRenamedTitle}
+                                    </div>
+                                  )}
+                                </div>
+                                {wasAutoRenamed && (
+                                  <button
+                                    type="button"
+                                    disabled={isReverting}
+                                    onClick={() =>
+                                      void handleRevertThreadRename(
+                                        card.threadKey
+                                      )
+                                    }
+                                    title="Restore previous title and lock this thread so Bugle never auto-renames it again"
+                                    className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-400/35 bg-amber-500/10 px-2 py-0.5 text-[9.5px] text-amber-100 transition hover:bg-amber-500/20 disabled:opacity-50"
+                                  >
+                                    {isReverting ? (
+                                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                    ) : (
+                                      <RotateCcw className="h-2.5 w-2.5" />
+                                    )}
+                                    Revert
+                                  </button>
+                                )}
+                              </div>
+                              <p className="mt-1 line-clamp-2 text-[10px] text-slate-300">
+                                {card.whatHappened}
+                              </p>
+                              {card.nextStep && (
+                                <p className="mt-0.5 line-clamp-1 text-[9.5px] text-slate-400">
+                                  Next: {card.nextStep}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </SettingRow>
 
                 <SettingRow
@@ -9023,11 +8695,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                   commitDraft((prev) => ({
                     ...prev,
                     updater: {
-                      channel: prev.updater?.channel ?? "stable",
-                      autoCheck: prev.updater?.autoCheck ?? true,
-                      autoDownload: prev.updater?.autoDownload ?? false,
-                      checkIntervalHours: prev.updater?.checkIntervalHours ?? 6,
-                      customEndpoint: prev.updater?.customEndpoint ?? null,
+                      ...DEFAULT_UPDATER_SETTINGS,
+                      ...(prev.updater ?? {}),
                       ...patch,
                     },
                   }))

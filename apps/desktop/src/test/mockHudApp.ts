@@ -100,7 +100,6 @@ export function createDefaultSettings(): AppSettings {
       maxDiskMb: 2048,
       ignoredAudioApps: ["Spotify", "Music", "Apple Music", "Tidal"],
       clipsDir: null,
-      saveRawAudioInClips: false,
     },
   };
 }
@@ -332,6 +331,7 @@ export const mockApi = {
   getWorkBrief: vi.fn(),
   refreshWorkBrief: vi.fn(),
   listThreadCatchupCards: vi.fn(),
+  revertThreadAutoRename: vi.fn(),
   onAnchorPillVoice: vi.fn(),
   onPromptBarVoice: vi.fn(),
   onOwnerVoiceLevel: vi.fn(),
@@ -845,6 +845,7 @@ export function resetHudAppMocks() {
   mockApi.getWorkBrief.mockResolvedValue(null);
   mockApi.refreshWorkBrief.mockResolvedValue(null);
   mockApi.listThreadCatchupCards.mockResolvedValue([]);
+  mockApi.revertThreadAutoRename.mockResolvedValue(false);
   mockApi.onAnchorPillVoice.mockResolvedValue(() => {});
   mockApi.onPromptBarVoice.mockResolvedValue(() => {});
   mockApi.onOwnerVoiceLevel.mockResolvedValue(() => {});

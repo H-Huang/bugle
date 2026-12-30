@@ -11,6 +11,7 @@ import {
   UserCheck,
   UserPlus,
 } from "lucide-react";
+import { DEFAULT_TRACE_SHARING } from "../lib/defaultSettings";
 import { api } from "../lib/ipc";
 import type {
   AccountAuthProvider,
@@ -27,13 +28,6 @@ interface AccountOptInCardProps {
   onOpenPath: (path: string) => void;
   refreshSignal: number;
 }
-
-const DEFAULT_TRACE_SHARING: TraceSharingConfig = {
-  optInEnabled: false,
-  includeDictationText: true,
-  scrubPiiAndPaths: true,
-  lastExportedAtMs: null,
-};
 
 const PROVIDER_LABELS: Record<AccountAuthProvider, string> = {
   google: "Google",

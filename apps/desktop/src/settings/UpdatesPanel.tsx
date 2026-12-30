@@ -11,6 +11,7 @@ import {
   RotateCcw,
   ShieldCheck,
 } from "lucide-react";
+import { DEFAULT_UPDATER_SETTINGS } from "../lib/defaultSettings";
 import { api } from "../lib/ipc";
 import type {
   AppReleaseInfo,
@@ -27,14 +28,6 @@ import {
   SettingRow,
   ToggleSwitch,
 } from "./controls";
-
-const DEFAULT_UPDATER_SETTINGS: UpdaterSettings = {
-  channel: "stable",
-  autoCheck: true,
-  autoDownload: false,
-  checkIntervalHours: 6,
-  customEndpoint: null,
-};
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";

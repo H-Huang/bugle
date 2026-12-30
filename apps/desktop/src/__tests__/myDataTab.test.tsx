@@ -103,7 +103,6 @@ function makeSettings(): AppSettings {
       maxDiskMb: 500,
       ignoredAudioApps: ["Spotify"],
       clipsDir: null,
-      saveRawAudioInClips: false,
     },
     watchingEnabled: true,
     clickThrough: false,
