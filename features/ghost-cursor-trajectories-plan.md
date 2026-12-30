@@ -1,20 +1,23 @@
 # Ghost Cursor & Clean Trajectories — Implementation Plan
 
 - **Feature entry:** [`2026-12-27.md`](2026-12-27.md#ghost-cursor--explicit-computer-use-actions--clean-trajectories)
-- **Status:** `in-progress` (PR 0 — Plan & Schema Alignment)
+- **Status:** `in-progress` (PR 1 & PR 2 landed; PR 3 next)
 - **Owner:** Andrew Huang
 
 ## 1. Goal & Strategic Wedge
 
 Turn [`experiments/ghost-cursor/`](../experiments/ghost-cursor/) into a feature-flagged Bugle capability that delivers two outcomes together:
 
-1. **Legible, safe computer-use UX:** Show explicit intent and visible cursor motion before Bugle (or a connected coding agent) interacts with a desktop UI control, with instant human takeover and zero hijacking of the physical mouse.
-2. **Clean local trajectories for a Semantic World Model (SWM):** Every action or human abort produces an aligned local transition tuple `(s_t, intent, a_t, s_{t+1}, outcome)` that can evaluate and later train a lightweight semantic state-transition predictor—without throwing away early dogfooding data.
+1. **Legible, real-time, safe computer-use UX:** Show explicit intent and visible cursor motion before Bugle (or a connected coding agent) interacts with a desktop UI control, with hardware-level human preemption, mid-flight voice steering, and zero hijacking of the physical mouse.
+2. **Clean local trajectories for a Symbolic World Model (SWM):** Every action or human abort produces an aligned local transition tuple `(s_t, intent, a_t, s_{t+1} diff, outcome, correction?)` that consolidates into an **external, auditable, compressive Symbolic World Model** (per-app software maps, user risk/policy overrides, and compiled programmatic skills) rather than relying on sample-inefficient weight fine-tuning—lifting local/small models to high reliability and shifting routine actions from System 2 (LLM) to System 1 (deterministic skills).
+
+> **Split with Agentic Coding Copilot:** Ghost Cursor owns the **sensorimotor loop** and **Software Map / UI micro-skills** layer; higher-level workspace/thread maps and triage priority rules live in [`Agentic Coding Copilot: Context Detection & Thread Triage`](2026-12-27.md#agentic-coding-copilot-context-detection--thread-triage) and compose on top of Ghost Cursor (`ui_guide`, `ui_act`).
 
 ### Architectural Non-Goals
-- **No full-desktop cloud video streaming:** Perception stays local, allowlist-scoped, and window-bounded; never stream raw desktop video or ambient audio to cloud computer-use backends.
+- **No full-desktop cloud video streaming or persisted raw media by default:** Perception stays local, allowlist-scoped, and window-bounded; any frame/audio buffers stay strictly in volatile RAM rings while persisted logs default to redacted AX trees and text summaries.
 - **No physical pointer hijacking:** Background actions use Accessibility (`AXPress`) and app adapters so the user keeps their physical mouse and focus while supervising actions peripherally.
 - **AX & adapters primary, pixels secondary:** Use structured AX trees and app adapters as the primary grounding/execution substrate (deterministic, low-compute, and far more resistant to layout drift and on-screen prompt injection); treat optional window crops as secondary verification only.
+- **No SFT/RL fine-tuning for volatile UI dynamics:** App layouts, user preferences, and workflows change constantly; keep learned UI/workflow knowledge outside model weights in inspectable symbolic files and skills.
 
 ---
 
@@ -86,6 +89,9 @@ trajectories/<YYYY-MM-DD>/<episode-id>/
   - `human_abort` — user triggered takeover during anticipation beat (high-signal negative label)
   - `human_correction` — user immediately undid (`Cmd+Z`) or clicked a different control shortly after
   - `target_missing` / `ax_error` — target control vanished, drifted, or rejected `AXPress`
+- **Contrastive Correction Metadata (`correction: Option<TrajectoryCorrection>`, added in PR 3):**
+  - `barge_in_text: Option<String>` — redacted interim/final spoken steering or abort reason (e.g., *"no, the other tab"*)
+  - `followup_target: Option<TrajectoryAxControl>` — the AX control the user actually clicked within a short post-abort window (allowlisted apps only), giving the SWM *what should have happened instead* rather than a bare negative label.
 
 ### Active vs. Passive Capture Scope
 - **PR 2 captures Ghost Cursor actions only** (highest intent/outcome signal, lowest privacy/perf cost).
@@ -122,20 +128,19 @@ trajectories/<YYYY-MM-DD>/<episode-id>/
 
 ## 6. Milestone PR Roadmap
 
-| Milestone | Branch | Scope |
-| --- | --- | --- |
-| **PR 0** | *(docs / `main`)* | Plan, v1 trajectory schema, and safety contract alignment (`features/`). |
-| **PR 1** | `feat/ghost-cursor-sidecar` | Bidirectional NDJSON stdin/stdout protocol in `experiments/ghost-cursor/` (`list_controls`, `snapshot_ax`, `preview`, `act`, `abort`, `hide`); Rust sidecar manager + AX diffing + risky-control unit tests (`crates/shared-types`, `crates/perception`); `GhostCursorSettings` (`enabled: false` default) + `GhostCursorPanel.tsx` with pacing presets. |
-| **PR 2** | `feat/trajectory-recorder` | Privacy-gated local `TrajectoryRecorder` (`crates/hud-devtools` / `crates/context-engine`) writing v1 episode bundles, pre-storage scrubbing, AX-only mode, deterministic noise filtering, and `My Data` stats/audit/purge UI. |
-| **PR 3** | `feat/ghost-cursor-voice-1step` | Phase 1 single-step Action Orchestrator (`apps/desktop/src-tauri/`): Privacy/risk gate -> pre-state -> preview + takeover -> TOCTOU re-check -> `AXPress` -> settle -> post-state/diff -> log trajectory; Tier 2 HUD/voice confirmation; 1-step spoken UI command routing (`prompt_routing.rs`), with optional speculative pre-targeting (glide/highlight candidate AX controls during partial Whisper transcripts while keeping `AXPress` gated on turn-end + anticipation beat + TOCTOU check). |
-| **PR 4** | `feat/ghost-cursor-mcp` | Opt-in scoped MCP tools (`ui_inspect`, `ui_guide`, `ui_preview`, `ui_act`) in `crates/agent-bus/src/tools_api.rs` sharing the exact `UiActionRequest` orchestrator, rate limits, and audit log. |
-| **PR 5** | `feat/ghost-cursor-chains-swm` | Phase 2 bounded 2–3 step chains with HUD step-strip pill, inter-step settle checks, mid-chain voice barge-in/redirection ("stop", "wait", "the other one") during settle windows, and automatic drift abort; offline eval harness over local trajectories + initial lightweight SWM outcome/risk predictor (`embedded-llm` / `agent-bus`). |
+| Milestone | Branch | Status | Scope |
+| --- | --- | --- | --- |
+| **PR 0** | *(docs / `main`)* | `done` | Plan, v1 trajectory schema, and safety contract alignment (`features/`). |
+| **PR 1** | `feat/ghost-cursor-sidecar` | `done` | Bidirectional NDJSON stdin/stdout protocol in `experiments/ghost-cursor/` (`list_controls`, `snapshot_ax`, `preview`, `act`, `abort`, `hide`); Rust sidecar manager + AX diffing + risky-control unit tests (`crates/shared-types`, `crates/perception`); `GhostCursorSettings` (`enabled: false` default) + `GhostCursorPanel.tsx` with pacing presets. |
+| **PR 2** | `feat/trajectory-recorder` | `done` | Privacy-gated local `TrajectoryRecorder` (`crates/context-engine/src/trajectory_recorder.rs`) writing v1 episode bundles, pre-storage scrubbing, `ax_only: true` default, deterministic noise filtering, and `My Data` stats/audit/purge UI. |
+| **PR 3** | `feat/ghost-cursor-voice-1step` | `next` | Phase 1 single-step Action Orchestrator (`apps/desktop/src-tauri/`): inline Privacy/risk gate -> pre-state -> preview + **OS event-tap preemption** -> TOCTOU re-check -> `AXPress` -> **event-driven AX settle watcher** (exit on stabilized diff instead of fixed sleep) -> log trajectory; Tier 2 timed countdown ring / voice confirmation; 1-step spoken UI command routing (`prompt_routing.rs`) with **mid-flight interim voice steering** (`"stop"`, `"wait"`, `"no, the second one"` from `dictation-core` without waiting for turn-end VAD), optional speculative glide-only pre-targeting, and optional `correction` (`barge_in_text`, `followup_target`) capture on aborts/corrections. |
+| **PR 4** | `feat/ghost-cursor-mcp` | `planned` | Opt-in scoped MCP tools (`ui_inspect`, `ui_guide`, `ui_preview`, `ui_act`) in `crates/agent-bus/src/tools_api.rs` sharing the exact `UiActionRequest` orchestrator, inline hot-path safety gate, OS event-tap preemption, rate limits, and audit log; enrich `ui_inspect` with compressed SWM app-map annotations (known control transitions, settle latencies, `no_op` warnings, user-elevated risk tiers) once available so external agents skip exploratory loops. |
+| **PR 5** | `feat/ghost-cursor-chains-swm` | `planned` | Phase 2 bounded 2–3 step chains + **3-layer local Symbolic World Model (`SwmStore`)** consolidated from `TrajectoryRecorder` bundles (and opt-in `PassiveHuman` allowlisted observation), auditable in `My Data`:<br>1. **Per-App Software Map** (`swm/apps/<app>.json`): control fingerprints → expected `GhostAxDiff`, median `settle_ms`, `no_op`/abort rates.<br>2. **User Policy & Risk Overrides** (`swm/policies.json`): auto-elevate Tier 2 confirmation and disambiguation rules from `human_abort` / `human_correction` + `correction` metadata.<br>3. **Compiled Programmatic Skills** (`swm/skills/<app>/<skill>.json`): deterministic AX/adapter recipes with explicit `pre_ax` predicates, `post_ax` diff assertions (verified via the continuous settle watcher), and `on_drift` escalation to System 2 (`embedded-llm` / configured LLM).<br>Includes offline eval harness over local trajectories measuring counterfactual `post-AX diff` / `no_op` prediction, multi-step `pass^k` consistency, and System-1 skill hit rate. |
 
 ---
 
 ## Open Questions for Review
 
-1. **Default app boundary:** Confirm **allowlist-first** (e.g., Orca, VS Code, Terminal) as the initial default vs. global minus Privacy Guard blocklist.
-2. **Default trajectory capture mode:** Default to **AX-only** (no screenshots) or **AX + window crop** (when trajectory recording is explicitly enabled)?
-3. **Settings placement:** Start `GhostCursorPanel.tsx` inside **Agents & MCP** or **Developer** while `enabled: false` in beta?
-4. **Sidecar packaging:** Keep the macOS Swift sidecar built alongside `scripts/build-macos.sh` (similar to `computer-hud-llm` in `crates/hud-llm-worker`) and gracefully report unsupported on Windows/Linux until native UIA/AT-SPI2 backends exist?
+- *(Resolved in PR 1–2)* Allowlist-first default (`allowlist_only: true`), AX-only trajectory default (`ax_only: true`), and `GhostCursorPanel.tsx` mounted in Settings.
+1. **Sidecar packaging:** Keep the macOS Swift sidecar built alongside `scripts/build-macos.sh` (similar to `computer-hud-llm` in `crates/hud-llm-worker`) and gracefully report unsupported on Windows/Linux until native UIA/AT-SPI2 backends exist?
+2. **SWM storage format:** Keep `swm/` as human-readable JSON files alongside `trajectories/` (easiest to audit/edit in `My Data` and diff) vs. SQLite tables in `memory.db`?
