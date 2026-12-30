@@ -33,13 +33,19 @@ default = []
 cuda = ["whisper-rs/cuda"]
 vulkan = ["whisper-rs/vulkan"]
 hipblas = ["whisper-rs/hipblas"]
-# Opt-in heavy ML integration suite (all tests are #[ignore] and require CoreML/Whisper models);
-# gating it avoids linking a ~43 MB 0-default-test binary on every `cargo t` & CI run.
+# Opt-in heavy ML / OS-TCC integration suites (all tests are #[ignore] and require
+# CoreML/Whisper models or macOS Accessibility TCC permission); gating them avoids
+# compiling, linking, and launching 0-default-test binaries on every `cargo t` & CI run.
 e2e-diarization = []
+e2e-macos-ax = []
 
 [[test]]
 name = "speaker_diarization_e2e"
 required-features = ["e2e-diarization"]
+
+[[test]]
+name = "macos_ax_editable_e2e"
+required-features = ["e2e-macos-ax"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16", features = ["metal", "tracing_backend"] }
