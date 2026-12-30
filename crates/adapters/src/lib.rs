@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use agent_sessions::{
-    advance_external_agent_phase, is_session_covered_by_orca, list_external_agent_sessions,
-    ExternalAgentKind, ExternalAgentPhase, ExternalAgentSession,
+    advance_external_agent_phase, extract_orca_worktree_path, is_session_covered_by_orca,
+    list_external_agent_sessions, ExternalAgentKind, ExternalAgentPhase, ExternalAgentSession,
 };
 pub use antigravity::{
     dispatch_to_managed_antigravity, extract_antigravity_conversation_id,

@@ -190,6 +190,20 @@ pub fn advance_external_agent_phase(
     (current, should_notify)
 }
 
+/// Strips Orca's `<repo-uuid>::` prefix from a `worktree_id` (e.g.
+/// `"9cc62de9-...::/Users/dev/orca/workspaces/repo/wt"` -> `"/Users/dev/orca/workspaces/repo/wt"`),
+/// returning the trimmed filesystem path or bare token.
+pub fn extract_orca_worktree_path(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((_, suffix)) = trimmed.rsplit_once("::") {
+        let s = suffix.trim();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    trimmed
+}
+
 /// Returns `true` if `cwd` belongs to an automated Orca bot directory or matches any live Orca
 /// worktree path (preventing double-notifications when Orca is already watching the session).
 pub fn is_session_covered_by_orca(cwd: Option<&str>, orca_worktrees: &[String]) -> bool {
@@ -203,8 +217,10 @@ pub fn is_session_covered_by_orca(cwd: Option<&str>, orca_worktrees: &[String]) 
     {
         return true;
     }
+    let in_orca_workspaces_dir =
+        normalized.contains("/orca/workspaces/") || normalized.contains("/orca-workspaces/");
     orca_worktrees.iter().any(|wt| {
-        let wt_norm = normalize_path_for_compare(wt);
+        let wt_norm = normalize_path_for_compare(extract_orca_worktree_path(wt));
         if wt_norm.is_empty() {
             return false;
         }
@@ -216,7 +232,7 @@ pub fn is_session_covered_by_orca(cwd: Option<&str>, orca_worktrees: &[String]) 
         } else {
             // Bare Orca workspace/worktree token (e.g. "ddray-to-boom"): only match paths inside
             // an Orca workspace directory so standalone repos with a similar name are never hidden.
-            normalized.contains("/orca-workspaces/")
+            in_orca_workspaces_dir
                 && (normalized.ends_with(&format!("/{wt_norm}"))
                     || normalized.ends_with(&format!("-{wt_norm}"))
                     || normalized.contains(&format!("-{wt_norm}/")))
@@ -571,10 +587,13 @@ pub fn discover_claude_code_sessions_in(
         }
     }
 
-    collect_recent_files(candidates, now, max_age, MAX_SESSIONS_PER_PROVIDER)
+    // Scan a slightly wider bounded recent window before filtering Orca worktrees so active Orca
+    // sessions don't crowd out genuine standalone sessions from the top `MAX_SESSIONS_PER_PROVIDER`.
+    collect_recent_files(candidates, now, max_age, MAX_SESSIONS_PER_PROVIDER * 4)
         .into_iter()
         .filter_map(|(path, mtime)| parse_claude_code_session(&path, mtime, now))
         .filter(|s| !is_session_covered_by_orca(s.cwd.as_deref(), orca_worktrees))
+        .take(MAX_SESSIONS_PER_PROVIDER)
         .collect()
 }
 
@@ -808,10 +827,11 @@ pub fn discover_codex_sessions_in(
 ) -> Vec<ExternalAgentSession> {
     let mut candidates = Vec::new();
     collect_jsonl_recursive(sessions_dir, 0, &mut candidates);
-    collect_recent_files(candidates, now, max_age, MAX_SESSIONS_PER_PROVIDER)
+    collect_recent_files(candidates, now, max_age, MAX_SESSIONS_PER_PROVIDER * 4)
         .into_iter()
         .filter_map(|(path, mtime)| parse_codex_session(&path, mtime, now))
         .filter(|s| !is_session_covered_by_orca(s.cwd.as_deref(), orca_worktrees))
+        .take(MAX_SESSIONS_PER_PROVIDER)
         .collect()
 }
 
@@ -938,12 +958,118 @@ pub fn parse_antigravity_transcript(
     })
 }
 
-pub fn discover_antigravity_transcripts_in(
+#[derive(Debug, Default)]
+struct AntigravitySummaryMeta {
+    title: Option<String>,
+    workspaces: Vec<String>,
+    is_subagent: bool,
+}
+
+/// Converts a `file://` URI (e.g. `"file:///Users/dev/my%20repo"`) into a local filesystem path.
+fn file_uri_to_local_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))?;
+    let mut bytes = Vec::with_capacity(rest.len());
+    let raw_bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%' && i + 2 < raw_bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&raw_bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    bytes.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        bytes.push(raw_bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&bytes).into_owned();
+    // On Windows, `file:///C:/foo` has a leading slash before the drive letter.
+    let path = if decoded.len() >= 3
+        && decoded.starts_with('/')
+        && decoded.as_bytes()[1].is_ascii_alphabetic()
+        && decoded.as_bytes()[2] == b':'
+    {
+        decoded[1..].to_string()
+    } else {
+        decoded
+    };
+    let trimmed_path = path.trim();
+    if trimmed_path.is_empty() {
+        None
+    } else {
+        Some(trimmed_path.to_string())
+    }
+}
+
+/// Reads workspace paths, titles, and subagent nesting metadata for recent Antigravity
+/// conversations from `<brain_dir>/../conversation_summaries.db` (read-only, bounded PK lookups).
+fn load_antigravity_summary_metadata(
+    brain_dir: &Path,
+    conv_ids: &[&str],
+) -> HashMap<String, AntigravitySummaryMeta> {
+    let mut out = HashMap::new();
+    if conv_ids.is_empty() {
+        return out;
+    }
+    let Some(db_path) = brain_dir.parent().map(|p| p.join("conversation_summaries.db")) else {
+        return out;
+    };
+    if !db_path.is_file() {
+        return out;
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) else {
+        return out;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(200));
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT title, workspace_uris, parent_conversation_id, nesting_depth \
+         FROM conversation_summaries WHERE conversation_id = ?1",
+    ) else {
+        return out;
+    };
+    for &cid in conv_ids {
+        let row = stmt.query_row([cid], |r| {
+            let title: String = r.get::<_, Option<String>>(0)?.unwrap_or_default();
+            let uris_json: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+            let parent_id: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let nesting_depth: i64 = r.get::<_, Option<i64>>(3)?.unwrap_or(0);
+            Ok((title, uris_json, parent_id, nesting_depth))
+        });
+        if let Ok((title, uris_json, parent_id, nesting_depth)) = row {
+            let workspaces = serde_json::from_str::<Vec<String>>(&uris_json)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|u| file_uri_to_local_path(&u))
+                .collect();
+            let clean_title = Some(title.trim().to_string()).filter(|s| !s.is_empty());
+            let is_subagent = nesting_depth > 0 || !parent_id.trim().is_empty();
+            out.insert(
+                cid.to_string(),
+                AntigravitySummaryMeta {
+                    title: clean_title,
+                    workspaces,
+                    is_subagent,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn discover_antigravity_transcripts_with_exclusions(
     brain_dirs: &[PathBuf],
     now: SystemTime,
     max_age: Duration,
-) -> Vec<ExternalAgentSession> {
-    let mut candidates: Vec<(String, PathBuf, SystemTime)> = Vec::new();
+    orca_worktrees: &[String],
+) -> (Vec<ExternalAgentSession>, HashSet<String>) {
+    let mut candidates: Vec<(String, PathBuf, PathBuf, SystemTime)> = Vec::new();
     for brain_dir in brain_dirs {
         let Ok(entries) = std::fs::read_dir(brain_dir) else {
             continue;
@@ -967,28 +1093,77 @@ pub fn discover_antigravity_transcripts_in(
                         .map(|age| age <= max_age)
                         .unwrap_or(true)
                     {
-                        candidates.push((conv_id.to_string(), transcript, mtime));
+                        candidates.push((conv_id.to_string(), brain_dir.clone(), transcript, mtime));
                     }
                 }
             }
         }
     }
 
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.2));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.3));
+    candidates.truncate(MAX_SESSIONS_PER_PROVIDER * 4);
+
+    // Batch-load `conversation_summaries.db` metadata per brain root for the recent candidates.
+    let mut ids_by_brain: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    for (cid, brain_dir, _, _) in &candidates {
+        ids_by_brain
+            .entry(brain_dir.clone())
+            .or_default()
+            .push(cid.clone());
+    }
+    let mut summary_meta: HashMap<(PathBuf, String), AntigravitySummaryMeta> = HashMap::new();
+    for (brain_dir, ids) in &ids_by_brain {
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        for (cid, meta) in load_antigravity_summary_metadata(brain_dir, &refs) {
+            summary_meta.insert((brain_dir.clone(), cid), meta);
+        }
+    }
+
     let mut seen_ids = HashSet::new();
+    let mut excluded_ids = HashSet::new();
     let mut out = Vec::new();
-    for (conv_id, path, mtime) in candidates {
+    for (conv_id, brain_dir, path, mtime) in candidates {
         if !seen_ids.insert(conv_id.clone()) {
             continue;
         }
-        if let Some(session) = parse_antigravity_transcript(&conv_id, &path, mtime, now) {
+        let meta = summary_meta.remove(&(brain_dir, conv_id.clone()));
+        if let Some(ref m) = meta {
+            if m.is_subagent
+                || m.workspaces
+                    .iter()
+                    .any(|w| is_session_covered_by_orca(Some(w.as_str()), orca_worktrees))
+            {
+                excluded_ids.insert(conv_id);
+                continue;
+            }
+        }
+        if let Some(mut session) = parse_antigravity_transcript(&conv_id, &path, mtime, now) {
+            if let Some(m) = meta {
+                if let Some(t) = m.title {
+                    session.title = truncate_chars(&format!("Antigravity · {t}"), MAX_TITLE_CHARS);
+                }
+                session.cwd = m.workspaces.into_iter().next();
+            }
+            if is_session_covered_by_orca(session.cwd.as_deref(), orca_worktrees) {
+                excluded_ids.insert(conv_id);
+                continue;
+            }
             out.push(session);
             if out.len() >= MAX_SESSIONS_PER_PROVIDER {
                 break;
             }
         }
     }
-    out
+    (out, excluded_ids)
+}
+
+pub fn discover_antigravity_transcripts_in(
+    brain_dirs: &[PathBuf],
+    now: SystemTime,
+    max_age: Duration,
+    orca_worktrees: &[String],
+) -> Vec<ExternalAgentSession> {
+    discover_antigravity_transcripts_with_exclusions(brain_dirs, now, max_age, orca_worktrees).0
 }
 
 /// Optional live enrichment via `ConversationService/ListConversations` when Bugle inherits
@@ -1092,7 +1267,7 @@ pub async fn list_external_agent_sessions(orca_worktrees: &[String]) -> Vec<Exte
     let agy_api_states = fetch_antigravity_api_states().await;
 
     let home_clone = home.clone();
-    let mut sessions = tokio::task::spawn_blocking(move || {
+    let (mut sessions, excluded_agy_ids) = tokio::task::spawn_blocking(move || {
         let mut all = Vec::new();
 
         // 1. Claude Code
@@ -1125,16 +1300,22 @@ pub async fn list_external_agent_sessions(orca_worktrees: &[String]) -> Vec<Exte
                 .join("brain"),
             home_clone.join(".gemini").join("antigravity").join("brain"),
         ];
-        all.extend(discover_antigravity_transcripts_in(&agy_dirs, now, max_age));
+        let (agy_sessions, excluded) = discover_antigravity_transcripts_with_exclusions(
+            &agy_dirs,
+            now,
+            max_age,
+            &orca_wts,
+        );
+        all.extend(agy_sessions);
 
-        all
+        (all, excluded)
     })
     .await
     .unwrap_or_default();
 
     // Merge authoritative ConversationService runState & titles when available.
     if !agy_api_states.is_empty() {
-        let mut seen_agy: HashSet<String> = HashSet::new();
+        let mut seen_agy: HashSet<String> = excluded_agy_ids;
         for s in &mut sessions {
             if s.kind == ExternalAgentKind::Antigravity {
                 if let Some(conv_id) = s.session_id.strip_prefix("antigravity:") {
@@ -1251,7 +1432,13 @@ mod tests {
 
     #[test]
     fn orca_dedup_skips_bot_dirs_and_live_worktrees_only() {
-        let live = vec!["/Users/dev/orca-workspaces/repo-feat".to_string()];
+        let live = vec![
+            "/Users/dev/orca-workspaces/repo-feat".to_string(),
+            "11111111-2222-3333-4444-555555555555::/Users/dev/orca/workspaces/acme/feature-a"
+                .to_string(),
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee::/Users/dev/mycode/acme-repo".to_string(),
+            "bare-token".to_string(),
+        ];
         assert!(is_session_covered_by_orca(
             Some("/Users/dev/.orca/bots/pr-shepherd"),
             &live
@@ -1260,12 +1447,34 @@ mod tests {
             Some("/Users/dev/orca-workspaces/repo-feat/crates/foo"),
             &live
         ));
+        // Orca `<repo-uuid>::` worktree IDs must match both `/orca/workspaces/...` and regular repos.
+        assert!(is_session_covered_by_orca(
+            Some("/Users/dev/orca/workspaces/acme/feature-a"),
+            &live
+        ));
+        assert!(is_session_covered_by_orca(
+            Some("/Users/dev/orca/workspaces/acme/feature-a/subdir"),
+            &live
+        ));
+        assert!(is_session_covered_by_orca(
+            Some("/Users/dev/mycode/acme-repo"),
+            &live
+        ));
+        assert!(is_session_covered_by_orca(
+            Some("/Users/dev/orca/workspaces/acme/bare-token"),
+            &live
+        ));
+        // Negative guards: inactive worktrees or unrelated repos are not hidden.
         assert!(!is_session_covered_by_orca(
             Some("/Users/dev/orca-workspaces/repo-feat-other"),
             &live
         ));
         assert!(!is_session_covered_by_orca(
             Some("/Users/dev/mycode/computer-hud"),
+            &live
+        ));
+        assert!(!is_session_covered_by_orca(
+            Some("/Users/dev/mycode/bare-token"),
             &live
         ));
     }
@@ -1425,5 +1634,94 @@ mod tests {
         assert!(parse_antigravity_transcript("conv-1", &file, stale_mtime, now).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_discovery_enriches_summary_db_and_filters_orca_and_subagents() {
+        let root = temp_test_dir("agy-discovery");
+        let brain = root.join("brain");
+        let now = SystemTime::now();
+
+        let write_conv = |id: &str, prompt: &str, reply: &str| {
+            let logs = brain.join(id).join(".system_generated").join("logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(
+                logs.join("transcript.jsonl"),
+                format!(
+                    "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>\\n{prompt}\\n</USER_REQUEST>\"}}\n\
+                     {{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"{reply}\"}}\n"
+                ),
+            )
+            .unwrap();
+        };
+
+        write_conv("conv-orca", "Review PR", "All checks green.");
+        write_conv("conv-subagent", "Audit diff", "ZERO ACTIONABLE BUGS FOUND");
+        write_conv("conv-standalone", "Fix parser", "Fixed the edge case.");
+
+        // Populate a synthetic `conversation_summaries.db` right next to `brain/`.
+        let db_path = root.join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '[]',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0
+            )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "conv-orca",
+                "Orca PR Review",
+                r#"["file:///Users/dev/orca/workspaces/acme/feature-1"]"#,
+                "",
+                0i64
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "conv-subagent",
+                "Subagent Audit",
+                r#"["file:///Users/dev/mycode/standalone%20app"]"#,
+                "conv-standalone",
+                1i64
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "conv-standalone",
+                "Parser Edge Case",
+                r#"["file:///Users/dev/mycode/standalone%20app"]"#,
+                "",
+                0i64
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let orca_wts = vec![
+            "11111111-2222-3333-4444-555555555555::/Users/dev/orca/workspaces/acme/feature-1"
+                .to_string(),
+        ];
+        let sessions =
+            discover_antigravity_transcripts_in(&[brain], now, Duration::from_secs(600), &orca_wts);
+
+        assert_eq!(sessions.len(), 1, "only standalone non-subagent should remain");
+        let s = &sessions[0];
+        assert_eq!(s.session_id, "antigravity:conv-standalone");
+        assert_eq!(s.title, "Antigravity · Parser Edge Case");
+        assert_eq!(s.cwd.as_deref(), Some("/Users/dev/mycode/standalone app"));
+        assert_eq!(s.workspace_name().as_deref(), Some("standalone app"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

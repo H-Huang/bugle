@@ -13,6 +13,7 @@ hud-sdk = { path = "../hud-sdk" }
 parking_lot = { workspace = true }
 perception = { path = "../perception" }
 reqwest = { workspace = true }
+rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 shared-types = { path = "../shared-types" }

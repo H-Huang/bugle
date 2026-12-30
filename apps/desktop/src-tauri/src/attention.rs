@@ -1084,16 +1084,20 @@ pub(crate) fn spawn_orca_agent_poller(state: AppState) {
 
             match adapters::list_orca_agents().await {
                 Ok(agents) => {
+                    let mut seen_wt = std::collections::HashSet::new();
                     let wt_paths: Vec<String> = agents
                         .iter()
                         .flat_map(|a| {
                             a.workspace
                                 .as_deref()
                                 .into_iter()
-                                .chain(std::iter::once(a.worktree_id.as_str()))
+                                .chain(std::iter::once(adapters::extract_orca_worktree_path(
+                                    &a.worktree_id,
+                                )))
                         })
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && !s.starts_with("folder:"))
+                        .filter(|s| seen_wt.insert(s.to_ascii_lowercase()))
                         .map(str::to_string)
                         .collect();
                     poller_state.thread_watches.set_orca_worktree_paths(wt_paths);
@@ -1245,10 +1249,14 @@ fn is_terminal_or_editor_host_app(app_name: &str) -> bool {
 
 /// Resolves the best visible desktop window `(app_name, pid, window_title_contains)` for a
 /// standalone Antigravity, Claude Code, or Codex session.
+///
+/// Returns `None` when neither a dedicated desktop app nor a matching terminal/editor window is
+/// currently visible (e.g. a CLI session hosted inside Orca or a headless background subagent),
+/// preventing unfocusable phantom queue items (`could not find a running window for '...'`).
 fn resolve_external_agent_focus_target(
     visible_windows: &[shared_types::VisibleWindowSummary],
     session: &adapters::ExternalAgentSession,
-) -> (String, Option<u32>, Option<String>) {
+) -> Option<(String, Option<u32>, Option<String>)> {
     let hint_lower = session.focus_app_hint.to_ascii_lowercase();
     let workspace = session.workspace_name();
     let ws_lower = workspace.as_deref().map(str::to_ascii_lowercase);
@@ -1260,7 +1268,7 @@ fn resolve_external_agent_focus_target(
         if app_lower == hint_lower || app_lower.contains(&hint_lower) {
             if let Some(ref ws) = ws_lower {
                 if win.window_title.to_ascii_lowercase().contains(ws) {
-                    return (win.app_name.clone(), win.pid, workspace);
+                    return Some((win.app_name.clone(), win.pid, workspace));
                 }
             }
             if dedicated_fallback.is_none() {
@@ -1276,17 +1284,14 @@ fn resolve_external_agent_focus_target(
             if is_terminal_or_editor_host_app(&win.app_name)
                 && win.window_title.to_ascii_lowercase().contains(ws)
             {
-                return (win.app_name.clone(), win.pid, workspace);
+                return Some((win.app_name.clone(), win.pid, workspace));
             }
         }
     }
 
-    // 3. Dedicated app window fallback (even without workspace title match).
-    if let Some((app, pid)) = dedicated_fallback {
-        return (app, pid, workspace);
-    }
-
-    // 4. Terminal/editor window mentioning the agent keyword (e.g. "claude", "codex", "agy").
+    // 3. Terminal/editor window explicitly mentioning the agent keyword (e.g. "claude", "codex",
+    //    "antigravity", "agy") — checked before generic dedicated fallback so CLI sessions aren't
+    //    misdirected to an unrelated desktop chat window.
     let agent_keywords: &[&str] = match session.kind {
         adapters::ExternalAgentKind::Antigravity => &["antigravity", "agy"],
         adapters::ExternalAgentKind::ClaudeCode => &["claude"],
@@ -1296,12 +1301,17 @@ fn resolve_external_agent_focus_target(
         if is_terminal_or_editor_host_app(&win.app_name) {
             let title_lower = win.window_title.to_ascii_lowercase();
             if agent_keywords.iter().any(|kw| title_lower.contains(kw)) {
-                return (win.app_name.clone(), win.pid, workspace);
+                return Some((win.app_name.clone(), win.pid, workspace));
             }
         }
     }
 
-    (session.focus_app_hint.clone(), None, workspace)
+    // 4. Dedicated app window fallback (even without workspace title match).
+    if let Some((app, pid)) = dedicated_fallback {
+        return Some((app, pid, workspace));
+    }
+
+    None
 }
 
 fn is_currently_focused_on_external_session(
@@ -1338,15 +1348,16 @@ fn is_currently_focused_on_external_session(
 fn build_external_agent_attention_request(
     session: &adapters::ExternalAgentSession,
     visible_windows: &[shared_types::VisibleWindowSummary],
-) -> PushAttentionItemRequest {
+) -> Option<PushAttentionItemRequest> {
+    let (app_name, pid, title_filter) =
+        resolve_external_agent_focus_target(visible_windows, session)?;
     let (priority, reason, preview) = session.classify_attention();
-    let (app_name, pid, title_filter) = resolve_external_agent_focus_target(visible_windows, session);
     let subtitle = session
         .workspace_name()
         .map(|ws| format!("{} · {ws}", session.kind.display_name()))
         .or_else(|| Some(session.kind.display_name().to_string()));
 
-    PushAttentionItemRequest {
+    Some(PushAttentionItemRequest {
         dedupe_key: Some(session.dedup_key()),
         source_id: Some(session.kind.source_id().to_string()),
         source_label: Some(session.kind.display_name().to_string()),
@@ -1366,7 +1377,7 @@ fn build_external_agent_attention_request(
             ..Default::default()
         }),
         ttl_secs: Some(3600),
-    }
+    })
 }
 
 fn prune_working_external_agent_items_in_queue(
@@ -1449,6 +1460,16 @@ pub(crate) fn spawn_external_agent_poller(state: AppState) {
                 next_phases.insert(session.session_id.clone(), next_phase);
 
                 if should_notify {
+                    let Some((resolved_app, resolved_pid, title_filter)) =
+                        resolve_external_agent_focus_target(&visible_windows, session)
+                    else {
+                        tracing::debug!(
+                            session_id = %session.session_id,
+                            app_hint = %session.focus_app_hint,
+                            "External agent has no matching visible desktop window; skipping unfocusable attention item"
+                        );
+                        continue;
+                    };
                     let (_prio, ext_reason, ext_preview) = session.classify_attention();
                     let display_src = session
                         .workspace_name()
@@ -1481,8 +1502,6 @@ pub(crate) fn spawn_external_agent_poller(state: AppState) {
                             rename_target,
                         );
 
-                    let (resolved_app, resolved_pid, title_filter) =
-                        resolve_external_agent_focus_target(&visible_windows, session);
                     if is_currently_focused_on_external_session(
                         &poller_state,
                         &resolved_app,
@@ -1496,7 +1515,11 @@ pub(crate) fn spawn_external_agent_poller(state: AppState) {
                         );
                         continue;
                     }
-                    let mut req = build_external_agent_attention_request(session, &visible_windows);
+                    let Some(mut req) =
+                        build_external_agent_attention_request(session, &visible_windows)
+                    else {
+                        continue;
+                    };
                     if !live_title.trim().is_empty() {
                         req.title = live_title;
                     }
@@ -3726,7 +3749,8 @@ mod tests {
             updated_at_secs: 1_700_000_000,
             focus_app_hint: "Claude".into(),
         };
-        let req = build_external_agent_attention_request(&claude_sess, &windows);
+        let req = build_external_agent_attention_request(&claude_sess, &windows)
+            .expect("should match visible Ghostty window");
         assert_eq!(req.source_id.as_deref(), Some("claude-code"));
         assert_eq!(req.priority, AttentionPriority::Blocked);
         assert_eq!(req.reason.as_deref(), Some("Asking a question"));
@@ -3751,13 +3775,53 @@ mod tests {
             updated_at_secs: 1_700_000_000,
             focus_app_hint: "Antigravity".into(),
         };
-        let agy_req = build_external_agent_attention_request(&agy_sess, &windows);
+        let agy_req = build_external_agent_attention_request(&agy_sess, &windows)
+            .expect("should match visible Antigravity window");
         assert_eq!(agy_req.priority, AttentionPriority::Ready);
         assert_eq!(
             agy_req.focus_target,
             AttentionFocusTarget::FocusWindow {
                 app_name: "Antigravity".into(),
                 pid: Some(202),
+                window_title_contains: Some("computer-hud".into()),
+            }
+        );
+
+        // When Antigravity is NOT running (e.g. user is in Orca + Slack), do NOT fabricate an
+        // unreachable FocusWindow("Antigravity") item that would fail on jump.
+        let orca_only_windows = vec![
+            shared_types::VisibleWindowSummary {
+                pid: Some(303),
+                app_name: "Orca".into(),
+                window_title: "Orca".into(),
+                bundle_id: None,
+            },
+            shared_types::VisibleWindowSummary {
+                pid: Some(304),
+                app_name: "Slack".into(),
+                window_title: "general - Acme - Slack".into(),
+                bundle_id: None,
+            },
+        ];
+        assert!(
+            build_external_agent_attention_request(&agy_sess, &orca_only_windows).is_none(),
+            "must skip external agent when no matching desktop or terminal window exists"
+        );
+
+        // Standalone Antigravity CLI running inside Terminal resolves to Terminal, not Antigravity.
+        let terminal_windows = vec![shared_types::VisibleWindowSummary {
+            pid: Some(404),
+            app_name: "Terminal".into(),
+            window_title: "computer-hud — -zsh".into(),
+            bundle_id: None,
+        }];
+        let agy_term_req = build_external_agent_attention_request(&agy_sess, &terminal_windows)
+            .expect("standalone Antigravity CLI in Terminal must resolve to Terminal");
+        assert_eq!(
+            agy_term_req.focus_target,
+            AttentionFocusTarget::FocusWindow {
+                app_name: "Terminal".into(),
+                pid: Some(404),
                 window_title_contains: Some("computer-hud".into()),
             }
         );

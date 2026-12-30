@@ -28,6 +28,7 @@ dependencies = [
  "parking_lot",
  "perception",
  "reqwest 0.12.28",
+ "rusqlite",
  "serde",
  "serde_json",
  "shared-types",
