@@ -2063,10 +2063,19 @@ h2 {
 }
 
 .stack-cell {
+  display: block;
+  text-decoration: none;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background: rgba(13, 18, 30, 0.78);
   padding: 15px 16px;
+  transition: border-color 160ms ease, background 160ms ease, transform 160ms ease;
+}
+
+a.stack-cell:hover {
+  border-color: rgba(56, 189, 248, 0.36);
+  background: rgba(18, 26, 44, 0.92);
+  transform: translateY(-2px);
 }
 
 .stack-cell .label {
@@ -2087,6 +2096,35 @@ h2 {
   font-size: 11.5px;
   color: var(--text-muted);
   margin-top: 2px;
+}
+
+.stack-strip-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-top: 12px;
+  padding: 0 2px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.stack-strip-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.stack-strip-links a {
+  color: #7dd3fc;
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.stack-strip-links a:hover {
+  color: #bae6fd;
+  text-decoration: underline;
 }
 
 /* CTA Banner */

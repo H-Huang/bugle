@@ -123,7 +123,7 @@
 
   const WORKFLOWS = {
     "ui-polish": {
-      latency: "136 ms · Metal",
+      latency: "On-Device · Live",
       targetBadge: "⌨ Orca · Claude Code",
       agentTitle: "Orca · Claude Code (checkout-ui)",
       browserUrl: "localhost:3000/checkout",
@@ -175,7 +175,7 @@
       },
     },
     "dashcam-fix": {
-      latency: "118 ms · Metal",
+      latency: "On-Device · Live",
       targetBadge: "🔌 Claude Code · MCP Bridge",
       agentTitle: "Claude Code · Local MCP (127.0.0.1:38421)",
       browserUrl: "app.local/dashboard/events",
@@ -241,7 +241,7 @@
       },
     },
     "switch-submit": {
-      latency: "129 ms · Metal",
+      latency: "On-Device · Live",
       targetBadge: "⌨ Orca Pane #2 · Background",
       agentTitle: "Orca Pane #2 · Background Agent",
       browserUrl: "github.com/H-Huang/bugle/pull/42",
@@ -404,7 +404,7 @@
     wfHudTranscript.textContent = "";
     wfHudCursor.style.display = "inline-block";
     wfRingFill.style.strokeDashoffset = String(WF_RING_CIRCUMFERENCE);
-    wfTurnLabel.textContent = "Silero VAD active · streaming on-device…";
+    wfTurnLabel.textContent = "Voice gate active · streaming on-device…";
     wfTurnChip.textContent = "Hands-Free";
     wfTurnChip.className = "wf-turn-chip";
 
@@ -617,7 +617,7 @@
     macos: {
       label: "Download for macOS",
       ext: ".dmg",
-      sub: "Apple Silicon (M1–M4) · Metal GPU built in · MIT",
+      sub: "Apple Silicon & Intel · 100% On-Device · MIT",
     },
     windows: {
       label: "Download for Windows",

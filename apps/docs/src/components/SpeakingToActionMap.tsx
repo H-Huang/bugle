@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowRight, ChevronRight, Cpu } from "lucide-react";
+import { ArrowRight, ChevronRight, Layers } from "lucide-react";
 import {
   PIPELINE_STAGES,
   ACTION_SURFACES,
@@ -180,7 +180,7 @@ export default function SpeakingToActionMap() {
             ))}
           </div>
           <span className="hud-schem-meta">
-            Filter by component · Click any block to inspect tech · Double-click to open
+            Filter by component · Click any block to inspect · Double-click to open
           </span>
         </div>
 
@@ -193,7 +193,7 @@ export default function SpeakingToActionMap() {
             aria-label="Bugle component architecture schematic"
           >
             <text x="20" y="22" className="hud-schem-zone">
-              PIPELINE · ON-DEVICE RUST &amp; LOCAL ML
+              PIPELINE · ON-DEVICE VOICE &amp; CONTEXT
             </text>
             <text x="682" y="13" className="hud-schem-zone">
               ACTION SURFACES
@@ -344,10 +344,10 @@ export default function SpeakingToActionMap() {
         <div className="hud-comp-techbar">
           <div className="hud-comp-techhead">
             <span className="hud-comp-techlabel">
-              <Cpu size={13} />
+              <Layers size={13} />
               <strong>{activeGroup.headline}</strong>
               <span className="hud-comp-techsep">·</span>
-              <span>Key technologies</span>
+              <span>Core capabilities</span>
             </span>
             {isFiltered && (
               <button
