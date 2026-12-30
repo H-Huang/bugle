@@ -92,8 +92,6 @@ When the user mentions a recent dictation miss, dropped word, noise-gate choke, 
 
 ## Voice & Auto-Submit Feature Glossary & Code Map
 
-> **Full Architecture & Tuning Reference:** See [VOICE_PIPELINE.md](VOICE_PIPELINE.md) for the end-to-end 7-stage pipeline diagram, all `settings.stt.*` degrees of freedom, opt-in modules, and hardcoded tuning constants.
-
 > **Product Naming Rule:** Keep user-facing feature names **versionless** (e.g., **Smart Turn**, not "Smart Turn v3") so features can iterate cleanly without renaming UI or docs. Keep explicit version strings strictly for underlying model filenames, download URLs, and third-party license notices.
 
 Use these canonical names when referencing or modifying hands-free submission features:
