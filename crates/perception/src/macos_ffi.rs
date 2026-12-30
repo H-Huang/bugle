@@ -291,10 +291,19 @@ pub fn request_microphone() {
 }
 
 #[cfg(target_os = "macos")]
+static VISION_OCR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "macos")]
 pub fn vision_ocr(image_bytes: &[u8]) -> Option<String> {
     if image_bytes.is_empty() {
         return None;
     }
+    // Serialize Apple Vision OCR passes across background Dashcam, speculative prewarm,
+    // and foreground Ask threads so concurrent `VNRecognizeTextRequest` calls never
+    // saturate the Neural Engine/GPU and stall each other for 10+ seconds.
+    let _ocr_guard = VISION_OCR_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     unsafe {
         let ptr = hud_vision_ocr_image_bytes(image_bytes.as_ptr(), image_bytes.len());
         if ptr.is_null() {
@@ -1104,6 +1113,9 @@ pub fn vision_ocr_boxes(image_bytes: &[u8]) -> Option<String> {
     if image_bytes.is_empty() {
         return None;
     }
+    let _ocr_guard = VISION_OCR_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     unsafe {
         let ptr = hud_vision_ocr_boxes_image_bytes(image_bytes.as_ptr(), image_bytes.len());
         if ptr.is_null() {

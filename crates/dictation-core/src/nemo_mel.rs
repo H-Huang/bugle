@@ -371,6 +371,86 @@ pub fn extract_nemo_128_mel_features(pcm_16k: &[f32]) -> (Vec<f32>, usize, usize
     (features, n_frames, valid_frames)
 }
 
+/// Cache-blocked transpose of a `[hidden_dim, enc_time_dim]` row-major encoder output tensor
+/// into `[encoded_len, hidden_dim]` contiguous per-frame slices inside `dst` (reusing `dst`'s
+/// allocation across streaming passes).
+///
+/// Lives in `dictation-core` so dev/test builds compile it at `opt-level = 2`.
+pub fn transpose_encoder_frames_into(
+    enc_data: &[f32],
+    hidden_dim: usize,
+    enc_time_dim: usize,
+    encoded_len: usize,
+    dst: &mut Vec<f32>,
+) {
+    let total = encoded_len.saturating_mul(hidden_dim);
+    dst.resize(total, 0.0);
+    if total == 0 || enc_time_dim == 0 || encoded_len > enc_time_dim {
+        return;
+    }
+    if enc_data.len() < hidden_dim.saturating_mul(enc_time_dim) {
+        return;
+    }
+    const TILE: usize = 16;
+    let mut h0 = 0usize;
+    while h0 < hidden_dim {
+        let h_end = (h0 + TILE).min(hidden_dim);
+        let mut t0 = 0usize;
+        while t0 < encoded_len {
+            let t_end = (t0 + TILE).min(encoded_len);
+            for h in h0..h_end {
+                let src_row = &enc_data[h * enc_time_dim + t0..h * enc_time_dim + t_end];
+                for (dt, &val) in src_row.iter().enumerate() {
+                    dst[(t0 + dt) * hidden_dim + h] = val;
+                }
+            }
+            t0 = t_end;
+        }
+        h0 = h_end;
+    }
+}
+
+/// Returns `(best_index, best_value)` for a slice of logits (compiled at `opt-level = 2` in dev).
+#[inline]
+pub fn argmax_f32(logits: &[f32]) -> (usize, f32) {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v {
+            best_i = i;
+            best_v = v;
+        }
+    }
+    (best_i, best_v)
+}
+
+/// Computes `softmax(z')[target_idx]` where `z'[target_idx] = logits[target_idx] + target_boost`
+/// and `z'[i] = logits[i]` for `i != target_idx` (compiled at `opt-level = 2` in dev).
+pub fn softmax_prob_at_with_boost(logits: &[f32], target_idx: usize, target_boost: f32) -> f32 {
+    if logits.is_empty() || target_idx >= logits.len() {
+        return 0.0;
+    }
+    let target_v = logits[target_idx] + target_boost;
+    let mut max_v = target_v;
+    for (i, &v) in logits.iter().enumerate() {
+        if i != target_idx && v > max_v {
+            max_v = v;
+        }
+    }
+    if !max_v.is_finite() {
+        return 0.0;
+    }
+    let mut sum_exp = 0.0f64;
+    for (i, &v) in logits.iter().enumerate() {
+        let eff = if i == target_idx { target_v } else { v };
+        sum_exp += ((eff - max_v) as f64).exp();
+    }
+    if sum_exp <= 0.0 {
+        return 0.0;
+    }
+    (((target_v - max_v) as f64).exp() / sum_exp) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +549,43 @@ mod tests {
         assert_eq!(vf, 1);
         assert_eq!(nf, 2);
         assert!(feats.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn transpose_argmax_and_softmax_kernels_match_reference_math() {
+        // Test non-tile-aligned dimensions (37 x 21, taking encoded_len=19) to cover edge tiles.
+        let hidden_dim = 37usize;
+        let enc_time_dim = 21usize;
+        let encoded_len = 19usize;
+        let mut src = vec![0.0f32; hidden_dim * enc_time_dim];
+        for h in 0..hidden_dim {
+            for t in 0..enc_time_dim {
+                src[h * enc_time_dim + t] = (h as f32) * 100.0 + (t as f32);
+            }
+        }
+        let mut dst = Vec::new();
+        transpose_encoder_frames_into(&src, hidden_dim, enc_time_dim, encoded_len, &mut dst);
+        assert_eq!(dst.len(), encoded_len * hidden_dim);
+        for t in 0..encoded_len {
+            for h in 0..hidden_dim {
+                assert_eq!(dst[t * hidden_dim + h], (h as f32) * 100.0 + (t as f32));
+            }
+        }
+
+        // Argmax handles negative, positive, and empty slices.
+        assert_eq!(argmax_f32(&[-4.0, -1.5, -9.0]), (1, -1.5));
+        assert_eq!(argmax_f32(&[]), (0, f32::NEG_INFINITY));
+
+        // Softmax with and without boost sums to ~1 and shifts posterior monotonically.
+        let logits = [1.0f32, 2.0, 0.5];
+        let p_sum: f32 = (0..logits.len())
+            .map(|i| softmax_prob_at_with_boost(&logits, i, 0.0))
+            .sum();
+        assert!((p_sum - 1.0).abs() < 1e-5);
+        let p0_base = softmax_prob_at_with_boost(&logits, 0, 0.0);
+        let p0_boost = softmax_prob_at_with_boost(&logits, 0, 3.0);
+        assert!(p0_boost > p0_base && p0_boost > 0.8);
+        assert_eq!(softmax_prob_at_with_boost(&[], 0, 0.0), 0.0);
+        assert_eq!(softmax_prob_at_with_boost(&logits, 9, 0.0), 0.0);
     }
 }

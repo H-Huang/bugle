@@ -235,6 +235,7 @@ fn ensure_session_loaded(path: &Path) -> bool {
         .map(|n| (n.get() / 2).clamp(2, 6))
         .unwrap_or(4);
 
+    let _qos = crate::qos::InteractiveQosGuard::enter();
     let session_res: Result<(Session, RunOptions), String> = (|| {
         let mut b = builder
             .with_optimization_level(GraphOptimizationLevel::Level3)
@@ -249,7 +250,7 @@ fn ensure_session_loaded(path: &Path) -> bool {
             .map_err(|e| e.to_string())?
             .with_execution_providers([CPU::default().with_arena_allocator(true).build()])
             .map_err(|e| e.to_string())?
-            .with_intra_op_spinning(true)
+            .with_intra_op_spinning(false)
             .map_err(|e| e.to_string())?
             .with_inter_op_spinning(false)
             .map_err(|e| e.to_string())?

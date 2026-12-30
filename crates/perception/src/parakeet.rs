@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use dictation_core::{
-    extract_nemo_128_mel_features, BpeTokenizer, ContextBiasConfig, ContextBiasTrie, NEMO_FRAME_MS,
-    NEMO_N_MELS,
+    argmax_f32, extract_nemo_128_mel_features, softmax_prob_at_with_boost,
+    transpose_encoder_frames_into, BpeTokenizer, ContextBiasConfig, ContextBiasTrie,
+    NEMO_FRAME_MS, NEMO_N_MELS,
 };
 use futures_util::StreamExt;
 use ort::environment::Environment;
@@ -190,9 +191,31 @@ struct CachedParakeetEngine {
     last_used_ms: AtomicU64,
 }
 
+/// Minimum peak encoder frame count (~10s @ 10 ms/frame) before a post-rollover / new-utterance
+/// drop triggers CPU arena shrinkage. Keeps hot growing streaming passes reusing warm slabs.
+const ARENA_SHRINK_PEAK_THRESHOLD_FRAMES: usize = 1_000;
+/// Single-pass frame count (~16s @ 10 ms/frame) at or above which transient large slabs are
+/// shrunk immediately after the pass (e.g. long one-shot or full-window final passes).
+const ARENA_SHRINK_LARGE_PASS_FRAMES: usize = 1_600;
+
+/// Decides whether the encoder should run with `memory.enable_memory_arena_shrinkage = "cpu:0"`.
+///
+/// Shrinking on *every* 250 ms streaming pass forces ORT to tear down and re-fault tens of MB of
+/// FastConformer activation slabs 4×/sec mid-utterance. Instead, reuse warm arena slabs across
+/// growing streaming passes and shrink only after a rollover/new-utterance drop from a >=10s peak
+/// or after a >=16s large pass.
+fn should_shrink_parakeet_arena(n_frames: usize, peak_encoder_frames: usize) -> bool {
+    n_frames >= ARENA_SHRINK_LARGE_PASS_FRAMES
+        || (peak_encoder_frames >= ARENA_SHRINK_PEAK_THRESHOLD_FRAMES
+            && n_frames.saturating_mul(2) <= peak_encoder_frames)
+}
+
 struct ParakeetSessions {
     encoder: Session,
-    encoder_run_options: RunOptions,
+    encoder_run_options_hot: RunOptions,
+    encoder_run_options_shrink: RunOptions,
+    peak_encoder_frames: usize,
+    encoder_frames_buf: Vec<f32>,
     decoder_joint: Session,
     vocab: ParakeetVocab,
     tokenizer: BpeTokenizer,
@@ -317,7 +340,7 @@ fn build_parakeet_decoder_session(
         .map_err(|e| anyhow!("failed configuring decoder memory pattern: {e}"))?
         .with_execution_providers([CPU::default().with_arena_allocator(true).build()])
         .map_err(|e| anyhow!("failed configuring decoder CPU EP: {e}"))?
-        .with_intra_op_spinning(true)
+        .with_intra_op_spinning(false)
         .map_err(|e| anyhow!("failed configuring decoder intra-op spinning: {e}"))?
         .with_inter_op_spinning(false)
         .map_err(|e| anyhow!("failed configuring decoder inter-op spinning: {e}"))?
@@ -619,6 +642,11 @@ fn load_or_get_parakeet_engine() -> Result<Arc<CachedParakeetEngine>> {
         }
     }
 
+    // Elevate to USER_INTERACTIVE *before* building ORT sessions so the intra-op worker
+    // threadpool inherits P-core interactive QoS on macOS instead of `QOS_CLASS_DEFAULT`
+    // (which gets demoted to E-cores behind background `rustc`/Cargo builds).
+    let _qos = crate::qos::InteractiveQosGuard::enter();
+
     let t0 = Instant::now();
     let encoder_path = dir.join("encoder-model.int8.onnx");
     let stock_decoder_path = dir.join("decoder_joint-model.int8.onnx");
@@ -654,7 +682,7 @@ fn load_or_get_parakeet_engine() -> Result<Arc<CachedParakeetEngine>> {
         .map_err(|e| anyhow!("failed disabling encoder memory pattern: {e}"))?
         .with_execution_providers([CPU::default().with_arena_allocator(true).build()])
         .map_err(|e| anyhow!("failed configuring encoder CPU EP: {e}"))?
-        .with_intra_op_spinning(true)
+        .with_intra_op_spinning(false)
         .map_err(|e| anyhow!("failed configuring encoder intra-op spinning: {e}"))?
         .with_inter_op_spinning(false)
         .map_err(|e| anyhow!("failed configuring encoder inter-op spinning: {e}"))?
@@ -665,9 +693,11 @@ fn load_or_get_parakeet_engine() -> Result<Arc<CachedParakeetEngine>> {
         .commit_from_file(&encoder_path)
         .map_err(|e| anyhow!("failed loading Parakeet encoder {}: {e}", encoder_path.display()))?;
 
-    let mut encoder_run_options = RunOptions::new()
-        .map_err(|e| anyhow!("failed creating Parakeet encoder RunOptions: {e}"))?;
-    encoder_run_options
+    let encoder_run_options_hot = RunOptions::new()
+        .map_err(|e| anyhow!("failed creating Parakeet encoder hot RunOptions: {e}"))?;
+    let mut encoder_run_options_shrink = RunOptions::new()
+        .map_err(|e| anyhow!("failed creating Parakeet encoder shrink RunOptions: {e}"))?;
+    encoder_run_options_shrink
         .set("memory.enable_memory_arena_shrinkage", "cpu:0")
         .map_err(|e| anyhow!("failed enabling Parakeet CPU arena shrinkage: {e}"))?;
 
@@ -700,7 +730,10 @@ fn load_or_get_parakeet_engine() -> Result<Arc<CachedParakeetEngine>> {
         _env: env,
         state: Mutex::new(ParakeetSessions {
             encoder,
-            encoder_run_options,
+            encoder_run_options_hot,
+            encoder_run_options_shrink,
+            peak_encoder_frames: 0,
+            encoder_frames_buf: Vec::new(),
             decoder_joint,
             vocab,
             tokenizer,
@@ -744,37 +777,6 @@ struct EmittedToken {
 
 fn softmax_prob_at(logits: &[f32], target_idx: usize) -> f32 {
     softmax_prob_at_with_boost(logits, target_idx, 0.0)
-}
-
-/// Computes `softmax(z')[target_idx]` where `z'[target_idx] = logits[target_idx] + target_boost`
-/// and `z'[i] = logits[i]` for `i != target_idx`. Under shallow-fusion hotword biasing this gives
-/// the true fused posterior probability so downstream confidence gates (`smart_polish`, Always-On
-/// Voice Type noise guard) do not misclassify cleanly biased technical terms as low-confidence
-/// ambient noise.
-fn softmax_prob_at_with_boost(logits: &[f32], target_idx: usize, target_boost: f32) -> f32 {
-    if logits.is_empty() || target_idx >= logits.len() {
-        return 0.0;
-    }
-    let target_v = logits[target_idx] + target_boost;
-    let max_v = logits
-        .iter()
-        .enumerate()
-        .fold(f32::NEG_INFINITY, |acc, (i, &v)| {
-            let eff = if i == target_idx { target_v } else { v };
-            acc.max(eff)
-        });
-    if !max_v.is_finite() {
-        return 0.0;
-    }
-    let mut sum_exp = 0.0f64;
-    for (i, &v) in logits.iter().enumerate() {
-        let eff = if i == target_idx { target_v } else { v };
-        sum_exp += ((eff - max_v) as f64).exp();
-    }
-    if sum_exp <= 0.0 {
-        return 0.0;
-    }
-    (((target_v - max_v) as f64).exp() / sum_exp) as f32
 }
 
 fn build_text_and_segments(
@@ -896,6 +898,14 @@ fn run_parakeet_inference_inner(
         .map_err(|e| anyhow!("failed building Parakeet length tensor: {e}"))?;
 
     let sessions_ref = &mut *sessions;
+    let shrink_arena = should_shrink_parakeet_arena(n_frames, sessions_ref.peak_encoder_frames);
+    let enc_run_opts = if shrink_arena {
+        sessions_ref.peak_encoder_frames = n_frames;
+        &sessions_ref.encoder_run_options_shrink
+    } else {
+        sessions_ref.peak_encoder_frames = sessions_ref.peak_encoder_frames.max(n_frames);
+        &sessions_ref.encoder_run_options_hot
+    };
     let enc_outputs = sessions_ref
         .encoder
         .run_with_options(
@@ -903,7 +913,7 @@ fn run_parakeet_inference_inner(
                 "audio_signal" => audio_tensor,
                 "length" => len_tensor,
             ],
-            &sessions_ref.encoder_run_options,
+            enc_run_opts,
         )
         .map_err(|e| anyhow!("Parakeet encoder inference failed: {e}"))?;
 
@@ -921,14 +931,14 @@ fn run_parakeet_inference_inner(
     let enc_time_dim = enc_shape[2] as usize;
     let encoded_len = (enc_len_data.first().copied().unwrap_or(0).max(0) as usize).min(enc_time_dim);
 
-    // Transpose encoder output [1, hidden_dim, enc_time_dim] -> per-frame contiguous slices [encoded_len][hidden_dim].
-    let mut frames = vec![0.0f32; encoded_len * hidden_dim];
-    for h in 0..hidden_dim {
-        let row_offset = h * enc_time_dim;
-        for t in 0..encoded_len {
-            frames[t * hidden_dim + h] = enc_data[row_offset + t];
-        }
-    }
+    // Cache-blocked `-O2` transpose into a reused buffer (zero heap reallocations across passes).
+    transpose_encoder_frames_into(
+        enc_data,
+        hidden_dim,
+        enc_time_dim,
+        encoded_len,
+        &mut sessions_ref.encoder_frames_buf,
+    );
     drop(enc_outputs);
 
     // Resolve cached shallow-fusion context-bias trie (0 ms on cache hit or empty hotwords).
@@ -984,7 +994,8 @@ fn run_parakeet_inference_inner(
             });
         }
 
-        let frame_slice = &frames[t * hidden_dim..(t + 1) * hidden_dim];
+        let frame_slice =
+            &sessions_ref.encoder_frames_buf[t * hidden_dim..(t + 1) * hidden_dim];
         let enc_frame_tensor =
             TensorRef::from_array_view(([1usize, hidden_dim, 1usize], frame_slice))
                 .map_err(|e| anyhow!("failed building decoder encoder_outputs tensor: {e}"))?;
@@ -1030,16 +1041,7 @@ fn run_parakeet_inference_inner(
         let token_logits = &out_logits[..vocab_size];
         let duration_logits = &out_logits[vocab_size..];
 
-        let (raw_token_idx, raw_token_logit) = token_logits
-            .iter()
-            .enumerate()
-            .fold((0usize, f32::NEG_INFINITY), |(best_i, best_v), (i, &v)| {
-                if v > best_v {
-                    (i, v)
-                } else {
-                    (best_i, best_v)
-                }
-            });
+        let (raw_token_idx, raw_token_logit) = argmax_f32(token_logits);
 
         let (token_idx, applied_boost) = if let Some(ref trie) = bias_trie {
             let prev_state = bias_state;
@@ -1059,17 +1061,7 @@ fn run_parakeet_inference_inner(
         let step = if duration_logits.is_empty() {
             0usize
         } else {
-            duration_logits
-                .iter()
-                .enumerate()
-                .fold((0usize, f32::NEG_INFINITY), |(best_i, best_v), (i, &v)| {
-                    if v > best_v {
-                        (i, v)
-                    } else {
-                        (best_i, best_v)
-                    }
-                })
-                .0
+            argmax_f32(duration_logits).0
         };
 
         if token_idx != blank_idx {
@@ -1389,5 +1381,24 @@ mod tests {
         assert_eq!(fp_reverted, fp_stock);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parakeet_arena_shrinkage_reuses_warm_slabs_during_streaming_and_shrinks_after_rollover() {
+        // Growing live streaming passes (2s -> 6s -> 12s -> 15s) keep arena warm (no shrink).
+        assert!(!should_shrink_parakeet_arena(200, 0));
+        assert!(!should_shrink_parakeet_arena(600, 200));
+        assert!(!should_shrink_parakeet_arena(1_200, 600));
+        assert!(!should_shrink_parakeet_arena(1_500, 1_200));
+        // Slight shrink from a moderate peak stays warm.
+        assert!(!should_shrink_parakeet_arena(800, 1_200));
+        // Rollover / new utterance drop (<= half of >=10s peak) triggers arena shrink.
+        assert!(should_shrink_parakeet_arena(400, 1_200));
+        assert!(should_shrink_parakeet_arena(500, 1_000));
+        // Short utterance after short peak does not churn arena.
+        assert!(!should_shrink_parakeet_arena(200, 700));
+        // Huge >=16s one-shot pass always shrinks immediately afterward.
+        assert!(should_shrink_parakeet_arena(1_600, 1_200));
+        assert!(should_shrink_parakeet_arena(2_400, 0));
     }
 }

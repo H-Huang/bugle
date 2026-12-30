@@ -39,7 +39,8 @@ pub use hallucination::{
     strip_trailing_hallucinated_outro, text_compression_ratio, SttNoiseProfile,
 };
 pub use nemo_mel::{
-    extract_nemo_128_mel_features, NEMO_FRAME_MS, NEMO_HOP_LENGTH, NEMO_N_MELS,
+    argmax_f32, extract_nemo_128_mel_features, softmax_prob_at_with_boost,
+    transpose_encoder_frames_into, NEMO_FRAME_MS, NEMO_HOP_LENGTH, NEMO_N_MELS,
     NEMO_SUBSAMPLING_FACTOR,
 };
 pub use session::{

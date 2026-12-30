@@ -13,6 +13,10 @@
   - Prefer simplifying, unifying, or generalizing existing logic (e.g., frequency-based diffs, voiced-stop phonetic folding, state-machine hysteresis, or timestamp/signal-driven invariants) over layering another boolean flag, magic threshold, or fallback branch on top.
   - When a module already has overlapping heuristics for the same concern, consolidate or replace them rather than adding a new special case alongside them.
 - **Test the general invariant, not just the reported string:** Every regression test should exercise both the triggering scenario and neighboring cases (including negative/guard cases so the fix cannot over-fire on normal speech).
+- **Prototype and A/B-benchmark before implementing large or trade-off-heavy changes:** Before landing non-trivial algorithmic, streaming-pipeline, model/runtime, or tuning changes (e.g., rollover windows, pass pacing, VAD/DSP thresholds, execution providers, or caching layers), run a disposable A/B prototype against real local recordings/traces (`dev-recorder/clips/`, `flags/`, `dictation-traces.jsonl`) and measure **both** sides of the trade-off against the current baseline:
+  - **Latency & resource cost:** p50/p95 decode and end-to-end word-update latency, total CPU/GPU time, and memory footprint.
+  - **Quality & accuracy:** streaming/final WER against full-clip reference, dropped/duplicated words, backspace churn, and rollover/fallback counts.
+  - Ship only when the measurements show a clear net win worth the added complexity; otherwise delete the scratch prototype cleanly and report the findings.
 
 ## Fast Test & Lint Loop (Always Prefer These Over Raw `cargo test` / `RUSTFLAGS`)
 
