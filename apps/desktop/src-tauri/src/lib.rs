@@ -308,6 +308,11 @@ impl AppState {
         self.voice_stopping_gen.load(Ordering::SeqCst) == session_gen
     }
 
+    pub(crate) fn is_current_voice_session_stopping(&self) -> bool {
+        let cur_gen = self.voice_session_gen.load(Ordering::SeqCst);
+        self.voice_stopping_gen.load(Ordering::SeqCst) == cur_gen
+    }
+
     pub(crate) fn is_any_system_audio_session_active(&self) -> bool {
         self.call_mode_active.load(Ordering::Relaxed)
             || self.dashcam_sys_audio_active.load(Ordering::Relaxed)

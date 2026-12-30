@@ -7935,7 +7935,7 @@ pub(crate) fn cancel_anchor_pill_dictation(state: &AppState, stop_audio: bool) {
 /// Pill so subsequent speech streams straight into the pill without polluting the main HUD.
 pub(crate) fn maybe_handoff_active_recording_to_anchor_pill(state: &AppState) {
     if !state.audio.is_recording()
-        || state.is_voice_stopping()
+        || state.is_current_voice_session_stopping()
         || state.ptt_start_in_flight.load(Ordering::SeqCst)
         || state.anchor_pill_dictation.lock().is_some()
         || state.voice_flag.lock().is_some()
@@ -8142,12 +8142,28 @@ impl Drop for AtomicBoolResetGuard {
     }
 }
 
-struct VoiceStoppingGuard(Arc<AtomicU64>);
+pub(crate) struct VoiceStoppingGuard {
+    stopping_gen: Arc<AtomicU64>,
+    expected_gen: u64,
+}
+
+impl VoiceStoppingGuard {
+    pub(crate) fn new(stopping_gen: Arc<AtomicU64>, expected_gen: u64) -> Self {
+        Self {
+            stopping_gen,
+            expected_gen,
+        }
+    }
+}
 
 impl Drop for VoiceStoppingGuard {
     fn drop(&mut self) {
-        self.0
-            .store(crate::VOICE_STOPPING_GEN_IDLE, Ordering::SeqCst);
+        let _ = self.stopping_gen.compare_exchange(
+            self.expected_gen,
+            crate::VOICE_STOPPING_GEN_IDLE,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
     }
 }
 
@@ -8162,19 +8178,23 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
         return;
     }
     let session_gen = state.voice_session_gen.load(Ordering::SeqCst);
+    // Deduplicate stops for the same generation (and reject stale older generations), while
+    // allowing a newer rapid follow-up generation `N+1` to stop cleanly even if an older
+    // generation `N` is still draining its background task handles.
     if state
         .voice_stopping_gen
-        .compare_exchange(
-            crate::VOICE_STOPPING_GEN_IDLE,
-            session_gen,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        )
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            if cur == session_gen || (cur != crate::VOICE_STOPPING_GEN_IDLE && cur > session_gen) {
+                None
+            } else {
+                Some(session_gen)
+            }
+        })
         .is_err()
     {
         return;
     }
-    let stopping_guard = VoiceStoppingGuard(state.voice_stopping_gen.clone());
+    let stopping_guard = VoiceStoppingGuard::new(state.voice_stopping_gen.clone(), session_gen);
     let stop_triggered_at = std::time::Instant::now();
     // Take active voice session slots and signal their abort flags synchronously *before* spawning
     // so concurrent self-handoffs (e.g. wake-word hot-pivot or `DisarmAskSendHotkeyGuard::drop`)

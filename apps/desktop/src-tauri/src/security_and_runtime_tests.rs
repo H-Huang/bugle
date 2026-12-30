@@ -858,8 +858,16 @@ async fn wake_word_hot_pivot_atomic_handoff_respects_voice_stopping_and_cleans_u
     state.dismiss_card(&live_card_1.id);
 
     // 1b. Rapid follow-up generation (`N + 1 = 6`) while generation `5` is still draining:
-    //     both non-handoff Ask listener and hot-pivot MUST succeed without being poisoned by gen 5.
+    //     both non-handoff Ask listener and hot-pivot MUST succeed without being poisoned by gen 5,
+    //     stopping gen 6 while gen 5 is still draining must succeed, and gen 5's guard dropping
+    //     afterwards must NOT clobber gen 6's stopping state.
+    let gen5_stopping_guard =
+        crate::dictation::VoiceStoppingGuard::new(state.voice_stopping_gen.clone(), 5);
     state.voice_session_gen.store(6, Ordering::SeqCst);
+    assert!(
+        !state.is_current_voice_session_stopping(),
+        "gen 5 draining must not mark active gen 6 as stopping"
+    );
     assert!(
         crate::dictation::maybe_start_ask_keyword_listener(&state, 6, Some(fake_win.clone())),
         "rapid follow-up session N+1 must not be blocked by gen N draining its stop handle"
@@ -895,7 +903,40 @@ async fn wake_word_hot_pivot_atomic_handoff_respects_voice_stopping_and_cleans_u
             "hot-pivot for gen N+1 must succeed even while gen N stop is still draining"
         );
     }
-    crate::dictation::abort_ask_keyword_listener(&state);
+    let gen6_ask_card_id = state
+        .ask_keyword_listener
+        .lock()
+        .as_ref()
+        .expect("gen 6 ask_keyword_listener must be installed")
+        .card_id
+        .clone();
+    // Stopping gen 6 while gen 5 is still draining (`voice_stopping_gen == 5`) must succeed
+    // synchronously and dismiss gen 6's Ask HUD card.
+    crate::dictation::spawn_stop_voice_and_route(state.clone());
+    assert!(
+        state.ask_keyword_listener.lock().is_none(),
+        "stopping gen N+1 while gen N drains must synchronously claim gen N+1's slot"
+    );
+    for _ in 0..40 {
+        if !state.cards.read().iter().any(|c| c.id == gen6_ask_card_id)
+            && !state.is_voice_stopping()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(
+        !state.cards.read().iter().any(|c| c.id == gen6_ask_card_id),
+        "gen 6 stop while gen 5 drained must dismiss gen 6's Ask HUD card"
+    );
+    // Deterministically verify that dropping an older gen's VoiceStoppingGuard never clears
+    // a newer gen's active stopping state.
+    state.voice_stopping_gen.store(6, Ordering::SeqCst);
+    drop(gen5_stopping_guard);
+    assert!(
+        state.is_voice_stopping_for_gen(6),
+        "dropping older gen 5 VoiceStoppingGuard must not clear newer gen 6 stopping state"
+    );
     state
         .voice_stopping_gen
         .store(crate::VOICE_STOPPING_GEN_IDLE, Ordering::SeqCst);
