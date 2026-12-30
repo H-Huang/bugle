@@ -531,6 +531,8 @@ export default function VoiceDatasetInspectorApp({
 
   const handleDeleteClip = useCallback(
     async (clip: VoiceInspectorClip) => {
+      playReqIdRef.current += 1;
+      setLoadingAudioKey(null);
       playback.stop();
       setSaving(true);
       setError(null);

@@ -389,5 +389,24 @@ describe("settingsAssistant", () => {
     expect(reverted.privacy.pauseOnIncognito).toBe(false);
     expect(reverted.privacy.blockedApps).toContain("Keychain Access");
     expect(reverted.enableOcr).toBe(false);
+
+    // Undoing a case-insensitive stringList removal restores original capitalization from prevSettings.
+    const vocabPrev = makeSettings({
+      stt: {
+        ...makeSettings().stt,
+        customVocabulary: ["GraphQL", "macOS"],
+      },
+    });
+    const removed = validateAndApplySettingsPatch(vocabPrev, [
+      { capabilityId: "voice-dictionary-words", op: "remove", value: "graphql" },
+    ]);
+    expect(removed.nextSettings.stt.customVocabulary).toEqual(["macOS"]);
+    const restoredVocab = revertSettingsPatch(
+      removed.nextSettings,
+      vocabPrev,
+      removed.diffs
+    );
+    expect(restoredVocab.stt.customVocabulary).toContain("GraphQL");
+    expect(restoredVocab.stt.customVocabulary).not.toContain("graphql");
   });
 });

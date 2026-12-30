@@ -2122,7 +2122,18 @@ export function revertSettingsPatch(
       diff.value.trim()
     ) {
       const inverseOp = diff.op === "add" ? "remove" : "add";
-      working = cap.applyListChange(working, inverseOp, diff.value.trim());
+      const trimmed = diff.value.trim();
+      let restoreItem = trimmed;
+      if (inverseOp === "add") {
+        const prevList = (cap.getValue(prevSettings) as string[] | null) ?? [];
+        const original = prevList.find(
+          (x) => x.trim().toLowerCase() === trimmed.toLowerCase()
+        );
+        if (original) {
+          restoreItem = original;
+        }
+      }
+      working = cap.applyListChange(working, inverseOp, restoreItem);
     }
   }
   return working;

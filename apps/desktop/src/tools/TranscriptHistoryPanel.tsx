@@ -161,6 +161,7 @@ export function TranscriptHistoryPanel({
 
   const sessionsReqIdRef = useRef(0);
   const detailReqIdRef = useRef(0);
+  const loadedDetailIdRef = useRef<string | null>(null);
 
   const fetchSessions = useCallback(
     async (search: string) => {
@@ -195,6 +196,11 @@ export function TranscriptHistoryPanel({
   }, [debouncedQuery, sessionVersion, fetchSessions]);
 
   const loadDetail = useCallback((sessionId: string) => {
+    if (loadedDetailIdRef.current !== sessionId) {
+      loadedDetailIdRef.current = null;
+      setDetail(null);
+      setLoadingDetail(true);
+    }
     setSelectedId(sessionId);
     setEditingTitle(false);
     setConfirmDeleteId(null);
@@ -206,28 +212,37 @@ export function TranscriptHistoryPanel({
   useEffect(() => {
     if (!selectedId) {
       detailReqIdRef.current += 1;
+      loadedDetailIdRef.current = null;
       setLoadingDetail(false);
       return;
     }
     const reqId = ++detailReqIdRef.current;
     let cancelled = false;
-    setLoadingDetail(true);
-    setErrorMsg(null);
+    const isInitialLoadForSelection = loadedDetailIdRef.current !== selectedId;
+    if (isInitialLoadForSelection) {
+      setLoadingDetail(true);
+      setErrorMsg(null);
+    }
     api
       .getTranscriptSession(selectedId)
       .then((res) => {
         if (cancelled || detailReqIdRef.current !== reqId) return;
         if (res) {
+          loadedDetailIdRef.current = selectedId;
           setDetail(res);
         } else {
+          loadedDetailIdRef.current = null;
           setSelectedId(null);
           setDetail(null);
         }
       })
       .catch((err) => {
         if (cancelled || detailReqIdRef.current !== reqId) return;
-        setErrorMsg(`Failed to load session: ${String(err)}`);
-        setDetail(null);
+        if (isInitialLoadForSelection) {
+          loadedDetailIdRef.current = null;
+          setErrorMsg(`Failed to load session: ${String(err)}`);
+          setDetail(null);
+        }
       })
       .finally(() => {
         if (!cancelled && detailReqIdRef.current === reqId) {

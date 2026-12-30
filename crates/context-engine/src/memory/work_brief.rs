@@ -832,6 +832,7 @@ pub(crate) fn load_cached_work_brief(conn: &Connection) -> Result<Option<CachedW
 }
 
 pub(crate) fn save_cached_work_brief(conn: &Connection, brief: &CachedWorkBrief) -> Result<()> {
+    let brief_markdown = shared_types::redact::redact_secrets_and_pii(&brief.brief_markdown);
     conn.execute(
         "INSERT INTO work_brief_cache (
             id, generated_at_ms, source_max_episode_ms, brief_markdown, alias_fingerprint, is_llm_compiled
@@ -846,7 +847,7 @@ pub(crate) fn save_cached_work_brief(conn: &Connection, brief: &CachedWorkBrief)
             WORK_BRIEF_CACHE_KEY,
             brief.generated_at_ms,
             brief.source_max_episode_ms,
-            brief.brief_markdown,
+            brief_markdown,
             brief.alias_fingerprint,
             i64::from(brief.is_llm_compiled),
         ],
@@ -1096,6 +1097,11 @@ pub(crate) fn upsert_thread_catchup_card(
     conn: &Connection,
     mut card: ThreadCatchupCard,
 ) -> Result<ThreadCatchupCard> {
+    card.context_key = card
+        .context_key
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii);
+    card.display_source = shared_types::redact::redact_secrets_and_pii(&card.display_source);
     card.initial_title = shared_types::redact::redact_secrets_and_pii(&card.initial_title);
     card.observed_title = shared_types::redact::redact_secrets_and_pii(&card.observed_title);
     card.live_title = shared_types::redact::redact_secrets_and_pii(&card.live_title);
@@ -1205,6 +1211,8 @@ pub(crate) fn record_thread_auto_rename(
     new_title: &str,
     now_ms: i64,
 ) -> Result<()> {
+    let prev_clean = shared_types::redact::redact_secrets_and_pii(previous_title.trim());
+    let new_clean = shared_types::redact::redact_secrets_and_pii(new_title.trim());
     conn.execute(
         "UPDATE thread_catchup_cards
          SET previous_title_before_rename = COALESCE(NULLIF(?2, ''), observed_title),
@@ -1212,7 +1220,7 @@ pub(crate) fn record_thread_auto_rename(
              last_auto_renamed_at_ms = ?4,
              observed_title = ?3
          WHERE thread_key = ?1",
-        params![thread_key, previous_title.trim(), new_title.trim(), now_ms],
+        params![thread_key, prev_clean, new_clean, now_ms],
     )?;
     Ok(())
 }

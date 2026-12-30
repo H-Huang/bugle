@@ -592,7 +592,8 @@ describe("HudCardItem Ask HUD visibility", () => {
 
     const clickSpy = vi
       .spyOn(api, "executeFastActionClick")
-      .mockRejectedValueOnce(new Error("Target window closed"));
+      .mockRejectedValueOnce(new Error("Target window closed"))
+      .mockResolvedValueOnce(false);
 
     rerender(
       <HudCardItem
@@ -633,6 +634,13 @@ describe("HudCardItem Ask HUD visibility", () => {
     await waitFor(() => {
       expect(screen.getByTestId("fast-action-error")).toHaveTextContent(
         "Target window closed"
+      );
+    });
+
+    fireEvent.click(screen.getByTestId("fast-action-click-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("fast-action-error")).toHaveTextContent(
+        "Click could not be delivered"
       );
     });
     clickSpy.mockRestore();

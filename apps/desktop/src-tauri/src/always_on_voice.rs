@@ -899,6 +899,7 @@ pub fn spawn_release_taken_session_to_standby(state: AppState, expected_gen: u64
 
     tauri::async_runtime::spawn(async move {
         if state.voice_session_gen.load(Ordering::SeqCst) != expected_gen
+            || state.voice_stopping.load(Ordering::SeqCst)
             || crate::dictation::any_mic_consumer_active(&state)
         {
             return;

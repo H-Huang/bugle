@@ -6302,16 +6302,25 @@ fn hot_pivot_live_dictation_to_wake_word_ask(
     seeded_prompt: Option<String>,
     seed_is_final_polish: bool,
 ) -> bool {
-    let session_gen = st.voice_session_gen.load(Ordering::SeqCst);
-    {
+    let took_session = {
         let mut guard = st.live_dictation.lock();
         if guard
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(&s.stop_flag, stop_clone))
         {
-            guard.take();
+            guard.take().is_some()
+        } else {
+            false
         }
+    };
+    if !took_session {
+        // Another stopper (`spawn_stop_voice_and_route`) or a newer voice session already claimed
+        // `live_dictation` while we were awaiting — do NOT steal its audio or spawn a zombie Ask
+        // listener.
+        stop_clone.store(true, Ordering::Relaxed);
+        return false;
     }
+    let session_gen = st.voice_session_gen.load(Ordering::SeqCst);
     st.dismiss_card(current_card_id);
     let pivoted = start_wake_word_ask_session_with_seed(
         st,

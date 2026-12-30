@@ -547,6 +547,10 @@ impl ContextStore {
 
     pub fn push_transcript(&self, mut segment: TranscriptSegment) {
         segment.text = shared_types::redact::redact_secrets_and_pii(&segment.text);
+        segment.speaker_label = segment
+            .speaker_label
+            .as_deref()
+            .map(shared_types::redact::redact_secrets_and_pii);
         let serialized = serde_json::to_string(&segment).ok();
         let conn = self.db.lock();
         if let Some(json) = serialized {

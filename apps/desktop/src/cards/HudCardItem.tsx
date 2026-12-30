@@ -1210,7 +1210,7 @@ export const HudCardItem = memo(function HudCardItem({
                   setClickingFastAction(true);
                   setFastActionError(null);
                   try {
-                    await api.executeFastActionClick({
+                    const ok = await api.executeFastActionClick({
                       cardId: card.id,
                       targetPid: fastAction.targetPid ?? null,
                       x: fastAction.x,
@@ -1219,6 +1219,11 @@ export const HudCardItem = memo(function HudCardItem({
                       clickCount: fastAction.clickCount ?? 1,
                       label: fastAction.label,
                     });
+                    if (ok === false) {
+                      setFastActionError(
+                        "Click could not be delivered (check Accessibility permission or target window)."
+                      );
+                    }
                   } catch (err) {
                     setFastActionError(
                       err instanceof Error ? err.message : String(err)

@@ -829,6 +829,9 @@ pub(crate) fn record_attention_events(
             AttentionPriority::Ready => "ready",
             AttentionPriority::Info => "info",
         };
+        let dedupe_key = shared_types::redact::redact_secrets_and_pii(&entry.dedupe_key);
+        let source_label = shared_types::redact::redact_secrets_and_pii(&entry.source_label);
+        let reason = shared_types::redact::redact_secrets_and_pii(&entry.reason);
         let title = shared_types::redact::redact_secrets_and_pii(&entry.title);
         let preview = clip_summary(&shared_types::redact::redact_secrets_and_pii(&entry.preview));
         let detail = entry
@@ -840,10 +843,10 @@ pub(crate) fn record_attention_events(
             entry.ts.timestamp_millis(),
             entry.action,
             entry.item_id,
-            entry.dedupe_key,
-            entry.source_label,
+            dedupe_key,
+            source_label,
             priority_str,
-            entry.reason,
+            reason,
             title,
             preview,
             detail,

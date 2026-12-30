@@ -466,9 +466,13 @@ pub fn ingest_transcript_segment(
     mut segment: TranscriptSegment,
     ctx: &TranscriptSessionContext,
 ) -> rusqlite::Result<TranscriptSessionIngestOutcome> {
-    // Scrub secrets/PII from both transcript text and source metadata before persisting to
-    // SQLite or replacing the live in-memory transcript ring.
+    // Scrub secrets/PII from transcript text, speaker label, and source metadata before persisting
+    // to SQLite or replacing the live in-memory transcript ring.
     segment.text = shared_types::redact::redact_secrets_and_pii(&segment.text);
+    segment.speaker_label = segment
+        .speaker_label
+        .as_deref()
+        .map(shared_types::redact::redact_secrets_and_pii);
     let scrubbed_ctx = TranscriptSessionContext {
         source_key: ctx
             .source_key
@@ -934,21 +938,44 @@ pub fn merge_sessions(
     }
     recompute_detail_stats(&mut a);
 
-    conn.execute_batch("SAVEPOINT merge_transcript_sessions;")
-        .map_err(|e| format!("Failed to start merge transaction: {e}"))?;
-    let merge_res: Result<(), String> = (|| {
-        upsert_detail(conn, &a).map_err(|e| format!("Failed to save merged session: {e}"))?;
-        conn.execute("DELETE FROM transcript_sessions WHERE id = ?1", params![removed_id])
-            .map_err(|e| format!("Failed to remove merged session: {e}"))?;
-        Ok(())
-    })();
-    if let Err(err) = merge_res {
-        let _ = conn.execute_batch(
-            "ROLLBACK TO SAVEPOINT merge_transcript_sessions; RELEASE SAVEPOINT merge_transcript_sessions;",
-        );
-        return Err(err);
+    struct SavepointGuard<'a> {
+        conn: &'a Connection,
+        name: &'static str,
+        committed: bool,
     }
-    conn.execute_batch("RELEASE SAVEPOINT merge_transcript_sessions;")
+    impl<'a> SavepointGuard<'a> {
+        fn begin(conn: &'a Connection, name: &'static str) -> rusqlite::Result<Self> {
+            conn.execute_batch(&format!("SAVEPOINT {name};"))?;
+            Ok(Self {
+                conn,
+                name,
+                committed: false,
+            })
+        }
+        fn commit(mut self) -> rusqlite::Result<()> {
+            self.conn
+                .execute_batch(&format!("RELEASE SAVEPOINT {};", self.name))?;
+            self.committed = true;
+            Ok(())
+        }
+    }
+    impl Drop for SavepointGuard<'_> {
+        fn drop(&mut self) {
+            if !self.committed {
+                let _ = self.conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {0}; RELEASE SAVEPOINT {0};",
+                    self.name
+                ));
+            }
+        }
+    }
+
+    let sp = SavepointGuard::begin(conn, "merge_transcript_sessions")
+        .map_err(|e| format!("Failed to start merge transaction: {e}"))?;
+    upsert_detail(conn, &a).map_err(|e| format!("Failed to save merged session: {e}"))?;
+    conn.execute("DELETE FROM transcript_sessions WHERE id = ?1", params![removed_id])
+        .map_err(|e| format!("Failed to remove merged session: {e}"))?;
+    sp.commit()
         .map_err(|e| format!("Failed to commit merge transaction: {e}"))?;
 
     Ok((a, removed_md))
@@ -1010,10 +1037,11 @@ pub fn rename_speaker_in_active_session(conn: &Connection, speaker_id: &str, new
     let Some(mut active) = get_active_session(conn) else {
         return;
     };
+    let clean_label = shared_types::redact::redact_secrets_and_pii(new_label);
     let mut changed = false;
     for seg in &mut active.segments {
         if seg.speaker_id.as_deref() == Some(speaker_id) {
-            seg.speaker_label = Some(new_label.to_string());
+            seg.speaker_label = Some(clean_label.clone());
             changed = true;
         }
     }
@@ -1033,11 +1061,12 @@ pub fn merge_speakers_in_active_session(
     let Some(mut active) = get_active_session(conn) else {
         return;
     };
+    let clean_label = shared_types::redact::redact_secrets_and_pii(target_label);
     let mut changed = false;
     for seg in &mut active.segments {
         if seg.speaker_id.as_deref() == Some(source_id) {
             seg.speaker_id = Some(target_id.to_string());
-            seg.speaker_label = Some(target_label.to_string());
+            seg.speaker_label = Some(clean_label.clone());
             if target_color.is_some() {
                 seg.speaker_color = target_color;
             }

@@ -258,20 +258,27 @@ where
     true
 }
 
-fn run_cpal_output_loop(pcm: Arc<Mutex<PcmAudioState>>, thread_id: u64) {
-    struct OutputThreadReset {
-        pcm: Arc<Mutex<PcmAudioState>>,
-        thread_id: u64,
-    }
-    impl Drop for OutputThreadReset {
-        fn drop(&mut self) {
-            let mut g = self.pcm.lock();
-            if g.active_output_thread == Some(self.thread_id) {
-                g.active_output_thread = None;
-                g.actively_playing = false;
-            }
+struct OutputThreadReset {
+    pcm: Arc<Mutex<PcmAudioState>>,
+    thread_id: u64,
+}
+
+impl Drop for OutputThreadReset {
+    fn drop(&mut self) {
+        let mut g = self.pcm.lock();
+        if g.active_output_thread == Some(self.thread_id) {
+            // Only reached on abnormal/early exit or unwind (normal idle teardown already cleared
+            // `active_output_thread` via `try_finish_idle_output_thread`), so atomically clear any
+            // queued samples under the same lock to prevent stranding `is_speaking() == true`.
+            g.active_output_thread = None;
+            g.samples.clear();
+            g.resample_pos = 0.0;
+            g.actively_playing = false;
         }
     }
+}
+
+fn run_cpal_output_loop(pcm: Arc<Mutex<PcmAudioState>>, thread_id: u64) {
     let _guard = OutputThreadReset {
         pcm: pcm.clone(),
         thread_id,
@@ -280,12 +287,10 @@ fn run_cpal_output_loop(pcm: Arc<Mutex<PcmAudioState>>, thread_id: u64) {
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
         tracing::warn!("no default audio output device for TTS playback");
-        pcm.lock().samples.clear();
         return;
     };
     let Ok(default_cfg) = device.default_output_config() else {
         tracing::warn!("failed to query default output config for TTS playback");
-        pcm.lock().samples.clear();
         return;
     };
 
@@ -330,19 +335,16 @@ fn run_cpal_output_loop(pcm: Arc<Mutex<PcmAudioState>>, thread_id: u64) {
         ),
         other => {
             tracing::warn!(?other, "unsupported cpal output sample format for TTS");
-            pcm.lock().samples.clear();
             return;
         }
     };
 
     let Ok(stream) = stream_res else {
         tracing::warn!("failed to build cpal output stream for TTS");
-        pcm.lock().samples.clear();
         return;
     };
     if let Err(err) = stream.play() {
         tracing::warn!(%err, "failed to start cpal TTS output stream");
-        pcm.lock().samples.clear();
         return;
     }
 
@@ -1135,5 +1137,20 @@ mod tests {
         let second_id = spawn_ids[1];
         assert_ne!(first_id, second_id);
         assert_eq!(pcm.lock().active_output_thread, Some(second_id));
+
+        // 5. Abnormal/early exit via `OutputThreadReset::drop` atomically clears any samples
+        //    pushed while the output thread was failing to initialize, preventing wedged speech.
+        {
+            let _reset_guard = OutputThreadReset {
+                pcm: pcm.clone(),
+                thread_id: second_id,
+            };
+        }
+        {
+            let g = pcm.lock();
+            assert!(g.active_output_thread.is_none());
+            assert!(g.samples.is_empty());
+            assert!(!g.actively_playing);
+        }
     }
 }
