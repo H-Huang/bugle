@@ -593,12 +593,6 @@ export const HudCardItem = memo(function HudCardItem({
             </button>
           )}
 
-          {timeLabel && (
-            <span className="mr-0.5 shrink-0 whitespace-nowrap font-mono text-[10px] text-slate-500">
-              {timeLabel}
-            </span>
-          )}
-
           {card.source === "anchor-pill" &&
             card.status !== "streaming" &&
             onReopenExplain &&
@@ -608,12 +602,19 @@ export const HudCardItem = memo(function HudCardItem({
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => onReopenExplain(card.id)}
                 aria-label="Open in Explain window"
-                title="Open in Explain window"
-                className="rounded-md p-1 text-slate-500 transition hover:bg-indigo-500/20 hover:text-indigo-200 group-hover:text-slate-300"
+                title="Reopen in floating Explain window"
+                className="mr-1 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-indigo-400/35 bg-indigo-500/18 px-2 py-0.5 text-[10px] font-medium text-indigo-100 transition hover:bg-indigo-500/30"
               >
-                <ExternalLink className="h-3 w-3" />
+                <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                <span>Reopen</span>
               </button>
             )}
+
+          {timeLabel && (
+            <span className="mr-0.5 shrink-0 whitespace-nowrap font-mono text-[10px] text-slate-500">
+              {timeLabel}
+            </span>
+          )}
 
           {kind === "ai" &&
             !isAskListeningCard &&

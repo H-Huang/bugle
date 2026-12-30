@@ -170,7 +170,6 @@ export const mockApi = {
   bulkExcludeQuarantinedClips: vi.fn(),
   clearVoiceDataset: vi.fn(),
   clearLearnedVocabulary: vi.fn(),
-  submitVoiceCorrection: vi.fn(),
   flagDictationDrop: vi.fn(),
   flagRecordMishear: vi.fn(),
   flagRecordWordCorrection: vi.fn(),
@@ -227,7 +226,6 @@ export const mockApi = {
   executeFastActionClick: vi.fn(),
   getRecentWindows: vi.fn(),
   copyAgentBrief: vi.fn(),
-  pasteContextToApp: vi.fn(),
   startVoiceRecording: vi.fn(),
   stopVoiceAndSubmit: vi.fn(),
   cancelActiveStream: vi.fn(),
@@ -251,8 +249,6 @@ export const mockApi = {
   copyToClipboard: vi.fn(),
   setCompactMode: vi.fn(),
   setSettingsWindowExpanded: vi.fn(),
-  getAlwaysOnVoiceStatus: vi.fn(),
-  setAlwaysOnVoiceMuted: vi.fn(),
   toggleAlwaysOnVoiceMute: vi.fn(),
   getAnchorPillState: vi.fn(),
   anchorPillSetExpanded: vi.fn(),
@@ -266,10 +262,8 @@ export const mockApi = {
   checkForUpdates: vi.fn(),
   listAvailableReleases: vi.fn(),
   installUpdate: vi.fn(),
-  listAttentionItems: vi.fn(),
   setAttentionFlowMode: vi.fn(),
   watchCurrentOrcaThread: vi.fn(),
-  pushAttentionItem: vi.fn(),
   focusAttentionItem: vi.fn(),
   focusNextAttentionItem: vi.fn(),
   snoozeAttentionItem: vi.fn(),
@@ -335,6 +329,9 @@ export const mockApi = {
   anchorPillSetInputFocused: vi.fn(),
   anchorPillToggleDictation: vi.fn(),
   anchorPillCancelDictation: vi.fn(),
+  getWorkBrief: vi.fn(),
+  refreshWorkBrief: vi.fn(),
+  listThreadCatchupCards: vi.fn(),
   onAnchorPillVoice: vi.fn(),
   onPromptBarVoice: vi.fn(),
   onOwnerVoiceLevel: vi.fn(),
@@ -493,7 +490,6 @@ export function resetHudAppMocks() {
     },
     screenshotPath: "/tmp/hud-snap.png",
   });
-  mockApi.pasteContextToApp.mockResolvedValue(undefined);
   mockApi.getMcpClientsStatus.mockResolvedValue([]);
   mockApi.getMcpUsageStats.mockResolvedValue({
     totalCalls: 0,
@@ -748,13 +744,6 @@ export function resetHudAppMocks() {
   mockApi.onUpdateProgress.mockResolvedValue(() => {});
   mockApi.onUpdateAvailable.mockResolvedValue(() => {});
   mockApi.onOpenUpdatesSettings.mockResolvedValue(() => {});
-  mockApi.listAttentionItems.mockResolvedValue({
-    items: [],
-    totalCount: 0,
-    snoozedCount: 0,
-    activeWatches: 0,
-    flowAutoAdvance: true,
-  });
   mockApi.setAttentionFlowMode.mockImplementation(
     async (enabled: boolean, appScope?: string | null) => ({
       items: [],
@@ -853,6 +842,9 @@ export function resetHudAppMocks() {
   mockApi.anchorPillSetInputFocused.mockResolvedValue(undefined);
   mockApi.anchorPillToggleDictation.mockResolvedValue(undefined);
   mockApi.anchorPillCancelDictation.mockResolvedValue(undefined);
+  mockApi.getWorkBrief.mockResolvedValue(null);
+  mockApi.refreshWorkBrief.mockResolvedValue(null);
+  mockApi.listThreadCatchupCards.mockResolvedValue([]);
   mockApi.onAnchorPillVoice.mockResolvedValue(() => {});
   mockApi.onPromptBarVoice.mockResolvedValue(() => {});
   mockApi.onOwnerVoiceLevel.mockResolvedValue(() => {});

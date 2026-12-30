@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 pub const ANCHOR_PILL_WINDOW_LABEL: &str = "anchor-pill";
@@ -3800,11 +3800,6 @@ pub fn anchor_pill_send_to_hud(
         None,
         "anchor-pill".to_string(),
     );
-}
-
-#[allow(dead_code)]
-pub fn is_anchor_window(win: &WebviewWindow) -> bool {
-    win.label() == ANCHOR_PILL_WINDOW_LABEL
 }
 
 #[cfg(test)]

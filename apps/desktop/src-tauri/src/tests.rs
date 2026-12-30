@@ -1,6 +1,5 @@
 use super::*;
 use crate::live_dictation::*;
-use chrono::Duration;
 use hud_devtools::transcript_export::{
     sanitize_transcript_slug, validate_saved_transcript_filename, write_saved_transcript_to_dir,
     SaveTranscriptContextInput, SaveTranscriptFlagInput, SaveTranscriptSectionInput,
@@ -436,118 +435,6 @@ fn saved_transcript_validates_filenames_and_writes_markdown() {
     assert!(updated_content.contains("- **Duration:** 5m 20s"));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
-}
-
-#[test]
-fn explicit_paste_context_routes_post_dictation_and_falls_back_cleanly() {
-    let now = Utc::now();
-    let mut fresh_dictation = HudCard::new(
-        "Live Dictation",
-        Some("Live dictated into Orca".to_string()),
-        "Check the layout in Chrome\n\n[HUD Context | App: Chrome]",
-        "live-dictation",
-        HudCardStatus::Done,
-    );
-    fresh_dictation.created_at = now - Duration::seconds(15);
-
-    let mut stale_dictation = HudCard::new(
-        "Live Dictation",
-        None,
-        "Old dictation from earlier",
-        "live-dictation",
-        HudCardStatus::Done,
-    );
-    stale_dictation.created_at = now - Duration::seconds(300);
-
-    let hint = recent_dictation_hint_from_cards(&[fresh_dictation, stale_dictation], now);
-    assert_eq!(hint, "Check the layout in Chrome");
-
-    // Coding app with plain dictation (no verbal cue) -> resolves WorkspaceSubject (Computer HUD)
-    let orca_win = shared_types::ActiveWindowInfo {
-        app_name: "Orca".to_string(),
-        window_title: "computer-hud".to_string(),
-        context_label: Some("computer-hud / main · Antigravity".to_string()),
-        ..Default::default()
-    };
-    let empty_decision = ContextDecision {
-        window: ContextWindowChoice::None,
-        window_label: None,
-        attach_page_header: false,
-        attach_screenshot: false,
-        attach_context_json: true,
-        transcript: TranscriptAttachment::None,
-        suggested_session: None,
-        confidence: 0.9,
-        ambiguous: false,
-        reason: "No cues".to_string(),
-        source: context_engine::ContextRoutingSource::LocalRules,
-    };
-    let coding_resolved = finalize_explicit_paste_decision(
-        empty_decision.clone(),
-        &orca_win,
-        &[],
-        10_000,
-        false,
-        true,
-        false,
-    )
-    .expect("coding app should resolve to concrete context decision");
-    assert_eq!(coding_resolved.window, ContextWindowChoice::Hud);
-    assert!(coding_resolved.attach_page_header);
-    assert!(coding_resolved.attach_screenshot);
-    assert!(!coding_resolved.attach_context_json);
-
-    // Non-coding app without explicit override -> returns None to trigger PNG screenshot fallback
-    let slack_win = shared_types::ActiveWindowInfo {
-        app_name: "Slack".to_string(),
-        window_title: "#general".to_string(),
-        ..Default::default()
-    };
-    assert!(finalize_explicit_paste_decision(
-        empty_decision.clone(),
-        &slack_win,
-        &[],
-        10_000,
-        false,
-        false,
-        false,
-    )
-    .is_none());
-
-    // Explicit user override (even in Slack) honors selected source + transcript toggle
-    let override_decision = ContextDecision {
-        window: ContextWindowChoice::Focused,
-        window_label: Some("Slack · #general".to_string()),
-        attach_page_header: false,
-        attach_screenshot: false,
-        attach_context_json: true,
-        transcript: TranscriptAttachment::None,
-        suggested_session: None,
-        confidence: 1.0,
-        ambiguous: false,
-        reason: "User override".to_string(),
-        source: context_engine::ContextRoutingSource::UserOverride,
-    };
-    let explicit = finalize_explicit_paste_decision(
-        override_decision,
-        &slack_win,
-        &[],
-        10_000,
-        true,
-        false,
-        true,
-    )
-    .expect("explicit override should always resolve");
-    assert!(explicit.attach_page_header);
-    assert!(!explicit.attach_screenshot);
-    assert_eq!(explicit.transcript, TranscriptAttachment::Recent);
-
-    // Exact voice-session tracking prevents duplicate auto-context for the same dictation
-    // without blocking a new dictation session right afterwards with a hardcoded timer.
-    assert!(is_manual_context_already_attached_for_session(7, Some(7)));
-    assert!(!is_manual_context_already_attached_for_session(7, Some(8)));
-    assert!(!is_manual_context_already_attached_for_session(0, Some(0)));
-    assert!(!is_manual_context_already_attached_for_session(7, None));
 }
 
 #[test]

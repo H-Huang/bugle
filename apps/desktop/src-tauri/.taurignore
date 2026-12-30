@@ -5,6 +5,7 @@ examples/
 benches/
 docs/
 scripts/
+binaries/
 target-*/
 *.md
 *.txt

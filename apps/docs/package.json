@@ -13,8 +13,7 @@
   "dependencies": {
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0",
-    "three": "^0.176.0"
+    "react-dom": "^19.1.0"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.4",
@@ -22,7 +21,6 @@
     "@astrojs/starlight": "^0.34.3",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
-    "@types/three": "^0.176.0",
     "astro": "^5.7.12",
     "typescript": "^5.8.3"
   }

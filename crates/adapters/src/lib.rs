@@ -27,16 +27,20 @@ pub use agent_sessions::{
     advance_external_agent_phase, is_session_covered_by_orca, list_external_agent_sessions,
     ExternalAgentKind, ExternalAgentPhase, ExternalAgentSession,
 };
-pub use antigravity::{dispatch_to_managed_antigravity, AntigravityAdapter};
+pub use antigravity::{
+    dispatch_to_managed_antigravity, extract_antigravity_conversation_id,
+    rename_antigravity_conversation, AntigravityAdapter,
+};
 pub use builtin_manifests::builtin_adapter_manifests;
 pub use enricher::AdapterRegistryEnricher;
 pub use orca::{
-    activate_orca_worktree, classify_orca_terminal_tail,
+    activate_orca_worktree, build_orca_rename_args, classify_orca_terminal_tail,
     classify_orca_terminal_tail as classify_agent_output, current_cached_orca_pane_target,
     list_orca_agents, list_orca_terminals, parse_orca_agent_list, read_orca_terminal_tail,
-    resolve_active_orca_terminal_info, resolve_orca_terminal_info, send_enter_to_orca_pane,
-    switch_to_orca_terminal, text_asks_blocking_question, wait_for_orca_terminal_idle,
-    OrcaAgentSession, OrcaContextEnricher, OrcaTerminalAdapter, OrcaTerminalInfo, OrcaWaitOutcome,
+    rename_orca_agent_thread, resolve_active_orca_terminal_info, resolve_orca_terminal_info,
+    send_enter_to_orca_pane, switch_to_orca_terminal, text_asks_blocking_question,
+    wait_for_orca_terminal_idle, OrcaAgentSession, OrcaContextEnricher, OrcaTerminalAdapter,
+    OrcaTerminalInfo, OrcaWaitOutcome,
 };
 pub use process_hook::{
     run_process_hook_async, run_process_hook_blocking, ProcessExecConfig, ProcessHookRequest,
@@ -61,12 +65,6 @@ pub trait SessionAdapter: Send + Sync {
 
     /// Delivers a formatted prompt payload to the target specified in `config`.
     async fn dispatch(&self, config: &AgentTargetConfig, payload: &str) -> Result<String>;
-}
-
-/// Registers all built-in app-specific context enrichers (currently Orca) with `perception`.
-/// Safe to call multiple times (registration is idempotent per adapter ID).
-pub fn register_default_context_enrichers() {
-    perception::register_context_enricher(Arc::new(OrcaContextEnricher::new()));
 }
 
 /// Initializes an `AdapterRegistry` populated with all built-in adapter manifests plus

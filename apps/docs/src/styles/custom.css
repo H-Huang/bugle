@@ -481,7 +481,7 @@ starlight-toc a[aria-current="true"] {
 }
 
 /* ==========================================================================
-   Interactive Three.js & React Diagram Containers
+   Interactive React Diagram Containers
    ========================================================================== */
 
 .hud-viz-shell {
@@ -596,64 +596,6 @@ starlight-toc a[aria-current="true"] {
   box-shadow: 0 0 8px rgba(52, 211, 153, 0.9);
 }
 
-.hud-viz-stage-bar {
-  display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
-  gap: 0.35rem;
-  padding: 0.65rem 0.95rem;
-  border-top: 1px solid rgba(255, 255, 255, 0.07);
-  background: rgba(8, 13, 25, 0.88);
-}
-
-@media (max-width: 820px) {
-  .hud-viz-stage-bar {
-    grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
-  }
-}
-
-.hud-stage-tab {
-  appearance: none;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 0.1rem;
-  padding: 0.42rem 0.58rem;
-  border-radius: 9px;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  background: rgba(255, 255, 255, 0.025);
-  color: #94a3b8;
-  cursor: pointer;
-  text-align: left;
-  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
-}
-
-.hud-stage-tab:hover {
-  background: rgba(255, 255, 255, 0.06);
-  color: #e2e8f0;
-}
-
-.hud-stage-tab[data-active="true"] {
-  background: rgba(56, 189, 248, 0.14);
-  border-color: var(--stage-color, #38bdf8);
-  color: #f8fafc;
-}
-
-.hud-stage-tab-num {
-  font-family: var(--sl-font-mono);
-  font-size: 0.65rem;
-  font-weight: 700;
-  color: var(--stage-color, #38bdf8);
-}
-
-.hud-stage-tab-name {
-  font-size: 0.74rem;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  width: 100%;
-}
-
 .hud-viz-inspector {
   display: grid;
   grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
@@ -681,36 +623,6 @@ starlight-toc a[aria-current="true"] {
   border: 1px solid rgba(255, 255, 255, 0.14);
   background: rgba(255, 255, 255, 0.05);
   color: #e2e8f0;
-}
-
-.hud-viz-knobs {
-  display: flex;
-  flex-direction: column;
-  gap: 0.48rem;
-}
-
-.hud-viz-knob {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.75rem;
-  padding: 0.48rem 0.72rem;
-  border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(15, 23, 42, 0.65);
-  font-size: 0.78rem;
-}
-
-.hud-viz-knob code {
-  font-family: var(--sl-font-mono);
-  color: #7dd3fc;
-  font-size: 0.74rem;
-}
-
-.hud-viz-knob span {
-  color: #94a3b8;
-  font-size: 0.74rem;
-  text-align: right;
 }
 
 /* Recipe JSON panel */

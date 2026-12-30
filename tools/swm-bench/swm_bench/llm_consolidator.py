@@ -32,6 +32,7 @@ from .swm_types import (
     WORKSTREAM_STATES,
     MergeWorkstreamOp,
     RecordUserAssertionOp,
+    ReplaceUnpinnedThemesOp,
     ResolveOpenLoopOp,
     SwmOp,
     SwmPatch,
@@ -94,17 +95,22 @@ _ROLLUP_SYSTEM_PROMPT = """You are a domain-agnostic Macro-Synthesis ("Sleep Rol
 Given a set of low-level active workstreams (branches, threads, PRs, chats, docs), compress them
 into a clean 2-level executive hierarchy:
 
-  Level 1: Projects / Initiatives (typically 2 to 6 active projects)
-    - Infer the real product/app/initiative `canonical_name` and 1-sentence `mission` from the
-      evidence (goals, concepts, snippets, titles).
+  Level 1: Projects / Initiatives (typically 2 to 5 active projects)
+    - Infer the real product/app/initiative `canonical_name` and 1-sentence `mission` STRICTLY from
+      the observed evidence (goals, concepts, snippets, titles).
+    - NEVER invent a project mission from outside world knowledge! If a workstream is just a
+      generic host tool/app (like a browser, terminal, IDE wrapper, or chat client) with no
+      substantive project goal of its own, do NOT promote it to a standalone Project.
     - IMPORTANT: A repo folder slug on disk (e.g. an older workspace name) may differ from the
       product's real current name mentioned in dictations/goals/titles. Use the real current name
       as `canonical_name` and list the raw workspace folder slug(s) in `workspace_aliases`!
     - STRICT RULE: Any existing project marked `pinnedByUser: true` MUST keep its exact
       `canonical_name` and `mission` (you may add aliases or evidence workstreams to it).
 
-  Level 2: Themes / Pillars (typically 2 to 4 coherent themes per Project, at most 12 themes total)
-    - Cluster related Level 3 workstreams into higher-level thematic pillars (e.g. grouping
+  Level 2: Themes / Pillars (typically 2 to 4 DISTINCT, non-overlapping themes per Project)
+    - Reuse/refine existing theme IDs from `existingThemes` whenever a pillar still applies,
+      rather than inventing near-duplicate names for the same pillar!
+    - Cluster related Level 3 workstreams into mutually distinct thematic pillars (e.g. grouping
       multiple bug fixes, PRs, or feature threads that serve the same subsystem or goal).
     - Give each theme a concise human-readable `name`, 1-sentence `summary`, `status`, `priority`
       (1..10), `concepts` (up to 6), and `ws_indices` referencing the integer `idx` values from `workstreams`.
@@ -596,6 +602,8 @@ def parse_macro_rollup_ops(
             )
 
     raw_themes = payload.get("themes")
+    theme_ops: list[SwmOp] = []
+    rolled_proj_ids: set[str] = set()
     if isinstance(raw_themes, list):
         for item in raw_themes[: state.max_themes]:
             if not isinstance(item, dict):
@@ -638,7 +646,8 @@ def parse_macro_rollup_ops(
                 for c in (item.get("concepts") or [])
                 if isinstance(c, str) and c.strip()
             )[:12]
-            ops.append(
+            rolled_proj_ids.add(pid)
+            theme_ops.append(
                 UpsertThemeOp(
                     id=tid,
                     project_id=pid,
@@ -652,6 +661,11 @@ def parse_macro_rollup_ops(
                     pinned_by_user=False,
                 )
             )
+
+    if theme_ops:
+        # Atomically replace unpinned themes for rolled-up projects so periodic rollups never accumulate dupes!
+        ops.append(ReplaceUnpinnedThemesOp(project_ids=tuple(sorted(rolled_proj_ids)), ts_ms=ts_ms))
+        ops.extend(theme_ops)
 
     return ops, rejected
 
@@ -727,9 +741,17 @@ class LlmPatchConsolidator:
 
     def macro_rollup(self, state: SwmState, ts_ms: int) -> SwmPatch:
         """Runs a single Macro-Synthesis pass compiling Level 1 Projects & Level 2 Themes."""
+        # Only feed grounded substantive workstreams (with dictations or synthesized goals),
+        # preventing passive host-app windows (e.g. untagged terminal/browser frames) from becoming Projects!
+        substantive = [
+            ws
+            for ws in state.workstreams.values()
+            if ws.dictation_count > 0 or bool(ws.goal.strip())
+        ]
+        pool = substantive if substantive else list(state.workstreams.values())
         ranked_ws = sorted(
-            state.workstreams.values(),
-            key=lambda w: (1 if w.dictation_count > 0 else 0, w.dictation_count, w.event_count, w.last_seen_ms),
+            pool,
+            key=lambda w: (w.dictation_count, 1 if w.goal else 0, w.event_count, w.last_seen_ms),
             reverse=True,
         )[:30]
         if not ranked_ws:
@@ -759,6 +781,16 @@ class LlmPatchConsolidator:
             }
             for p in sorted(state.projects.values(), key=lambda x: x.id)
         ]
+        existing_themes = [
+            {
+                "id": t.id,
+                "project_id": t.project_id,
+                "name": t.name,
+                "summary": t.summary[:120],
+                "pinnedByUser": t.pinned_by_user,
+            }
+            for t in sorted(state.themes.values(), key=lambda x: x.id)
+        ]
         assertions = [
             {"kind": a.kind, "targetId": a.target_id, "statement": a.statement}
             for a in sorted(state.user_assertions.values(), key=lambda x: x.id)
@@ -768,6 +800,7 @@ class LlmPatchConsolidator:
             {
                 "pinnedUserAssertions": assertions,
                 "existingProjects": existing_projects,
+                "existingThemes": existing_themes,
                 "workstreams": ws_payload,
             },
             ensure_ascii=False,

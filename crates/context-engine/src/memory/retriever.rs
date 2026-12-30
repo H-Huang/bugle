@@ -71,6 +71,15 @@ const RECAP_META_WORDS: &[&str] = &[
     "time",
     "tasks",
     "task",
+    "priority",
+    "priorities",
+    "top",
+    "brief",
+    "overview",
+    "status",
+    "should",
+    "threads",
+    "thread",
 ];
 
 const MOMENT_META_WORDS: &[&str] = &[
@@ -142,6 +151,12 @@ const ACTIVITY_RECAP_CUES: &[&str] = &[
     "what projects",
     "what did i accomplish",
     "summary of my",
+    "top priorities",
+    "my priorities",
+    "what are my priorities",
+    "what should i focus",
+    "work brief",
+    "status of my projects",
 ];
 
 const MOMENT_CUES: &[&str] = &[
@@ -365,11 +380,24 @@ fn format_ms_local(ts_ms: i64) -> String {
 }
 
 /// Retrieves a compact, deduplicated, token-budgeted `[Relevant Dashcam Memory]` block
-/// in <5 ms using local SQLite FTS5, Work Episodes, Tier-1 RAM Hot UI Moments, and Timeline fallback.
+/// in <5 ms using local SQLite FTS5, Multi-Day Work Brief, Work Episodes, Tier-1 RAM Hot UI
+/// Moments, and Timeline fallback.
 pub fn retrieve_dashcam_context(
     store: &ContextStore,
     prompt: &str,
     max_chars: usize,
+) -> RetrievedMemoryContext {
+    retrieve_dashcam_context_with_options(store, prompt, max_chars, true, &[])
+}
+
+/// Same as `retrieve_dashcam_context`, allowing callers to toggle Multi-Day Work Brief injection
+/// and pass user-defined workspace -> canonical project aliases.
+pub fn retrieve_dashcam_context_with_options(
+    store: &ContextStore,
+    prompt: &str,
+    max_chars: usize,
+    include_work_brief: bool,
+    project_aliases: &[shared_types::ProjectAlias],
 ) -> RetrievedMemoryContext {
     let parsed = parse_memory_query(prompt);
     if !parsed.wants_history || max_chars < 120 {
@@ -478,10 +506,50 @@ pub fn retrieve_dashcam_context(
         }
     }
 
-    // 2. Work-recap intent ("what have I been working on recently?" / "recap today"):
-    //    Pull structured work episodes (+ top concrete step summaries), then supplement with
-    //    topic FTS5 hits (if a topic was named) and recent timeline highlights.
+    // 2. Work-recap intent ("what have I been working on recently?" / "what are my top priorities?"):
+    //    Prepend the persisted multi-day Work Brief (LLM-compiled `Projects -> Themes` when fresh,
+    //    or 0-ms deterministic 14-day brief with verbatim snippets) so Ask HUD isn't blind beyond
+    //    the last 6 episodes, then supplement with the newest concrete episodes & timeline.
     if parsed.intent == MemoryQueryIntent::ActivityRecap {
+        let mut injected_brief = false;
+        if include_work_brief && parsed.search_terms.is_empty() && parsed.app_hint.is_none() {
+            let now_ms = Utc::now().timestamp_millis();
+            let wanted_fp = super::work_brief::alias_fingerprint(project_aliases);
+            let brief_budget = (max_chars * 6 / 10).clamp(600, 1800);
+            let allow_cached_llm = parsed.since_minutes.map(|m| m >= 24 * 60).unwrap_or(true);
+            let cached_fresh = if allow_cached_llm {
+                store
+                    .load_cached_work_brief()
+                    .ok()
+                    .flatten()
+                    .filter(|b| {
+                        b.is_llm_compiled
+                            && b.alias_fingerprint == wanted_fp
+                            && now_ms.saturating_sub(b.generated_at_ms) <= 4 * 3600 * 1000
+                            && !b.brief_markdown.trim().is_empty()
+                    })
+                    .map(|b| b.brief_markdown)
+            } else {
+                None
+            };
+            let brief_text = cached_fresh.or_else(|| {
+                let lookback_mins = if allow_cached_llm {
+                    None
+                } else {
+                    parsed.since_minutes.map(|m| m.min(u32::MAX as u64) as u32)
+                };
+                store
+                    .build_work_brief_data(project_aliases, lookback_mins, now_ms)
+                    .ok()
+                    .and_then(|d| {
+                        super::work_brief::render_deterministic_work_brief(&d, now_ms, brief_budget)
+                    })
+            });
+            if let Some(brief) = brief_text {
+                deduped_lines.push(brief);
+                injected_brief = true;
+            }
+        }
         let topic_filter = if !parsed.search_terms.is_empty() {
             Some(parsed.search_terms.as_str())
         } else {
@@ -501,7 +569,8 @@ pub fn retrieve_dashcam_context(
                     episodes = in_window;
                 }
             }
-            for (idx, ep) in episodes.into_iter().take(6).enumerate() {
+            let ep_take = if injected_brief { 3 } else { 6 };
+            for (idx, ep) in episodes.into_iter().take(ep_take).enumerate() {
                 let started = format_ms_local(ep.started_at_ms);
                 let dur = format_episode_duration(ep.started_at_ms, ep.ended_at_ms);
                 let proj = ep

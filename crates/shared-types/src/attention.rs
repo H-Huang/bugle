@@ -514,14 +514,6 @@ impl AttentionQueueState {
         !removed.is_empty()
     }
 
-    /// Removes all items matching `predicate` and returns the number removed.
-    pub fn remove_matching<F>(&mut self, predicate: F) -> usize
-    where
-        F: FnMut(&AttentionItem) -> bool,
-    {
-        self.remove_matching_with_action(predicate, "pruned", None)
-    }
-
     /// Removes all items matching `predicate` and records each removal with `action`.
     pub fn remove_matching_with_action<F>(
         &mut self,
@@ -560,6 +552,32 @@ impl AttentionQueueState {
             return true;
         }
         false
+    }
+
+    /// Updates the display `title` and `preview` of an already-queued item matching `dedupe_key`
+    /// in place (never re-enqueuing items that were already resolved or dismissed).
+    pub fn update_item_display_by_dedupe_key(
+        &mut self,
+        dedupe_key: &str,
+        title: &str,
+        preview: &str,
+    ) -> bool {
+        let key = dedupe_key.trim();
+        let Some(item) = self.items.iter_mut().find(|i| i.dedupe_key == key) else {
+            return false;
+        };
+        let clean_title = truncate_clean(title, MAX_ATTENTION_TITLE_CHARS);
+        let clean_preview = truncate_clean(preview, MAX_ATTENTION_PREVIEW_CHARS);
+        let mut changed = false;
+        if !clean_title.is_empty() && item.title != clean_title {
+            item.title = clean_title;
+            changed = true;
+        }
+        if !clean_preview.is_empty() && item.preview != clean_preview {
+            item.preview = clean_preview;
+            changed = true;
+        }
+        changed
     }
 
     /// Auto-resolves any items whose `auto_resolve` rule matches the newly focused window.

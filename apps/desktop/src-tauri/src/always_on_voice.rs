@@ -1032,19 +1032,6 @@ pub async fn set_always_on_voice_muted_internal(
 }
 
 #[tauri::command]
-pub fn get_always_on_voice_status(state: State<'_, AppState>) -> AlwaysOnVoiceStatus {
-    compute_always_on_voice_status(state.inner(), None)
-}
-
-#[tauri::command]
-pub async fn set_always_on_voice_muted(
-    state: State<'_, AppState>,
-    muted: bool,
-) -> Result<AlwaysOnVoiceStatus, String> {
-    set_always_on_voice_muted_internal(state.inner(), muted).await
-}
-
-#[tauri::command]
 pub async fn toggle_always_on_voice_mute(
     state: State<'_, AppState>,
 ) -> Result<AlwaysOnVoiceStatus, String> {

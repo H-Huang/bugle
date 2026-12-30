@@ -3,33 +3,43 @@ name: Release Desktop Binaries
 # Only pushed semver git tags (`v*`) can trigger release builds & signing.
 # `workflow_dispatch` is intentionally omitted so arbitrary branches cannot
 # access the `release-signing` GitHub Environment.
+#
+# The `release: [published]` trigger runs ONLY a lightweight non-secret job that
+# advances the rolling `beta` manifest when a newer `stable` draft is published,
+# so Beta-channel users never get stranded on an older RC/beta after Stable ships.
 on:
   push:
     tags:
       - "v*"
+  release:
+    types: [published]
 
 # Least-privilege default; individual jobs opt into only what they need.
 permissions: {}
 
 jobs:
   prepare:
-    name: Validate Tag & Resolve Release Metadata
+    name: Validate Tag, Versions & Updater Key
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
       tag_name: ${{ steps.meta.outputs.tag_name }}
+      version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       channel: ${{ steps.meta.outputs.channel }}
-      draft: ${{ steps.meta.outputs.draft }}
+      lkg_verified: ${{ steps.meta.outputs.lkg_verified }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - id: meta
         env:
           REF_NAME: ${{ github.ref_name }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           TAG="$REF_NAME"
@@ -40,34 +50,70 @@ jobs:
           fi
 
           TAG_VERSION="${TAG#v}"
-          CONF_VERSION="$(node -e 'console.log(require("./apps/desktop/src-tauri/tauri.conf.json").version)')"
-          if [[ "$TAG_VERSION" != "$CONF_VERSION" ]]; then
-            echo "::error::Tag version ($TAG_VERSION) does not match apps/desktop/src-tauri/tauri.conf.json ($CONF_VERSION). Run 'pnpm release:bump $TAG_VERSION' first."
-            exit 1
-          fi
+
+          # Verify all version manifests agree with the git tag.
+          node -e '
+            const fs = require("fs");
+            const expected = process.argv[1];
+            const jsonFiles = [
+              "package.json",
+              "apps/desktop/package.json",
+              "apps/desktop/src-tauri/tauri.conf.json",
+            ];
+            for (const f of jsonFiles) {
+              const v = JSON.parse(fs.readFileSync(f, "utf8")).version;
+              if (v !== expected) {
+                console.error(`::error::Version mismatch in ${f}: expected ${expected}, found ${v}. Run "pnpm release:bump ${expected}" first.`);
+                process.exit(1);
+              }
+            }
+            const cargo = fs.readFileSync("Cargo.toml", "utf8");
+            const m = cargo.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+            if (!m || m[1] !== expected) {
+              console.error(`::error::Version mismatch in Cargo.toml [workspace.package]: expected ${expected}, found ${m ? m[1] : "(missing)"}. Run "pnpm release:bump ${expected}" first.`);
+              process.exit(1);
+            }
+            // Fail closed if the compiled-in Ed25519 updater public key is missing,
+            // so users never install a build that cannot receive future signed updates.
+            const tauriConf = JSON.parse(fs.readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8"));
+            const pubkey = (tauriConf.plugins?.updater?.pubkey || "").trim();
+            if (!pubkey || pubkey.length < 32 || pubkey.startsWith("REPLACE_") || pubkey.includes("YOUR_PUBLIC_KEY")) {
+              console.error("::error::plugins.updater.pubkey in apps/desktop/src-tauri/tauri.conf.json is unset. Run `pnpm updater:keygen`, commit tauri.conf.json, and upload TAURI_SIGNING_PRIVATE_KEY to the `release-signing` GitHub Environment before cutting a release.");
+              process.exit(1);
+            }
+          ' "$TAG_VERSION"
 
           LOWER="$(echo "$TAG" | tr '[:upper:]' '[:lower:]')"
           if [[ "$LOWER" == *"nightly"* || "$LOWER" == *"canary"* ]]; then
             CHANNEL="nightly"
             PRERELEASE="true"
-            DRAFT="false"
           elif [[ "$LOWER" == *"beta"* || "$LOWER" == *"alpha"* || "$LOWER" == *"rc"* ]]; then
             CHANNEL="beta"
             PRERELEASE="true"
-            DRAFT="false"
           else
             CHANNEL="stable"
             PRERELEASE="false"
-            DRAFT="true"
+          fi
+
+          # Advisory LKG check (checks HEAD or its parent in case HEAD is the version-bump commit).
+          LKG_VERIFIED="false"
+          PARENT_SHA="$(git rev-parse "${HEAD_SHA}^" 2>/dev/null || true)"
+          if git tag -l "lkg/*" --points-at "$HEAD_SHA" | grep -q . \
+             || { [[ -n "$PARENT_SHA" ]] && git tag -l "lkg/*" --points-at "$PARENT_SHA" | grep -q .; }; then
+            LKG_VERIFIED="true"
+          else
+            echo "::warning::Neither ${HEAD_SHA:0:7} nor its parent carries an lkg/* CI-green tag. Ensure CI passed on this commit."
           fi
 
           echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$TAG_VERSION" >> "$GITHUB_OUTPUT"
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
-          echo "draft=$DRAFT" >> "$GITHUB_OUTPUT"
+          echo "lkg_verified=$LKG_VERIFIED" >> "$GITHUB_OUTPUT"
 
   verify:
-    name: Pre-Release Verification Gate (Brand + Frontend + Rust Tests)
+    name: Pre-Release Verification Gate (Brand + Frontend + Rust + LoRA)
+    if: github.event_name == 'push'
     needs: prepare
     runs-on: ubuntu-latest
     permissions:
@@ -86,56 +132,97 @@ jobs:
           node-version: 22
           cache: pnpm
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Install Linux Tauri & X11 test deps
+      - name: Cache ONNX Runtime prebuilt binaries (ort-sys)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ort-sys-linux-release-${{ hashFiles('Cargo.lock') }}
+      - name: Install Linux Tauri, lld & X11 test deps
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake clang libclang-dev pkg-config libssl-dev libasound2-dev \
+            cmake clang lld libclang-dev pkg-config libssl-dev libasound2-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
             libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libdrm-dev \
             libwayland-dev libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
             libxcb-xfixes0-dev libxrandr-dev libxdo-dev patchelf xvfb dbus-x11 \
             at-spi2-core xdotool xclip xsel x11-utils
+          if ! find "${HOME}/.cache/ort.pyke.io" -name '*onnxruntime*' -print -quit 2>/dev/null | grep -q .; then
+            find target -maxdepth 5 \( -name '*ort-sys*' -o -name '*ort_sys*' \) -exec rm -rf {} + 2>/dev/null || true
+          fi
       - run: pnpm install --filter desktop --frozen-lockfile
       - run: pnpm brand:check
+      - run: node --test scripts/__tests__/release-scripts.test.mjs
       - run: pnpm --filter desktop typecheck
       - run: pnpm --filter desktop test
-      - run: xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- cargo t
+      - run: pnpm --filter desktop build
+      - name: Rust Workspace Clippy + Unit & Runtime Tests
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: |
+          cargo clippy --workspace --exclude hud-dev-dylib --lib --tests -- -D warnings
+          xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- cargo t
 
-  publish-tauri:
+  build-bundles:
+    if: github.event_name == 'push'
     needs: [prepare, verify]
     # Store TAURI_SIGNING_PRIVATE_KEY & Apple signing secrets ONLY inside the
     # `release-signing` GitHub Environment (Settings -> Environments -> release-signing)
     # with deployment policy restricted to `v*` tags and required reviewer approval.
+    # Matrix builders only need `contents: read`; all GitHub Release writes happen
+    # atomically in `finalize-release` after every platform succeeds.
     environment: release-signing
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: macos-latest
+            platform_key: darwin-aarch64
             target: aarch64-apple-darwin
-            args: "--target aarch64-apple-darwin"
+            bundle_dir: target/aarch64-apple-darwin/release/bundle
+            ort_cache_path: ~/Library/Caches/ort.pyke.io
             label: macOS (Apple Silicon)
           - platform: macos-latest
+            platform_key: darwin-x86_64
             target: x86_64-apple-darwin
-            args: "--target x86_64-apple-darwin"
+            bundle_dir: target/x86_64-apple-darwin/release/bundle
+            ort_cache_path: ~/Library/Caches/ort.pyke.io
             label: macOS (Intel)
           - platform: ubuntu-22.04
+            platform_key: linux-x86_64
             target: ""
-            args: ""
+            bundle_dir: target/release/bundle
+            ort_cache_path: ~/.cache/ort.pyke.io
             label: Linux (x64)
           - platform: windows-latest
+            platform_key: windows-x86_64
             target: ""
-            args: ""
+            bundle_dir: target/release/bundle
+            ort_cache_path: ~/AppData/Local/ort.pyke.io
             label: Windows (x64)
 
     name: Build ${{ matrix.label }}
     runs-on: ${{ matrix.platform }}
+    env:
+      CARGO_INCREMENTAL: 0
 
     steps:
+      - name: Verify updater signing secret is configured (fail closed)
+        shell: bash
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [[ "$HAS_SIGNING_KEY" != "true" ]]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is missing in the 'release-signing' GitHub Environment. Refusing to build an un-updatable release."
+            exit 1
+          fi
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -154,6 +241,23 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-${{ matrix.platform_key }}
+
+      - name: Cache ONNX Runtime prebuilt binaries (ort-sys)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ matrix.ort_cache_path }}
+          key: ort-sys-${{ matrix.platform_key }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Enable lld-link fast linker on Windows (when LLVM is available)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
 
       - name: Install Linux Tauri & capture deps
         if: matrix.platform == 'ubuntu-22.04'
@@ -169,23 +273,24 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --filter desktop --frozen-lockfile
 
-      - name: Resolve updater build args
-        id: updater_args
+      - name: Build and stage companion sidecars (bugle-llm, bugle-mcp)
         shell: bash
         env:
-          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-          BASE_ARGS: ${{ matrix.args }}
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          BUILD_TARGET: ${{ matrix.target }}
         run: |
-          if [[ "$HAS_SIGNING_KEY" == "true" ]]; then
-            echo "args=${BASE_ARGS} --config apps/desktop/src-tauri/tauri.updater.conf.json" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [[ -n "$BUILD_TARGET" ]]; then
+            node ./scripts/stage-sidecars.mjs --release --target "$BUILD_TARGET"
           else
-            echo "args=${BASE_ARGS}" >> "$GITHUB_OUTPUT"
+            node ./scripts/stage-sidecars.mjs --release
           fi
 
-      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+      - name: Build signed Tauri installers & updater bundles
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MACOSX_DEPLOYMENT_TARGET: "13.0"
+          BUILD_TARGET: ${{ matrix.target }}
           # Tauri v2 signed updater keypair (stored in `release-signing` Environment).
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -196,72 +301,232 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+        run: |
+          set -euo pipefail
+          TARGET_ARGS=()
+          if [[ -n "$BUILD_TARGET" ]]; then
+            TARGET_ARGS=(--target "$BUILD_TARGET")
+          fi
+          pnpm --filter desktop tauri build --ci \
+            "${TARGET_ARGS[@]}" \
+            --config src-tauri/tauri.bundle.conf.json \
+            --config src-tauri/tauri.updater.conf.json
+
+      - name: Verify bundled sidecars & collect release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          node ./scripts/collect-release-assets.mjs \
+            --platform-key "${{ matrix.platform_key }}" \
+            --bundle-dir "${{ matrix.bundle_dir }}" \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --out-dir "release-staging/${{ matrix.platform_key }}" \
+            --require-updater-sig
+
+      - name: Upload verified platform release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          projectPath: apps/desktop
-          tagName: ${{ needs.prepare.outputs.tag_name }}
-          releaseName: "Bugle ${{ needs.prepare.outputs.tag_name }}"
-          releaseBody: |
-            ## Bugle ${{ needs.prepare.outputs.tag_name }}
+          name: release-assets-${{ matrix.platform_key }}
+          path: release-staging/${{ matrix.platform_key }}/*
+          if-no-files-found: error
+          retention-days: 7
 
-            Download the installer for your platform below, or update in-app from **Settings → Updates & Versions**.
-
-            ### Downloads
-            - **macOS (Apple Silicon, macOS 13+):** `*_aarch64.dmg`
-            - **macOS (Intel, macOS 13+):** `*_x64.dmg`
-            - **Windows (x64):** `*_x64-setup.exe` or `*_x64_en-US.msi`
-            - **Linux (x64):** `*_amd64.AppImage` or `*_amd64.deb`
-
-            ### Quick Install on macOS (1-line installer)
-            ```bash
-            curl -fsSL https://raw.githubusercontent.com/H-Huang/bugle/main/scripts/install-macos.sh | bash
-            ```
-
-            ### First-Launch Notes
-            - **Local models:** Speech and local AI models download automatically on first launch — no API key required.
-            - **macOS (manual DMG install):** Drag **Bugle.app** into **Applications**. If macOS shows an unverified/damaged warning on unsigned alpha builds, run once in Terminal (the 1-line installer above does this automatically):
-              ```bash
-              xattr -cr "/Applications/Bugle.app"
-              ```
-              *(Or open **System Settings → Privacy & Security** and click **Open Anyway**.)*
-            - **Windows (unsigned alpha build):** If SmartScreen appears, click **More info → Run anyway**.
-          releaseDraft: ${{ needs.prepare.outputs.draft == 'true' }}
-          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
-          args: ${{ steps.updater_args.outputs.args }}
-
-  sync-channel-manifest:
-    name: Mirror Prerelease Manifest to Rolling Channel Tag
-    needs: [prepare, publish-tauri]
-    if: ${{ needs.prepare.outputs.channel != 'stable' }}
+  finalize-release:
+    name: Assemble Manifest, Checksums & Atomic Publish
+    if: github.event_name == 'push'
+    needs: [prepare, build-bundles]
     environment: release-signing
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - name: Mirror latest.json to rolling beta/nightly tag
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Download all platform release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-assets-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate categorized release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
           REPO: ${{ github.repository }}
-          SRC_TAG: ${{ needs.prepare.outputs.tag_name }}
-          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          TAG: ${{ needs.prepare.outputs.tag_name }}
+          HAS_APPLE_SIGNING: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
         run: |
           set -euo pipefail
-          if [[ "$HAS_SIGNING_KEY" != "true" ]]; then
-            echo "TAURI_SIGNING_PRIVATE_KEY not configured; skipping channel mirror."
-            exit 0
+          GENERATED_NOTES="$(gh api "repos/${REPO}/releases/generate-notes" \
+            -f tag_name="$TAG" \
+            --jq '.body' 2>/dev/null || true)"
+
+          if [[ -z "$GENERATED_NOTES" ]]; then
+            GENERATED_NOTES="See the commit log for changes included in ${TAG}."
           fi
-          if ! gh release download "$SRC_TAG" --repo "$REPO" --pattern "latest.json" --output /tmp/latest.json; then
-            echo "No latest.json asset found on $SRC_TAG; skipping channel mirror."
+
+          # Plain changelog notes embedded inside `latest.json` for in-app UpdatesPanel display.
+          printf '%s\n' "$GENERATED_NOTES" > /tmp/updater-notes.md
+
+          MACOS_UNSIGNED_NOTE=""
+          if [[ "$HAS_APPLE_SIGNING" != "true" ]]; then
+            MACOS_UNSIGNED_NOTE=$'\n- **macOS (unsigned alpha build):** If macOS shows an unverified/damaged warning on manual DMG install, run once in Terminal (the 1-line installer above handles this automatically):\n  ```bash\n  xattr -cr "/Applications/Bugle.app"\n  ```\n  *(Or open **System Settings → Privacy & Security** and click **Open Anyway**.)*'
+          fi
+
+          cat > /tmp/release-body.md <<EOF
+          ## Bugle ${TAG}
+
+          ${GENERATED_NOTES}
+
+          ---
+
+          ### Downloads
+          - **macOS (Apple Silicon, macOS 13+):** \`*_aarch64.dmg\`
+          - **macOS (Intel, macOS 13+):** \`*_x64.dmg\`
+          - **Windows (x64):** \`*-setup.exe\` or \`*_x64_en-US.msi\`
+          - **Linux (x64):** \`*_amd64.AppImage\` or \`*_amd64.deb\`
+          - **Checksums:** \`SHA256SUMS.txt\`
+
+          ### Quick Install on macOS (1-line installer)
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install-macos.sh | bash
+          \`\`\`
+
+          ### First-Launch Notes
+          - **In-app updates:** Existing installs can update directly from **Settings → Updates & Versions**.
+          - **Local models:** Speech and local AI models download automatically on first launch — no API key required.${MACOS_UNSIGNED_NOTE}
+          - **Windows (unsigned build):** If SmartScreen appears, click **More info → Run anyway**.
+          EOF
+
+      - name: Assemble & validate latest.json and SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          node ./scripts/assemble-release-manifest.mjs \
+            --assets-dir release-assets \
+            --repo "${{ github.repository }}" \
+            --tag "${{ needs.prepare.outputs.tag_name }}" \
+            --expected-platforms "darwin-aarch64,darwin-x86_64,linux-x86_64,windows-x86_64" \
+            --notes-file /tmp/updater-notes.md \
+            --clean-fragments
+
+      - name: Create draft release, upload verified assets & finalize channel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag_name }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          LKG_VERIFIED: ${{ needs.prepare.outputs.lkg_verified }}
+        run: |
+          set -euo pipefail
+
+          # Always stage into a draft release first so users never see partial assets.
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$REPO" \
+              --draft \
+              --title "Bugle ${TAG}" \
+              --notes-file /tmp/release-body.md
+            gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
+          else
+            CREATE_ARGS=(
+              --draft
+              --title "Bugle ${TAG}"
+              --notes-file /tmp/release-body.md
+            )
+            if [[ "$PRERELEASE" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" release-assets/* --repo "$REPO" "${CREATE_ARGS[@]}"
+          fi
+
+          # Prerelease channels (beta / nightly) publish atomically once every platform is verified.
+          # Stable releases remain in draft for final maintainer review & manual publish.
+          if [[ "$CHANNEL" != "stable" ]]; then
+            gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease
+
+            if gh release view "$CHANNEL" --repo "$REPO" >/dev/null 2>&1; then
+              gh release upload "$CHANNEL" release-assets/latest.json --repo "$REPO" --clobber
+              gh release edit "$CHANNEL" --repo "$REPO" \
+                --notes "Rolling ${CHANNEL} updater manifest pointing to ${TAG}."
+            else
+              gh release create "$CHANNEL" release-assets/latest.json --repo "$REPO" \
+                --prerelease \
+                --title "Bugle (${CHANNEL} channel)" \
+                --notes "Rolling ${CHANNEL} updater manifest pointing to ${TAG}."
+            fi
+          fi
+
+          {
+            echo "### Release Summary — \`${TAG}\`"
+            echo "- **Channel:** \`${CHANNEL}\`"
+            echo "- **State:** $([[ "$CHANNEL" == "stable" ]] && echo "Draft (ready for review & publish)" || echo "Published atomically + mirrored to rolling \`${CHANNEL}\` manifest")"
+            echo "- **LKG CI Tag Verified:** \`${LKG_VERIFIED}\`"
+            echo "- **Platforms in \`latest.json\`:** \`darwin-aarch64\`, \`darwin-x86_64\`, \`linux-x86_64\`, \`windows-x86_64\`"
+            echo "- **Checksums:** \`SHA256SUMS.txt\` uploaded"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sync-beta-on-stable-publish:
+    name: Advance Rolling Beta Manifest After Stable Publish
+    if: >-
+      github.event_name == 'release' &&
+      !github.event.release.draft &&
+      !github.event.release.prerelease &&
+      startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Mirror stable latest.json to rolling beta tag if stable > beta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          STABLE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/stable /tmp/beta
+          if ! gh release download "$STABLE_TAG" --repo "$REPO" --pattern "latest.json" --output /tmp/stable/latest.json; then
+            echo "No latest.json on ${STABLE_TAG}; skipping beta channel sync."
             exit 0
           fi
 
-          if gh release view "$CHANNEL" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$CHANNEL" /tmp/latest.json --repo "$REPO" --clobber
-            gh release edit "$CHANNEL" --repo "$REPO" \
-              --notes "Rolling ${CHANNEL} updater manifest pointing to ${SRC_TAG}."
-          else
-            gh release create "$CHANNEL" /tmp/latest.json --repo "$REPO" \
-              --prerelease \
-              --title "Bugle (${CHANNEL} channel)" \
-              --notes "Rolling ${CHANNEL} updater manifest pointing to ${SRC_TAG}."
+          STABLE_VER="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("/tmp/stable/latest.json","utf8")).version)')"
+          SHOULD_ADVANCE="true"
+
+          if gh release download beta --repo "$REPO" --pattern "latest.json" --output /tmp/beta/latest.json 2>/dev/null; then
+            BETA_VER="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("/tmp/beta/latest.json","utf8")).version)')"
+            if ! node ./scripts/assemble-release-manifest.mjs --compare-semver "$STABLE_VER" "$BETA_VER"; then
+              echo "Rolling beta (${BETA_VER}) is already >= stable (${STABLE_VER}); keeping beta."
+              SHOULD_ADVANCE="false"
+            fi
+          fi
+
+          if [[ "$SHOULD_ADVANCE" == "true" ]]; then
+            if gh release view beta --repo "$REPO" >/dev/null 2>&1; then
+              gh release upload beta /tmp/stable/latest.json --repo "$REPO" --clobber
+              gh release edit beta --repo "$REPO" \
+                --notes "Rolling beta updater manifest advanced to stable ${STABLE_TAG}."
+            else
+              gh release create beta /tmp/stable/latest.json --repo "$REPO" \
+                --prerelease \
+                --title "Bugle (beta channel)" \
+                --notes "Rolling beta updater manifest advanced to stable ${STABLE_TAG}."
+            fi
+            echo "Advanced rolling beta manifest to ${STABLE_TAG}."
           fi

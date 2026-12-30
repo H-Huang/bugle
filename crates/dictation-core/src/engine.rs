@@ -24,7 +24,6 @@ pub fn default_vad_backend() -> Option<VadBackend> {
     DEFAULT_VAD_BACKEND.get().copied()
 }
 
-pub const MAX_LIVE_RECORDING_SAMPLES: usize = 16_000 * 600; // 10 minutes
 pub const LIVE_WINDOW_ROLLOVER_SAMPLES: usize = 16_000 * 16; // 16s per Whisper window (keeps autoregressive decode fast & well under 30s ctx)
 pub const LIVE_WINDOW_OVERLAP_SAMPLES: usize = 16_000 * 5; // 5s overlap so fast speech never drops uncommitted words
 pub const MAX_ROLLOVER_CARRYOVER_SAMPLES: usize = 16_000 * 10; // cap carry-over when lagged typing pulls overlap earlier
@@ -40,10 +39,6 @@ pub const MAX_FINAL_SINGLE_WORD_BACKSPACES: usize = 48;
 /// are never crossed.
 pub const MAX_FINAL_CLAUSE_BACKSPACES: usize = 140;
 
-/// Peak amplitude above quiet room/electronics floor (~0.002-0.009) indicating speech onset.
-pub const SPEECH_ONSET_PEAK: f32 = 0.015;
-/// Fallback peak amplitude for unusually quiet microphones after >= 1s of audio.
-pub const SPEECH_ONSET_FALLBACK_PEAK: f32 = 0.012;
 /// Minimum audio after speech onset before firing Pass #1 (350ms), preventing wasted GPU passes
 /// on 50ms keypress/breath plosives (e.g. "10.", "you", "").
 pub const MIN_SPEECH_AFTER_ONSET_SAMPLES: usize = 5_600;
@@ -201,15 +196,6 @@ pub fn find_speech_onset_sample(pcm_16k: &[f32]) -> Option<usize> {
         }
     }
     None
-}
-
-/// Returns true if `pcm` contains only quiet electronics/room noise with no new speech.
-pub fn is_idle_silence_slice(pcm: &[f32]) -> bool {
-    if pcm.is_empty() {
-        return true;
-    }
-    let (peak, rms) = pcm_peak_and_rms(pcm);
-    peak < IDLE_SILENCE_PEAK && rms < IDLE_SILENCE_RMS
 }
 
 /// Trims dead leading silence (>= 600ms) while preserving 200ms pre-roll before speech onset.
@@ -1618,11 +1604,6 @@ pub fn scan_speech_frame_bounds(pcm: &[f32], base_offset: usize) -> Option<(usiz
         SPEECH_FRAME_RMS,
         MIN_SUSTAINED_SPEECH_FRAMES,
     )
-}
-
-/// Returns true if `pcm` contains a sustained active speech burst (>= 60ms above room noise).
-pub fn has_active_speech(pcm: &[f32]) -> bool {
-    scan_speech_frame_bounds(pcm, 0).is_some()
 }
 
 /// Final audio transcription strategy when live dictation stops.

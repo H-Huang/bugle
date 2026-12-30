@@ -50,7 +50,6 @@ pub const BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES: usize = 640;
 /// tick so mid-utterance pacing avoids 3–6× wasted full-window PCM clones, gate+AGC passes, and
 /// Silero VAD scans while preserving 40 ms wake-up whenever idle, at onset/rollover, or whenever
 /// any auto-submit / keyword / Smart Turn / HUD-focus timer is active.
-#[allow(clippy::too_many_arguments)]
 pub fn live_snapshot_poll_delta_samples(
     hud_was_focused: bool,
     actively_streaming: bool,

@@ -20,14 +20,14 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
 echo "==> Building ${PRODUCT_NAME}.app ($MODE, id=$BUNDLE_ID, MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET)..."
 if [[ "$MODE" == "release" ]]; then
-  cargo build --release -p hud-llm-worker --bin bugle-llm
-  LLM_WORKER_BIN="$ROOT_DIR/target/release/bugle-llm"
-  pnpm --filter desktop tauri build --bundles app
+  node "$ROOT_DIR/scripts/stage-sidecars.mjs" --release
+  pnpm --filter desktop tauri build --bundles app \
+    --config src-tauri/tauri.bundle.conf.json
   APP_PATH="$ROOT_DIR/target/release/bundle/macos/${PRODUCT_NAME}.app"
 else
-  cargo build -p hud-llm-worker --bin bugle-llm
-  LLM_WORKER_BIN="$ROOT_DIR/target/debug/bugle-llm"
+  node "$ROOT_DIR/scripts/stage-sidecars.mjs" --debug
   pnpm --filter desktop tauri build --debug --bundles app \
+    --config src-tauri/tauri.bundle.conf.json \
     --config "{\"productName\":\"${PRODUCT_NAME}\",\"identifier\":\"${BUNDLE_ID}\"}"
   APP_PATH="$ROOT_DIR/target/debug/bundle/macos/${PRODUCT_NAME}.app"
 fi
@@ -37,14 +37,13 @@ if [[ ! -d "$APP_PATH" ]]; then
   exit 1
 fi
 
-if [[ -f "$LLM_WORKER_BIN" ]]; then
-  echo "==> Bundling bugle-llm worker into ${APP_PATH}/Contents/MacOS/"
-  cp "$LLM_WORKER_BIN" "${APP_PATH}/Contents/MacOS/bugle-llm"
-  chmod +x "${APP_PATH}/Contents/MacOS/bugle-llm"
-else
-  echo "Error: expected LLM worker binary not found at $LLM_WORKER_BIN" >&2
-  exit 1
-fi
+for sidecar in bugle-llm bugle-mcp; do
+  if [[ ! -x "${APP_PATH}/Contents/MacOS/${sidecar}" ]]; then
+    echo "Error: expected bundled sidecar missing or non-executable at ${APP_PATH}/Contents/MacOS/${sidecar}" >&2
+    exit 1
+  fi
+done
+echo "==> Verified bundled sidecars in ${APP_PATH}/Contents/MacOS/: bugle-llm, bugle-mcp"
 
 # Pick a stable code signing identity if available so macOS TCC permissions
 # (Screen Recording, Microphone, Speech Recognition) persist across rebuilds.

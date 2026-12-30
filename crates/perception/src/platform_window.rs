@@ -953,23 +953,6 @@ mod linux_backend {
         }
         false
     }
-
-    pub fn copy_png_cli_fallback(png_bytes: &[u8]) -> bool {
-        if is_wayland() && pipe_to_clipboard_cli("wl-copy", &["--type", "image/png"], png_bytes) {
-            return true;
-        }
-        if pipe_to_clipboard_cli(
-            "xclip",
-            &["-selection", "clipboard", "-t", "image/png"],
-            png_bytes,
-        ) {
-            return true;
-        }
-        if !is_wayland() && pipe_to_clipboard_cli("wl-copy", &["--type", "image/png"], png_bytes) {
-            return true;
-        }
-        false
-    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -978,26 +961,6 @@ fn copy_text_via_arboard(text: &str) -> bool {
         return false;
     };
     clipboard.set_text(text.to_string()).is_ok()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn copy_png_via_arboard(png_bytes: &[u8]) -> bool {
-    let Ok(decoded) = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
-        .or_else(|_| image::load_from_memory(png_bytes))
-    else {
-        return false;
-    };
-    let rgba = decoded.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    let Ok(mut clipboard) = arboard::Clipboard::new() else {
-        return false;
-    };
-    let img_data = arboard::ImageData {
-        width: width as usize,
-        height: height as usize,
-        bytes: std::borrow::Cow::Owned(rgba.into_raw()),
-    };
-    clipboard.set_image(img_data).is_ok()
 }
 
 #[cfg(target_os = "windows")]
@@ -1582,27 +1545,6 @@ pub fn copy_text_to_clipboard_transient_native(text: &str) -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         copy_text_to_clipboard_native(text)
-    }
-}
-
-/// Copies PNG image bytes onto the OS clipboard so Cmd+V / Ctrl+V pastes an image attachment.
-pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        crate::macos_ffi::macos_copy_png_to_clipboard(png_bytes)
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if linux_backend::copy_png_cli_fallback(png_bytes) {
-            return true;
-        }
-        copy_png_via_arboard(png_bytes)
-    }
-
-    #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
-    {
-        copy_png_via_arboard(png_bytes)
     }
 }
 

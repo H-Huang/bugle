@@ -84,7 +84,7 @@ pnpm dev
 │   └── hud-dev-dylib/        # Dev-only dynamic link shim for fast desktop rebuilds
 ├── features/                 # Dated feature brain-dumps (`YYYY-MM-DD.md`)
 ├── examples/tools/           # Starter tool.json & process tool plugins
-└── tools/whisper-lora/       # Optional local Whisper LoRA pipeline (Python)
+└── tools/voice-lora/         # Optional local Voice LoRA pipeline (Parakeet TDT & Whisper, Python)
 ```
 
 ---

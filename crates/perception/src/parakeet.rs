@@ -44,7 +44,7 @@ pub const PARAKEET_TDT_V2_LABEL: &str =
     "Parakeet TDT 0.6B v2 (English) — Recommended (~616 MB)";
 pub const PARAKEET_TDT_V2_DIRNAME: &str = "parakeet-tdt-0.6b-v2-int8";
 pub const PARAKEET_TDT_V2_SIZE_MB: u64 = 616;
-/// Optional Stage 2 personalized `decoder_joint` overlay produced by `whisper-lora parakeet train`.
+/// Optional Stage 2 personalized `decoder_joint` overlay produced by `voice-lora parakeet train`.
 /// Stored alongside stock `decoder_joint-model.int8.onnx` so rollback is instant and lossless.
 pub const PARAKEET_PERSONAL_DECODER_FILENAME: &str = "decoder_joint-personal.int8.onnx";
 
@@ -185,7 +185,6 @@ struct CachedParakeetEngine {
     /// loaded. Tracking the candidate fingerprint enables automatic hot-reload whenever a Stage 2
     /// overlay is promoted, updated, or reverted on disk without thrashing on a corrupt overlay.
     decoder_fingerprint: DecoderFileFingerprint,
-    using_personal_decoder: bool,
     _env: Environment,
     state: Mutex<ParakeetSessions>,
     last_used_ms: AtomicU64,
@@ -234,15 +233,6 @@ pub fn parakeet_personal_decoder_path() -> PathBuf {
 pub fn has_personal_parakeet_decoder() -> bool {
     let p = parakeet_personal_decoder_path();
     std::fs::metadata(&p).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
-}
-
-/// Returns `true` when the currently cached Parakeet engine is serving a personalized decoder.
-pub fn is_parakeet_using_personal_decoder() -> bool {
-    PARAKEET_CACHE
-        .get()
-        .and_then(|c| c.try_lock())
-        .and_then(|g| g.as_ref().map(|e| e.using_personal_decoder))
-        .unwrap_or(false)
 }
 
 /// Evicts the cached Parakeet ONNX sessions without poisoning process shutdown so the next
@@ -707,7 +697,6 @@ fn load_or_get_parakeet_engine() -> Result<Arc<CachedParakeetEngine>> {
     let engine = Arc::new(CachedParakeetEngine {
         model_dir: dir,
         decoder_fingerprint: current_fp,
-        using_personal_decoder,
         _env: env,
         state: Mutex::new(ParakeetSessions {
             encoder,

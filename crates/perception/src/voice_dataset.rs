@@ -13,6 +13,8 @@ use uuid::Uuid;
 const SAMPLE_RATE_16K: u32 = 16_000;
 const MIN_CLIP_SAMPLES: usize = 8_000; // 500ms
 const MAX_CLIP_SAMPLES: usize = 480_000; // 30s
+const TRIM_FRAME_SAMPLES: usize = 480; // 30ms at 16 kHz (matches voice-lora trim_silence)
+const TRIM_PAD_SAMPLES: usize = 5_600; // 350ms onset/offset padding so soft consonants survive
 const MAX_LEARNED_VOCAB_ENTRIES: usize = 200;
 const MAX_LEARNED_ALIASES: usize = 100;
 const MAX_CORRECTION_EXAMPLES: usize = 20;
@@ -229,6 +231,75 @@ fn write_bytes_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp_path);
     }
     res
+}
+
+/// Trims dead leading and trailing silence from a 16 kHz mono clip while preserving
+/// natural onset/offset padding (350 ms) and ignoring isolated single-frame clicks
+/// (<= 30 ms) sitting out in dead air.
+///
+/// Mirrors `voice_lora.dataset.trim_silence` so persisted WAVs stay compact, replay
+/// snappily in the Voice Dataset Inspector, and don't retain multi-second auto-submit
+/// silence tails. Returns the original slice untouched when energy is near-zero or
+/// trimming would shrink below `MIN_CLIP_SAMPLES`.
+pub fn trim_clip_outer_silence(pcm_16k: &[f32]) -> &[f32] {
+    let n_frames = pcm_16k.len() / TRIM_FRAME_SAMPLES;
+    if n_frames == 0 {
+        return pcm_16k;
+    }
+
+    let mut frame_rms = Vec::with_capacity(n_frames);
+    let mut peak_rms = 0.0_f32;
+    for idx in 0..n_frames {
+        let start = idx * TRIM_FRAME_SAMPLES;
+        let frame = &pcm_16k[start..start + TRIM_FRAME_SAMPLES];
+        let mean_sq = frame.iter().map(|s| s * s).sum::<f32>() / (TRIM_FRAME_SAMPLES as f32);
+        let rms = mean_sq.sqrt();
+        if rms > peak_rms {
+            peak_rms = rms;
+        }
+        frame_rms.push(rms);
+    }
+
+    if peak_rms < 1e-5 {
+        return pcm_16k;
+    }
+
+    let threshold = (peak_rms * 0.08).max(0.002);
+    let is_active = |i: usize| frame_rms[i] >= threshold;
+
+    // Require a sustained speech run (>= 3 consecutive 30 ms frames = 90 ms) so an isolated
+    // <= 30 ms key/mouse click during a trailing auto-submit pause — even if it straddles
+    // a 30 ms frame boundary and activates 2 adjacent frames — doesn't anchor the slice end
+    // and preserve seconds of dead air. Fall back to any single active frame for very short bursts.
+    let is_sustained = |i: usize| {
+        if !is_active(i) {
+            return false;
+        }
+        let run_left = i >= 2 && is_active(i - 2) && is_active(i - 1);
+        let run_mid = i >= 1 && i + 1 < n_frames && is_active(i - 1) && is_active(i + 1);
+        let run_right = i + 2 < n_frames && is_active(i + 1) && is_active(i + 2);
+        run_left || run_mid || run_right
+    };
+
+    let first_frame = (0..n_frames)
+        .find(|&i| is_sustained(i))
+        .or_else(|| (0..n_frames).find(|&i| is_active(i)));
+    let last_frame = (0..n_frames)
+        .rev()
+        .find(|&i| is_sustained(i))
+        .or_else(|| (0..n_frames).rev().find(|&i| is_active(i)));
+
+    let (Some(first), Some(last)) = (first_frame, last_frame) else {
+        return pcm_16k;
+    };
+
+    let start = (first * TRIM_FRAME_SAMPLES).saturating_sub(TRIM_PAD_SAMPLES);
+    let end = ((last + 1) * TRIM_FRAME_SAMPLES + TRIM_PAD_SAMPLES).min(pcm_16k.len());
+    let sliced = &pcm_16k[start..end];
+    if sliced.len() < MIN_CLIP_SAMPLES {
+        return pcm_16k;
+    }
+    sliced
 }
 
 fn append_line_private(path: &Path, line: &str) -> Result<()> {
@@ -900,9 +971,15 @@ impl VoiceDatasetStore {
     }
 
     /// Saves a single 16 kHz mono WAV clip + appends its metadata record to `manifest.jsonl`,
-    /// enforcing the rolling `max_storage_mb` budget. Returns `Ok(Some(clip_id))` when saved.
+    /// enforcing the rolling `max_storage_mb` budget. Trims dead leading/trailing silence (with
+    /// generous 350 ms onset/offset padding and isolated key-click rejection) before persisting.
+    /// Returns `Ok(Some(clip_id))` when saved.
     pub fn save_clip(&self, input: NewVoiceClipInput) -> Result<Option<String>> {
-        if input.pcm_16k.len() < MIN_CLIP_SAMPLES || input.pcm_16k.len() > MAX_CLIP_SAMPLES {
+        if input.pcm_16k.len() < MIN_CLIP_SAMPLES {
+            return Ok(None);
+        }
+        let pcm_to_save = trim_clip_outer_silence(&input.pcm_16k);
+        if pcm_to_save.len() < MIN_CLIP_SAMPLES || pcm_to_save.len() > MAX_CLIP_SAMPLES {
             return Ok(None);
         }
         let raw_final = input.raw_final_text.trim();
@@ -917,9 +994,9 @@ impl VoiceDatasetStore {
         let rel_path = format!("clips/{month_dir}/{id}.wav");
         let full_path = self.root_dir.join(&rel_path);
 
-        let written_bytes = write_wav_16khz_mono_private(&full_path, &input.pcm_16k)?;
+        let written_bytes = write_wav_16khz_mono_private(&full_path, pcm_to_save)?;
 
-        let duration_ms = ((input.pcm_16k.len() as u64) * 1000) / (SAMPLE_RATE_16K as u64);
+        let duration_ms = ((pcm_to_save.len() as u64) * 1000) / (SAMPLE_RATE_16K as u64);
         let label_quality = if input
             .polished_text
             .as_deref()
@@ -993,7 +1070,11 @@ impl VoiceDatasetStore {
         backend_id: &str,
         max_storage_mb: u32,
     ) -> Result<Option<String>> {
-        if pcm_16k.len() < MIN_CLIP_SAMPLES || pcm_16k.len() > MAX_CLIP_SAMPLES {
+        if pcm_16k.len() < MIN_CLIP_SAMPLES {
+            return Ok(None);
+        }
+        let pcm_to_save = trim_clip_outer_silence(pcm_16k);
+        if pcm_to_save.len() < MIN_CLIP_SAMPLES || pcm_to_save.len() > MAX_CLIP_SAMPLES {
             return Ok(None);
         }
         let ref_text = reference_text.trim();
@@ -1008,9 +1089,9 @@ impl VoiceDatasetStore {
         let rel_path = format!("clips/{month_dir}/{id}.wav");
         let full_path = self.root_dir.join(&rel_path);
 
-        let written_bytes = write_wav_16khz_mono_private(&full_path, pcm_16k)?;
+        let written_bytes = write_wav_16khz_mono_private(&full_path, pcm_to_save)?;
 
-        let duration_ms = ((pcm_16k.len() as u64) * 1000) / (SAMPLE_RATE_16K as u64);
+        let duration_ms = ((pcm_to_save.len() as u64) * 1000) / (SAMPLE_RATE_16K as u64);
         let lang = if language.trim().is_empty() {
             "en".to_string()
         } else {
@@ -1850,6 +1931,81 @@ mod tests {
         assert!(store.delete_clip(&id).unwrap());
         assert!(store.list_clips().is_empty());
         assert!(!store.delete_clip(&id).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trims_outer_silence_and_ignores_isolated_trailing_key_click() {
+        // 1.5s dead silence + 2.0s speech + 4.0s trailing silence with a single 20ms key click at +3.0s
+        let mut pcm = vec![0.0_f32; 16_000 * 7 + 8_000]; // 7.5s total
+        for i in (16_000 + 8_000)..(16_000 * 3 + 8_000) {
+            pcm[i] = ((i as f32) * 0.08).sin() * 0.18;
+        }
+        // Isolated 20ms click (320 samples < 2 frames) near the end of trailing silence
+        let click_start = 16_000 * 6 + 8_000;
+        for s in &mut pcm[click_start..click_start + 320] {
+            *s = 0.22;
+        }
+
+        let trimmed = trim_clip_outer_silence(&pcm);
+        let trimmed_secs = (trimmed.len() as f32) / 16_000.0;
+        // Expected: ~2.0s speech + 0.35s leading pad + 0.35s trailing pad ≈ 2.7s (NOT 7.5s!)
+        assert!(
+            (2.5..=2.95).contains(&trimmed_secs),
+            "expected ~2.7s trimmed clip, got {trimmed_secs:.2}s"
+        );
+
+        // Internal pause between two spoken phrases must be preserved intact.
+        let mut two_clauses = vec![0.0_f32; 16_000 * 6];
+        for i in 16_000..(16_000 * 2) {
+            two_clauses[i] = ((i as f32) * 0.07).sin() * 0.15;
+        }
+        for i in (16_000 * 3 + 8_000)..(16_000 * 4 + 8_000) {
+            two_clauses[i] = ((i as f32) * 0.07).sin() * 0.15;
+        }
+        let trimmed_two = trim_clip_outer_silence(&two_clauses);
+        let two_secs = (trimmed_two.len() as f32) / 16_000.0;
+        // Speech spans 1.0s..4.5s (3.5s) + 0.7s pads ≈ 4.2s
+        assert!(
+            (4.0..=4.45).contains(&two_secs),
+            "internal pause should be preserved (~4.2s), got {two_secs:.2}s"
+        );
+
+        // Guard: pure silence stays untouched (never panics or empties).
+        let silent = vec![0.0_f32; 16_000];
+        assert_eq!(trim_clip_outer_silence(&silent).len(), 16_000);
+
+        // End-to-end save_clip stores trimmed duration in manifest.jsonl.
+        let (dir, store) = temp_store();
+        let saved_id = store
+            .save_clip(NewVoiceClipInput {
+                pcm_16k: pcm,
+                speaker_id: "local-user".to_string(),
+                language: "en".to_string(),
+                streaming_model: None,
+                final_model: "parakeet-tdt-0.6b-v2".to_string(),
+                beam_size: 1,
+                raw_streaming_text: None,
+                raw_final_text: "Trim the trailing silence automatically.".to_string(),
+                polished_text: None,
+                avg_token_prob: Some(0.95),
+                min_token_prob: Some(0.88),
+                initial_prompt_used: None,
+                app_category: "code".to_string(),
+                max_storage_mb: 100,
+            })
+            .unwrap()
+            .expect("trimmed clip should save");
+        let rec = store
+            .list_clips()
+            .into_iter()
+            .find(|c| c.id == saved_id)
+            .expect("saved record");
+        assert!(
+            rec.duration_ms >= 2500 && rec.duration_ms <= 3000,
+            "persisted clip duration should reflect trimmed audio (~2700ms), got {}ms",
+            rec.duration_ms
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

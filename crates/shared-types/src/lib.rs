@@ -2114,6 +2114,60 @@ pub struct AppSettings {
     /// Feature-gated Ghost Cursor sidecar & visual action settings (off by default).
     #[serde(default)]
     pub ghost_cursor: GhostCursorSettings,
+    /// Multi-day Work Brief (for Ask HUD) and parallel-agent Thread Catch-Up / live title settings.
+    #[serde(default)]
+    pub work_context: WorkContextSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAlias {
+    /// Raw workspace/repo folder slug (e.g. `"my-old-repo"`).
+    pub alias: String,
+    /// User-preferred canonical display name (e.g. `"My Product"`).
+    pub name: String,
+    /// Optional 1-line project mission or description.
+    #[serde(default)]
+    pub mission: String,
+}
+
+fn default_reentry_away_mins() -> u32 {
+    3
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkContextSettings {
+    /// Inject a compiled multi-day Work Brief (`Projects -> Themes -> Active Threads`) into
+    /// Ask HUD whenever you ask what you're working on or what your priorities are.
+    #[serde(default = "default_true")]
+    pub work_brief_enabled: bool,
+    /// Show a compact, auto-dismissing Re-Entry Catch-Up HUD card when switching back to an
+    /// agent thread you've been away from for at least `reentry_away_mins` minutes.
+    #[serde(default = "default_true")]
+    pub thread_reentry_card_enabled: bool,
+    /// Minimum minutes away from an agent thread before showing a Re-Entry Catch-Up card.
+    #[serde(default = "default_reentry_away_mins")]
+    pub reentry_away_mins: u32,
+    /// Opt-in: automatically update drifted Orca / Antigravity thread titles when Bugle compiles
+    /// a fresher topic title. Never overwrites titles manually edited by the user.
+    #[serde(default)]
+    pub auto_rename_agent_threads: bool,
+    /// Optional user-defined workspace folder -> canonical project name & mission pins.
+    #[serde(default)]
+    pub project_aliases: Vec<ProjectAlias>,
+}
+
+impl Default for WorkContextSettings {
+    fn default() -> Self {
+        Self {
+            work_brief_enabled: true,
+            thread_reentry_card_enabled: true,
+            reentry_away_mins: default_reentry_away_mins(),
+            auto_rename_agent_threads: false,
+            project_aliases: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -2516,6 +2570,7 @@ impl Default for AppSettings {
             trace_sharing: TraceSharingConfig::default(),
             updater: UpdaterSettings::default(),
             ghost_cursor: GhostCursorSettings::default(),
+            work_context: WorkContextSettings::default(),
         }
     }
 }

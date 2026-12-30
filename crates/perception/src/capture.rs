@@ -23,10 +23,6 @@ impl CapturedFrame {
     pub fn to_base64(&self) -> String {
         base64::engine::general_purpose::STANDARD.encode(&self.bytes)
     }
-
-    pub fn to_data_url(&self) -> String {
-        format!("data:{};base64,{}", self.mime_type, self.to_base64())
-    }
 }
 
 /// Result of a fast Tier-0 screen probe that computes a 64-bit dHash directly on the raw RGBA
@@ -967,21 +963,10 @@ impl DefaultScreenCapturer {
         })
     }
 
-    /// Capture a single specific window cropped to its bounds (works for focused apps,
-    /// recent background windows like Chrome behind Orca, and Computer HUD itself).
-    pub fn capture_target_window(
-        &self,
-        target_pid: Option<u32>,
-        app_name_hint: Option<&str>,
-        title_hint: Option<&str>,
-    ) -> Result<CapturedFrame> {
-        self.capture_target_window_guarded(target_pid, app_name_hint, title_hint, |_, _| true)?
-            .ok_or_else(|| anyhow!("target window rejected by capture guard"))
-    }
-
-    /// Like `capture_target_window`, but evaluates `allow(live_app_name, live_title)` on the
-    /// matched window *before* capturing pixels. Returns `Ok(None)` when `allow` returns
-    /// `false` (e.g. PrivacyGuard rejected a background window that navigated to a sensitive page).
+    /// Captures a single specific window cropped to its bounds, evaluating
+    /// `allow(live_app_name, live_title)` on the matched window *before* capturing pixels.
+    /// Returns `Ok(None)` when `allow` returns `false` (e.g. PrivacyGuard rejected a background
+    /// window that navigated to a sensitive page).
     pub fn capture_target_window_guarded<F>(
         &self,
         target_pid: Option<u32>,
@@ -1118,86 +1103,6 @@ impl DefaultScreenCapturer {
             self.max_dimension,
         );
         encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality).map(Some)
-    }
-
-    /// Lightweight pure-in-memory window capture for on-demand OCR (e.g. Anchor Pill browser
-    /// page summarization). Skips thumbnail generation and never writes to disk or clobbers
-    /// `latest.jpg`.
-    pub fn capture_target_window_jpeg_in_memory(
-        &self,
-        target_pid: Option<u32>,
-        app_name_hint: Option<&str>,
-        title_hint: Option<&str>,
-        active_window: Option<&ActiveWindowInfo>,
-    ) -> Result<Vec<u8>> {
-        if let Ok(chosen) = Self::find_target_window(target_pid, app_name_hint, title_hint) {
-            if let Ok(rgba) = chosen.capture_image() {
-                let (orig_w, orig_h) = rgba.dimensions();
-                let raw = rgba.as_raw();
-                let stride = orig_w as usize * 4;
-                let (rgb, width, height) = downsample_strided_pixels_to_rgb(
-                    raw,
-                    orig_w,
-                    orig_h,
-                    4,
-                    stride,
-                    false,
-                    self.max_dimension,
-                );
-                return encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality);
-            }
-        }
-
-        #[cfg(target_os = "macos")]
-        if let Some(frame) = crate::macos_ffi::macos_capture_display_bgra(
-            active_window_center(active_window),
-            self.max_dimension,
-        ) {
-            if self.max_dimension == 0
-                || (frame.width() <= self.max_dimension && frame.height() <= self.max_dimension)
-            {
-                if let Some(bytes) = crate::macos_ffi::macos_encode_strided_rgba_jpeg(
-                    frame.as_bytes(),
-                    frame.width(),
-                    frame.height(),
-                    frame.bytes_per_row(),
-                    frame.is_bgra(),
-                    self.jpeg_quality,
-                ) {
-                    return Ok(bytes);
-                }
-            }
-            let (rgb, width, height) = downsample_strided_pixels_to_rgb(
-                frame.as_bytes(),
-                frame.width(),
-                frame.height(),
-                4,
-                frame.bytes_per_row(),
-                frame.is_bgra(),
-                self.max_dimension,
-            );
-            return encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality);
-        }
-
-        let monitors = xcap::Monitor::all().context("failed to enumerate displays via xcap")?;
-        if monitors.is_empty() {
-            return Err(anyhow!("no displays found"));
-        }
-        let chosen = select_monitor(&monitors, active_window);
-        let rgba = chosen
-            .capture_image()
-            .context("failed to capture display image for OCR")?;
-        let (orig_w, orig_h) = rgba.dimensions();
-        let (rgb, width, height) = downsample_strided_pixels_to_rgb(
-            rgba.as_raw(),
-            orig_w,
-            orig_h,
-            4,
-            orig_w as usize * 4,
-            false,
-            self.max_dimension,
-        );
-        encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality)
     }
 }
 
@@ -1415,122 +1320,9 @@ impl ScreenCapturer for DefaultScreenCapturer {
     }
 }
 
-/// Fast screenshot capture of the active display as PNG bytes for direct clipboard image paste.
-/// Uses single-pass integer BGRA/RGBA->RGB downsampling and fast PNG compression for crisp text.
-pub fn capture_screen_png(
-    active_window: Option<&ActiveWindowInfo>,
-    max_dimension: u32,
-) -> Result<(Vec<u8>, u32, u32, Option<String>)> {
-    capture_screen_png_excluding(active_window, max_dimension, &[])
-}
-
-pub fn capture_screen_png_excluding(
-    active_window: Option<&ActiveWindowInfo>,
-    max_dimension: u32,
-    excluded: &[ExcludedWindow],
-) -> Result<(Vec<u8>, u32, u32, Option<String>)> {
-    #[cfg(target_os = "macos")]
-    let macos_rgb = {
-        let excluded_ids: Vec<u32> = excluded
-            .iter()
-            .map(|w| w.window_id)
-            .filter(|&id| id != 0)
-            .collect();
-        crate::macos_ffi::macos_capture_display_bgra_excluding(
-            active_window_center(active_window),
-            max_dimension,
-            &excluded_ids,
-        )
-        .map(|frame| {
-            downsample_strided_pixels_to_rgb(
-                frame.as_bytes(),
-                frame.width(),
-                frame.height(),
-                4,
-                frame.bytes_per_row(),
-                frame.is_bgra(),
-                max_dimension,
-            )
-        })
-    };
-    #[cfg(not(target_os = "macos"))]
-    let macos_rgb: Option<(Vec<u8>, u32, u32)> = None;
-
-    let (rgb, width, height) = if let Some(res) = macos_rgb {
-        res
-    } else {
-        let monitors = xcap::Monitor::all().context("failed to enumerate displays via xcap")?;
-        if monitors.is_empty() {
-            return Err(anyhow!("no displays found"));
-        }
-        let chosen = select_monitor(&monitors, active_window);
-        let mut rgba = chosen
-            .capture_image()
-            .context("failed to capture display image (check Screen Recording permission)")?;
-        let (orig_w, orig_h) = rgba.dimensions();
-        if !excluded.is_empty() {
-            let mx = chosen.x().unwrap_or(0);
-            let my = chosen.y().unwrap_or(0);
-            let mw = chosen.width().unwrap_or(orig_w);
-            let mh = chosen.height().unwrap_or(orig_h);
-            mask_excluded_window_rects(
-                rgba.as_mut(),
-                orig_w,
-                orig_h,
-                orig_w as usize * 4,
-                mx,
-                my,
-                mw,
-                mh,
-                excluded,
-            );
-        }
-        downsample_pixels_to_rgb(rgba.as_raw(), orig_w, orig_h, 4, max_dimension)
-    };
-
-    let mut png_bytes = Vec::with_capacity((width as usize * height as usize) / 2);
-    {
-        use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
-        use image::ImageEncoder;
-        let encoder = PngEncoder::new_with_quality(
-            &mut png_bytes,
-            CompressionType::Fast,
-            PngFilter::Sub,
-        );
-        encoder
-            .write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)
-            .context("failed to encode screenshot PNG")?;
-    }
-
-    let snapshot_dir = dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join(shared_types::brand::APP_SLUG)
-        .join("snapshots");
-    let saved_path = if create_private_dir_all(&snapshot_dir).is_ok() {
-        let latest = snapshot_dir.join("latest.png");
-        let latest_tmp = snapshot_dir.join(format!(".latest-{}.png.tmp", uuid::Uuid::new_v4()));
-        if write_private_bytes(&latest_tmp, &png_bytes).is_ok()
-            && std::fs::rename(&latest_tmp, &latest).is_ok()
-        {
-            Some(latest.to_string_lossy().into_owned())
-        } else {
-            let _ = std::fs::remove_file(&latest_tmp);
-            None
-        }
-    } else {
-        None
-    };
-
-    Ok((png_bytes, width, height, saved_path))
-}
-
 /// Ultra-fast live preview capture: grabs the active display and downsamples directly
 /// BGRA/RGBA->440px RGB via integer bilinear interpolation (zero intermediate full-res copies,
 /// no disk I/O, no full-res encode, no OCR).
-pub fn capture_fast_preview(active_window: Option<&ActiveWindowInfo>) -> Result<(String, u32, u32)> {
-    capture_fast_preview_excluding(active_window, &[])
-}
-
 pub fn capture_fast_preview_excluding(
     active_window: Option<&ActiveWindowInfo>,
     excluded: &[ExcludedWindow],

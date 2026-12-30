@@ -1091,13 +1091,6 @@ pub(crate) fn spawn_orca_agent_poller(state: AppState) {
 
                         if should_notify {
                             let ctx_key = agent.context_key();
-                            if is_currently_focused_on_context_key(&poller_state, &ctx_key) {
-                                tracing::debug!(
-                                    session_id = %agent.orca_session_id,
-                                    "Orca agent finished while already focused; skipping notification"
-                                );
-                                continue;
-                            }
                             let (priority, reason, preview) = if is_blocked {
                                 (
                                     AttentionPriority::Blocked,
@@ -1136,9 +1129,51 @@ pub(crate) fn spawn_orca_agent_poller(state: AppState) {
                                 )
                             };
 
-                            let req = build_orca_agent_attention_request(
-                                agent, priority, reason, preview,
+                            let thread_key = match agent
+                                .terminal_handle
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                Some(handle) => format!("orca:{handle}"),
+                                None => format!("orca:agent:{}", agent.orca_session_id),
+                            };
+                            let display_src = agent
+                                .display_subtitle()
+                                .map(|s| format!("Orca · {s}"))
+                                .unwrap_or_else(|| "Orca".to_string());
+                            let (live_title, enriched_preview) =
+                                crate::work_context::observe_agent_thread_turn(
+                                    &poller_state,
+                                    &thread_key,
+                                    Some(ctx_key.clone()),
+                                    "orca",
+                                    &display_src,
+                                    &agent.display_title(),
+                                    &preview,
+                                    reason,
+                                    crate::work_context::ThreadRenameTarget::Orca(Box::new(
+                                        agent.clone(),
+                                    )),
+                                );
+
+                            if is_currently_focused_on_context_key(&poller_state, &ctx_key) {
+                                tracing::debug!(
+                                    session_id = %agent.orca_session_id,
+                                    "Orca agent finished while already focused; updated catch-up card, skipping notification"
+                                );
+                                continue;
+                            }
+
+                            let mut req = build_orca_agent_attention_request(
+                                agent,
+                                priority,
+                                reason,
+                                enriched_preview,
                             );
+                            if !live_title.trim().is_empty() {
+                                req.title = live_title;
+                            }
                             if let Err(err) = upsert_item(&poller_state, req) {
                                 tracing::warn!(
                                     %err,
@@ -1388,6 +1423,38 @@ pub(crate) fn spawn_external_agent_poller(state: AppState) {
                 next_phases.insert(session.session_id.clone(), next_phase);
 
                 if should_notify {
+                    let (_prio, ext_reason, ext_preview) = session.classify_attention();
+                    let display_src = session
+                        .workspace_name()
+                        .map(|ws| format!("{} · {ws}", session.kind.display_name()))
+                        .unwrap_or_else(|| session.kind.display_name().to_string());
+                    let rename_target = if session.kind == adapters::ExternalAgentKind::Antigravity {
+                        adapters::extract_antigravity_conversation_id(&session.session_id)
+                            .map(|cid| crate::work_context::ThreadRenameTarget::Antigravity {
+                                conversation_id: cid.to_string(),
+                            })
+                            .unwrap_or(crate::work_context::ThreadRenameTarget::None)
+                    } else {
+                        crate::work_context::ThreadRenameTarget::None
+                    };
+                    let raw_msg = session
+                        .last_assistant_message
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&ext_preview);
+                    let (live_title, enriched_preview) =
+                        crate::work_context::observe_agent_thread_turn(
+                            &poller_state,
+                            &session.dedup_key(),
+                            None,
+                            session.kind.source_id(),
+                            &display_src,
+                            &session.title,
+                            raw_msg,
+                            &ext_reason,
+                            rename_target,
+                        );
+
                     let (resolved_app, resolved_pid, title_filter) =
                         resolve_external_agent_focus_target(&visible_windows, session);
                     if is_currently_focused_on_external_session(
@@ -1399,11 +1466,15 @@ pub(crate) fn spawn_external_agent_poller(state: AppState) {
                         tracing::debug!(
                             session_id = %session.session_id,
                             app = %resolved_app,
-                            "External agent finished while already focused; skipping notification"
+                            "External agent finished while already focused; updated catch-up card, skipping notification"
                         );
                         continue;
                     }
-                    let req = build_external_agent_attention_request(session, &visible_windows);
+                    let mut req = build_external_agent_attention_request(session, &visible_windows);
+                    if !live_title.trim().is_empty() {
+                        req.title = live_title;
+                    }
+                    req.preview = enriched_preview;
                     if let Err(err) = upsert_item(&poller_state, req) {
                         tracing::warn!(
                             %err,

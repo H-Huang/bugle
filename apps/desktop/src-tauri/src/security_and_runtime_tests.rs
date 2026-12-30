@@ -82,6 +82,7 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         store,
         attention_queue: Arc::new(RwLock::new(shared_types::AttentionQueueState::new())),
         thread_watches: Arc::new(crate::attention::ThreadWatchManager::new()),
+        work_context: Arc::new(crate::work_context::WorkContextRuntime::new()),
         voice_dataset,
         user_profile: Arc::new(desktop_core::user_profile::UserProfileStore::new(
             tmp_dir.to_path_buf(),
@@ -166,7 +167,6 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         ptt_release_pending: Arc::new(AtomicBool::new(false)),
         mode_lock: Arc::new(tokio::sync::Mutex::new(())),
         voice_session_gen: Arc::new(AtomicU64::new(0)),
-        manual_context_session_gen: Arc::new(AtomicU64::new(0)),
         voice_stopping: Arc::new(AtomicBool::new(false)),
         watcher_notify: Arc::new(tokio::sync::Notify::new()),
         whisper_preload_task: Arc::new(Mutex::new(None)),

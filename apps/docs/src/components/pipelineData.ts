@@ -12,7 +12,7 @@ export type PipelineNodeId =
 
 export type JourneyId = "all" | "typing" | "ask" | "record" | "mcp";
 
-export interface SubPart {
+interface SubPart {
   id: string;
   label: string;
   tag: string;
@@ -39,7 +39,7 @@ export interface PipelineNode {
   subParts: SubPart[];
 }
 
-export interface JourneyMode {
+interface JourneyMode {
   id: JourneyId;
   label: string;
   activeNodes: PipelineNodeId[];

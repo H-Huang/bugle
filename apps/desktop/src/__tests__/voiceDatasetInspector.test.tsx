@@ -19,7 +19,10 @@ import VoiceDatasetInspectorApp, {
   computeWordDiff,
   filterInspectorClips,
 } from "../settings/VoiceDatasetInspectorApp";
-import { extractWavWaveformPeaks } from "../lib/audioPlayback";
+import {
+  analyzeWavWaveform,
+  extractWavWaveformPeaks,
+} from "../lib/audioPlayback";
 
 function makeSyntheticWavBase64(sampleCount = 480): string {
   const bytes = new Uint8Array(44 + sampleCount * 2);
@@ -260,6 +263,39 @@ describe("VoiceDatasetInspectorApp", () => {
     const firstHalfAvg = peaks.slice(0, 8).reduce((a, b) => a + b, 0) / 8;
     const secondHalfAvg = peaks.slice(8).reduce((a, b) => a + b, 0) / 8;
     expect(secondHalfAvg).toBeGreaterThan(firstHalfAvg * 2);
+
+    // Speech window detection isolates a 2s speech burst inside a 6s clip with 4s trailing silence.
+    const totalSamples = 16000 * 6;
+    const bytes = new Uint8Array(44 + totalSamples * 2);
+    const view = new DataView(bytes.buffer);
+    const writeStr = (off: number, s: string) => {
+      for (let i = 0; i < s.length; i++) bytes[off + i] = s.charCodeAt(i);
+    };
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + totalSamples * 2, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 16000, true);
+    view.setUint32(28, 32000, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, totalSamples * 2, true);
+    // Speech from 0.5s to 2.5s; dead silence from 2.5s to 6.0s
+    for (let i = 8000; i < 40000; i++) {
+      view.setInt16(44 + i * 2, Math.round(Math.sin((i / 8) * Math.PI) * 18000), true);
+    }
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    const analysis = analyzeWavWaveform(btoa(bin), 48);
+    expect(analysis).not.toBeNull();
+    expect(analysis!.durationSecs).toBeCloseTo(6.0, 1);
+    expect(analysis!.speechStartSecs).toBeLessThan(0.6);
+    expect(analysis!.speechEndSecs).toBeGreaterThan(2.4);
+    expect(analysis!.speechEndSecs).toBeLessThan(3.1);
   });
 
   it("shows live animated playing indicator and waveform scrubber during audio playback", async () => {

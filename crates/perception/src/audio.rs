@@ -285,8 +285,6 @@ enum AudioCmd {
     /// into active PTT streaming with zero clipped first syllables, resetting VAD so no duplicate
     /// batch segment is emitted.
     StartFromVad(mpsc::Sender<Result<usize>>),
-    Snapshot(mpsc::Sender<Result<(Vec<u8>, f32)>>),
-    SnapshotPcm(mpsc::Sender<Result<Vec<f32>>>),
     SnapshotPcmTail {
         max_samples: usize,
         reply_tx: mpsc::Sender<Result<(usize, Vec<f32>)>>,
@@ -385,7 +383,6 @@ pub struct AudioRecorderHandle {
     external_sys_rms_bits: Arc<AtomicU32>,
     vad_progress_packed: Arc<AtomicU64>,
     dev_ring: DevRingShared,
-    vad_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
     vad_pcm_tx: tokio::sync::broadcast::Sender<(u64, Vec<f32>)>,
 }
 
@@ -401,7 +398,6 @@ impl AudioRecorderHandle {
             privacy_paused: Arc::new(AtomicBool::new(false)),
             len_samples: Arc::new(AtomicU32::new(0)),
         };
-        let (vad_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(8);
         let (vad_pcm_tx, _) = tokio::sync::broadcast::channel::<(u64, Vec<f32>)>(16);
 
         let rec_flag = recording.clone();
@@ -409,7 +405,6 @@ impl AudioRecorderHandle {
         let ext_sys_rms_ref = external_sys_rms_bits.clone();
         let vad_progress_ref = vad_progress_packed.clone();
         let dev_ring_ref = dev_ring.clone();
-        let vad_sender = vad_tx.clone();
         let vad_pcm_sender = vad_pcm_tx.clone();
 
         std::thread::Builder::new()
@@ -423,7 +418,6 @@ impl AudioRecorderHandle {
                     ext_sys_rms_ref,
                     vad_progress_ref,
                     dev_ring_ref,
-                    vad_sender,
                     vad_pcm_sender,
                 );
             })
@@ -436,7 +430,6 @@ impl AudioRecorderHandle {
             external_sys_rms_bits,
             vad_progress_packed,
             dev_ring,
-            vad_tx,
             vad_pcm_tx,
         }
     }
@@ -444,10 +437,6 @@ impl AudioRecorderHandle {
     /// Tear-free lock-free read of `(vad_epoch, active_vad_16k_sample_count)` for zero-cost interim polling.
     pub fn vad_progress(&self) -> (u64, usize) {
         unpack_speech_progress(self.vad_progress_packed.load(Ordering::Relaxed))
-    }
-
-    pub fn subscribe_vad_segments(&self) -> tokio::sync::broadcast::Receiver<Vec<u8>> {
-        self.vad_tx.subscribe()
     }
 
     /// Subscribe to finalized VAD speech segments as `(epoch, pcm_16k_mono)` (zero WAV overhead).
@@ -573,27 +562,6 @@ impl AudioRecorderHandle {
             .map_err(|_| anyhow!("timed out promoting VAD stream into live dictation"))?
     }
 
-    pub fn snapshot_wav(&self) -> Result<(Vec<u8>, f32)> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(AudioCmd::Snapshot(reply_tx))
-            .map_err(|_| anyhow!("audio capture thread stopped"))?;
-        reply_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .map_err(|_| anyhow!("timed out snapshotting live audio"))?
-    }
-
-    /// Non-destructive live snapshot directly as 16kHz mono f32 PCM (skips WAV encode/decode).
-    pub fn snapshot_pcm_16khz(&self) -> Result<Vec<f32>> {
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(AudioCmd::SnapshotPcm(reply_tx))
-            .map_err(|_| anyhow!("audio capture thread stopped"))?;
-        reply_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .map_err(|_| anyhow!("timed out snapshotting live PCM"))?
-    }
-
     /// Non-destructive live snapshot of only the most recent `max_samples` of 16kHz mono f32 PCM
     /// along with the monotonic total sample count recorded in the active session so callers can
     /// detect fresh audio arrival even after the tail window saturates at `max_samples`.
@@ -620,21 +588,9 @@ impl AudioRecorderHandle {
             .map(|(_, pcm)| pcm)
     }
 
-    /// Snapshot PTT 16kHz PCM only when enough new audio arrived within `[min_samples, max_samples]`.
-    /// Avoids cloning & gain-boosting megabytes of PCM when waiting for the next delta or over cap.
-    pub fn snapshot_pcm_16khz_if_ready(
-        &self,
-        min_samples: usize,
-        prev_samples: usize,
-        min_delta: usize,
-        max_samples: usize,
-    ) -> Result<(usize, Option<Vec<f32>>)> {
-        self.snapshot_pcm_16khz_window_if_ready(0, min_samples, prev_samples, min_delta, max_samples)
-    }
-
-    /// Windowed variant of `snapshot_pcm_16khz_if_ready`: clones and gain-boosts only
-    /// `&ptt_pcm_16k[window_start..]` while reporting the full recording length so long
-    /// live dictations stay O(window) instead of O(N²).
+    /// Windowed live PTT PCM snapshot: clones and gain-boosts only `&ptt_pcm_16k[window_start..]`
+    /// when enough new audio arrived within `[min_samples, max_samples]`, while reporting the full
+    /// recording length so long live dictations stay O(window) instead of O(N²).
     pub fn snapshot_pcm_16khz_window_if_ready(
         &self,
         window_start: usize,
@@ -923,18 +879,6 @@ pub fn evaluate_always_on_wake_gate(
     }
 }
 
-/// Stricter speech gate for Always-On standby wake combining:
-/// 1. Near-field sliding-frame RMS & duration floor (`check_always_on_wake_rms`)
-/// 2. Higher-continuity Silero VAD check (`3` consecutive 32 ms frames @ 0.40 normal;
-///    `6` frames @ 0.55 when system audio is actively speaking without Owner Voice Lock).
-pub fn passes_always_on_wake_gate(
-    pcm_16k: &[f32],
-    vad_threshold: f32,
-    system_audio_active: bool,
-) -> bool {
-    evaluate_always_on_wake_gate(pcm_16k, vad_threshold, system_audio_active).is_ok()
-}
-
 /// Full Always-On wake gate returning a structured rejection reason when pre-AGC near-field
 /// SNR/distance filtering, post-AGC continuity check, or Silero VAD confirmation fails.
 pub fn evaluate_always_on_wake_gate_with_stats(
@@ -958,16 +902,6 @@ pub fn evaluate_always_on_wake_gate_with_stats(
         return Err(AlwaysOnWakeGateRejection::RawNearField);
     }
     evaluate_always_on_wake_gate(&snapshot.pcm_16k, vad_threshold, system_audio_active)
-}
-
-/// Full Always-On wake gate combining pre-AGC near-field SNR/distance filtering, post-AGC
-/// continuity check, and Silero VAD human-speech confirmation.
-pub fn passes_always_on_wake_gate_with_stats(
-    snapshot: &VadWakeSnapshot,
-    vad_threshold: f32,
-    system_audio_active: bool,
-) -> bool {
-    evaluate_always_on_wake_gate_with_stats(snapshot, vad_threshold, system_audio_active).is_ok()
 }
 
 /// Returns `true` when `vad_epoch` must advance after a `vad_chunker.push` tick.
@@ -1003,7 +937,6 @@ fn passes_silero_record_gate(pcm_16k: &[f32]) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn audio_thread_loop(
     rx: mpsc::Receiver<AudioCmd>,
     recording: Arc<AtomicBool>,
@@ -1011,7 +944,6 @@ fn audio_thread_loop(
     external_sys_rms_bits: Arc<AtomicU32>,
     vad_progress_packed: Arc<AtomicU64>,
     dev_ring_shared: DevRingShared,
-    vad_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
     vad_pcm_tx: tokio::sync::broadcast::Sender<(u64, Vec<f32>)>,
 ) {
     let dev_ring_enabled_flag = dev_ring_shared.enabled;
@@ -1243,72 +1175,6 @@ fn audio_thread_loop(
                     recording.store(true, Ordering::Relaxed);
                     let _ = reply_tx.send(Ok(seed_len));
                 }
-            }
-            Ok(AudioCmd::Snapshot(reply_tx)) => {
-                if !manual_ptt_active {
-                    let _ = reply_tx.send(Ok((Vec::new(), 0.0)));
-                    continue;
-                }
-                let effective_sr = active_stream
-                    .as_ref()
-                    .map(|s| s.effective_sample_rate(sample_rate))
-                    .unwrap_or(sample_rate);
-                flush_ptt_tail(
-                    &buffer,
-                    &mut drain_scratch,
-                    &mut ptt_pcm_16k,
-                    &mut dev_ring,
-                    dev_ring_privacy_paused.load(Ordering::Relaxed),
-                    &dev_ring_len_samples,
-                    effective_sr,
-                    channels,
-                    false,
-                );
-                if ptt_pcm_16k.is_empty() {
-                    let _ = reply_tx.send(Ok((Vec::new(), 0.0)));
-                    continue;
-                }
-                let mut boosted = ptt_pcm_16k.clone();
-                process_mic_pcm_with_tracker(
-                    &mut boosted,
-                    base_vad_threshold,
-                    Some(&mut mic_level_tracker),
-                );
-                let duration_secs = boosted.len() as f32 / TARGET_SAMPLE_RATE as f32;
-                let res = encode_pcm_16khz_to_wav(&boosted).map(|wav| (wav, duration_secs));
-                let _ = reply_tx.send(res);
-            }
-            Ok(AudioCmd::SnapshotPcm(reply_tx)) => {
-                if !manual_ptt_active {
-                    let _ = reply_tx.send(Ok(Vec::new()));
-                    continue;
-                }
-                let effective_sr = active_stream
-                    .as_ref()
-                    .map(|s| s.effective_sample_rate(sample_rate))
-                    .unwrap_or(sample_rate);
-                flush_ptt_tail(
-                    &buffer,
-                    &mut drain_scratch,
-                    &mut ptt_pcm_16k,
-                    &mut dev_ring,
-                    dev_ring_privacy_paused.load(Ordering::Relaxed),
-                    &dev_ring_len_samples,
-                    effective_sr,
-                    channels,
-                    false,
-                );
-                if ptt_pcm_16k.is_empty() {
-                    let _ = reply_tx.send(Ok(Vec::new()));
-                    continue;
-                }
-                let mut boosted = ptt_pcm_16k.clone();
-                process_mic_pcm_with_tracker(
-                    &mut boosted,
-                    base_vad_threshold,
-                    Some(&mut mic_level_tracker),
-                );
-                let _ = reply_tx.send(Ok(boosted));
             }
             Ok(AudioCmd::SnapshotPcmTail {
                 max_samples,
@@ -1711,11 +1577,6 @@ fn audio_thread_loop(
                             Some(&mut mic_level_tracker),
                         );
                         if passes_silero_record_gate(&pcm_16k) {
-                            if vad_tx.receiver_count() > 0 {
-                                if let Ok(wav) = encode_pcm_16khz_to_wav(&pcm_16k) {
-                                    let _ = vad_tx.send(wav);
-                                }
-                            }
                             let _ = vad_pcm_tx.send((emit_epoch, pcm_16k));
                             emitted = true;
                         }
@@ -2220,11 +2081,6 @@ fn audio_thread_loop(
                             Some(&mut mic_level_tracker),
                         );
                         if passes_silero_record_gate(&pcm_16k) {
-                            if vad_tx.receiver_count() > 0 {
-                                if let Ok(wav) = encode_pcm_16khz_to_wav(&pcm_16k) {
-                                    let _ = vad_tx.send(wav);
-                                }
-                            }
                             let _ = vad_pcm_tx.send((emit_epoch, pcm_16k));
                         }
                     }
@@ -2554,15 +2410,6 @@ pub fn encode_pcm_16khz_to_wav_base64(samples: &[f32], max_secs: usize) -> Resul
     };
     let wav = encode_pcm_16khz_to_wav(tail)?;
     Ok(base64::engine::general_purpose::STANDARD.encode(wav))
-}
-
-/// Dispatches WAV bytes to the configured local or cloud STT provider.
-pub async fn transcribe_wav(
-    config: &SttConfig,
-    api_key: Option<&str>,
-    wav_bytes: &[u8],
-) -> Result<String> {
-    transcribe_wav_with_progress(config, api_key, wav_bytes, |_| {}).await
 }
 
 /// Dispatches WAV bytes to the configured STT provider, reporting model download progress
@@ -3547,7 +3394,6 @@ pub struct SystemAudioHandle {
     rms_bits: Arc<AtomicU32>,
     speech_progress_packed: Arc<AtomicU64>,
     status: Arc<Mutex<SystemAudioStatus>>,
-    seg_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
     seg_pcm_tx: tokio::sync::broadcast::Sender<(u64, Vec<f32>)>,
 }
 
@@ -3585,14 +3431,12 @@ impl SystemAudioHandle {
         let rms_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let speech_progress_packed = Arc::new(AtomicU64::new(pack_speech_progress(1, 0)));
         let status = Arc::new(Mutex::new(SystemAudioStatus::default()));
-        let (seg_tx, _) = tokio::sync::broadcast::channel::<Vec<u8>>(32);
         let (seg_pcm_tx, _) = tokio::sync::broadcast::channel::<(u64, Vec<f32>)>(48);
 
         let active_ref = active.clone();
         let rms_ref = rms_bits.clone();
         let speech_progress_ref = speech_progress_packed.clone();
         let status_ref = status.clone();
-        let seg_sender = seg_tx.clone();
         let seg_pcm_sender = seg_pcm_tx.clone();
 
         std::thread::Builder::new()
@@ -3605,7 +3449,6 @@ impl SystemAudioHandle {
                     rms_ref,
                     speech_progress_ref,
                     status_ref,
-                    seg_sender,
                     seg_pcm_sender,
                     backend,
                     recovery,
@@ -3621,7 +3464,6 @@ impl SystemAudioHandle {
             rms_bits,
             speech_progress_packed,
             status,
-            seg_tx,
             seg_pcm_tx,
         }
     }
@@ -3641,10 +3483,6 @@ impl SystemAudioHandle {
 
     pub fn current_level(&self) -> f32 {
         f32::from_bits(self.rms_bits.load(Ordering::Relaxed))
-    }
-
-    pub fn subscribe_segments(&self) -> tokio::sync::broadcast::Receiver<Vec<u8>> {
-        self.seg_tx.subscribe()
     }
 
     /// Subscribe to finalized call audio chunks as `(epoch, pcm_16k_mono)` (zero WAV overhead).
@@ -3703,7 +3541,6 @@ fn sys_audio_thread_loop(
     rms_bits: Arc<AtomicU32>,
     speech_progress_packed: Arc<AtomicU64>,
     status: Arc<Mutex<SystemAudioStatus>>,
-    seg_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
     seg_pcm_tx: tokio::sync::broadcast::Sender<(u64, Vec<f32>)>,
     mut backend: Box<dyn SystemAudioLoopbackBackend>,
     mut recovery: StreamRecoveryPolicy,
@@ -3729,18 +3566,12 @@ fn sys_audio_thread_loop(
 
     let emit_segment = |mut pcm_16k: Vec<f32>,
                         epoch: &mut u64,
-                        seg_tx: &tokio::sync::broadcast::Sender<Vec<u8>>,
                         seg_pcm_tx: &tokio::sync::broadcast::Sender<(u64, Vec<f32>)>| {
         let emit_epoch = *epoch;
         *epoch = next_epoch(*epoch);
         apply_gentle_gain_boost(&mut pcm_16k);
         if silero_gate && !passes_silero_record_gate(&pcm_16k) {
             return;
-        }
-        if seg_tx.receiver_count() > 0 {
-            if let Ok(wav) = encode_pcm_16khz_to_wav(&pcm_16k) {
-                let _ = seg_tx.send(wav);
-            }
         }
         let _ = seg_pcm_tx.send((emit_epoch, pcm_16k));
     };
@@ -3841,7 +3672,7 @@ fn sys_audio_thread_loop(
                         }
                     }
                     if let Some(pcm_16k) = chunker.drain_remaining(TARGET_SAMPLE_RATE, 1) {
-                        emit_segment(pcm_16k, &mut epoch, &seg_tx, &seg_pcm_tx);
+                        emit_segment(pcm_16k, &mut epoch, &seg_pcm_tx);
                     } else {
                         epoch = next_epoch(epoch);
                     }
@@ -3962,7 +3793,7 @@ fn sys_audio_thread_loop(
                         }
                     }
                     if let Some(pcm_16k) = chunker.drain_remaining(TARGET_SAMPLE_RATE, 1) {
-                        emit_segment(pcm_16k, &mut epoch, &seg_tx, &seg_pcm_tx);
+                        emit_segment(pcm_16k, &mut epoch, &seg_pcm_tx);
                     } else {
                         epoch = next_epoch(epoch);
                     }
@@ -4044,7 +3875,7 @@ fn sys_audio_thread_loop(
                 // Compute RMS over the full ~35ms resampled chunk so brief syllables aren't missed.
                 let rms = compute_rms(&chunk_16k);
                 if let Some(pcm_16k) = chunker.push(&chunk_16k, rms, TARGET_SAMPLE_RATE, 1) {
-                    emit_segment(pcm_16k, &mut epoch, &seg_tx, &seg_pcm_tx);
+                    emit_segment(pcm_16k, &mut epoch, &seg_pcm_tx);
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {

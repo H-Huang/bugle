@@ -25,6 +25,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Cache ONNX Runtime prebuilt binaries (ort-sys)
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ort.pyke.io
+          key: ort-sys-macos-${{ hashFiles('Cargo.lock') }}
       - name: Cache local Whisper, Smart Turn & Silero models
         uses: actions/cache@v4
         with:
@@ -44,17 +49,35 @@ jobs:
         run: cargo test -p computer-hud-desktop --lib record_e2e_live_whisper_full_suite -- --ignored --nocapture
 
   nightly-packaging:
-    name: Nightly Tauri Packaging Smoke (${{ matrix.label }})
+    name: Nightly Full-Bundle & Sidecar Smoke (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: macos-latest
-            label: macOS
+            platform_key: darwin-aarch64
+            target: aarch64-apple-darwin
+            bundle_dir: target/aarch64-apple-darwin/release/bundle
+            ort_cache_path: ~/Library/Caches/ort.pyke.io
+            label: macOS (Apple Silicon)
+          - platform: macos-latest
+            platform_key: darwin-x86_64
+            target: x86_64-apple-darwin
+            bundle_dir: target/x86_64-apple-darwin/release/bundle
+            ort_cache_path: ~/Library/Caches/ort.pyke.io
+            label: macOS (Intel cross-compile)
           - platform: ubuntu-22.04
+            platform_key: linux-x86_64
+            target: ""
+            bundle_dir: target/release/bundle
+            ort_cache_path: ~/.cache/ort.pyke.io
             label: Linux (Ubuntu 22.04)
           - platform: windows-latest
-            label: Windows
+            platform_key: windows-x86_64
+            target: ""
+            bundle_dir: target/release/bundle
+            ort_cache_path: ~/AppData/Local/ort.pyke.io
+            label: Windows (x64)
     runs-on: ${{ matrix.platform }}
     env:
       CARGO_INCREMENTAL: 0
@@ -68,9 +91,17 @@ jobs:
           node-version: 22
           cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
+          key: nightly-pkg-${{ matrix.platform_key }}
           cache-on-failure: true
+      - name: Cache ONNX Runtime prebuilt binaries (ort-sys)
+        uses: actions/cache@v4
+        with:
+          path: ${{ matrix.ort_cache_path }}
+          key: ort-sys-${{ matrix.platform_key }}-${{ hashFiles('Cargo.lock') }}
       - name: Enable lld-link fast linker on Windows (when LLVM is available)
         if: matrix.platform == 'windows-latest'
         shell: pwsh
@@ -90,5 +121,39 @@ jobs:
             libwayland-dev libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev \
             libxcb-xfixes0-dev libxrandr-dev libxdo-dev patchelf
       - run: pnpm install --filter desktop --frozen-lockfile
-      - name: Build release Tauri binary (--no-bundle smoke)
-        run: pnpm --filter desktop tauri build --no-bundle
+      - name: Stage companion sidecars (bugle-llm, bugle-mcp)
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$BUILD_TARGET" ]]; then
+            node ./scripts/stage-sidecars.mjs --release --target "$BUILD_TARGET"
+          else
+            node ./scripts/stage-sidecars.mjs --release
+          fi
+      - name: Build full release Tauri bundle (release parity smoke)
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          TARGET_ARGS=()
+          if [[ -n "$BUILD_TARGET" ]]; then
+            TARGET_ARGS=(--target "$BUILD_TARGET")
+          fi
+          pnpm --filter desktop tauri build --ci \
+            "${TARGET_ARGS[@]}" \
+            --config src-tauri/tauri.bundle.conf.json
+      - name: Verify bundled sidecars, arch & installer outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(node -e 'console.log(require("./apps/desktop/src-tauri/tauri.conf.json").version)')"
+          node ./scripts/collect-release-assets.mjs \
+            --platform-key "${{ matrix.platform_key }}" \
+            --bundle-dir "${{ matrix.bundle_dir }}" \
+            --version "$VER" \
+            --out-dir "smoke-staging/${{ matrix.platform_key }}"

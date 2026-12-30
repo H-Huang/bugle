@@ -106,6 +106,11 @@ class TaskScorecard:
     t4_schema_pass_rate: float = 1.0
     t4_total_observe_ms: float = 0.0
     t4_curve: list[dict[str, Any]] = field(default_factory=list)
+    # T5: Hierarchical synthesis quality (Projects, Themes, Dedup, Substantive Coverage)
+    t5_projects: int = 0
+    t5_themes: int = 0
+    t5_theme_dedup: float = 0.0
+    t5_coverage: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -136,6 +141,12 @@ class TaskScorecard:
                 "schemaPassRate": round(self.t4_schema_pass_rate, 4),
                 "totalObserveMs": round(self.t4_total_observe_ms, 2),
                 "curve": self.t4_curve,
+            },
+            "t5": {
+                "projects": self.t5_projects,
+                "themes": self.t5_themes,
+                "themeDedup": round(self.t5_theme_dedup, 4),
+                "coverage": round(self.t5_coverage, 4),
             },
         }
 
@@ -369,6 +380,42 @@ def evaluate_agent_on_dataset(
         if early_slope > 1e-6:
             compression_ratio = late_slope / early_slope
 
+    # T5: Evaluate 3-tier hierarchy quality (projects, themes, deduplication, substantive coverage)
+    t5_projects = 0
+    t5_themes = 0
+    t5_theme_dedup = 0.0
+    t5_coverage = 0.0
+    swm_state = getattr(agent, "state", None)
+    if swm_state is not None and hasattr(swm_state, "projects") and hasattr(swm_state, "themes"):
+        t5_projects = len(swm_state.projects)
+        t5_themes = len(swm_state.themes)
+        if t5_themes > 0:
+            by_proj: dict[str, list[set[str]]] = {}
+            for th in swm_state.themes.values():
+                toks = {
+                    t
+                    for t in re.findall(r"[a-z0-9]+", th.name.lower())
+                    if len(t) >= 3 and t not in {"and", "the", "for", "with"}
+                }
+                by_proj.setdefault(th.project_id, []).append(toks)
+            total_pairs = 0
+            dup_pairs = 0
+            for t_list in by_proj.values():
+                for i in range(len(t_list)):
+                    for j in range(i + 1, len(t_list)):
+                        total_pairs += 1
+                        union = t_list[i] | t_list[j]
+                        jacc = (len(t_list[i] & t_list[j]) / len(union)) if union else 0.0
+                        if jacc >= 0.45:
+                            dup_pairs += 1
+            t5_theme_dedup = 1.0 - (dup_pairs / total_pairs) if total_pairs > 0 else 1.0
+        substantive_ws = [ws for ws in swm_state.workstreams.values() if ws.dictation_count > 0]
+        if substantive_ws:
+            covered = sum(
+                1 for ws in substantive_ws if ws.project_id is not None and ws.theme_id is not None
+            )
+            t5_coverage = covered / len(substantive_ws)
+
     return TaskScorecard(
         agent_name=agent.name,
         t1_checkpoints=t1_count,
@@ -390,4 +437,8 @@ def evaluate_agent_on_dataset(
         t4_schema_pass_rate=(schema_passes / schema_checks) if schema_checks else 1.0,
         t4_total_observe_ms=total_observe_ms,
         t4_curve=curve,
+        t5_projects=t5_projects,
+        t5_themes=t5_themes,
+        t5_theme_dedup=t5_theme_dedup,
+        t5_coverage=t5_coverage,
     )

@@ -1,4 +1,4 @@
-//! Thin subprocess + JSON bridge to the standalone `tools/whisper-lora` trainer.
+//! Thin subprocess + JSON bridge to the standalone `tools/voice-lora` trainer.
 //!
 //! Keeps Python/PyTorch completely out of the Rust/Tauri workspace while letting
 //! users inspect readiness, trigger manual low-memory training, cancel a running
@@ -91,7 +91,7 @@ impl TrainerCommand {
                 cmd.arg("run")
                     .arg("--project")
                     .arg(project_dir)
-                    .arg("whisper-lora")
+                    .arg("voice-lora")
                     .args(extra_args)
                     .current_dir(project_dir);
                 cmd
@@ -184,13 +184,6 @@ impl PersonalLoraManager {
         })
     }
 
-    pub fn set_active_pid(&self, pid: u32) {
-        let mut g = self.inner.lock();
-        g.active_pid = Some(pid);
-        g.last_status = Some("running".to_string());
-        g.last_message = Some("Training in low-memory mode…".to_string());
-    }
-
     pub fn update_progress(
         &self,
         pid: u32,
@@ -250,14 +243,6 @@ impl PersonalLoraManager {
         } else {
             false
         }
-    }
-
-    pub fn snapshot_status(
-        &self,
-        stats: &VoiceDatasetStats,
-        active_whisper_model_path: Option<&str>,
-    ) -> PersonalLoraStatus {
-        self.snapshot_status_for_backend(stats, active_whisper_model_path, false, None, false)
     }
 
     pub fn snapshot_status_for_backend(
@@ -489,13 +474,13 @@ pub fn default_work_dir() -> PathBuf {
                 .join("Library")
                 .join("Caches")
                 .join(shared_types::brand::APP_SLUG)
-                .join("whisper-lora");
+                .join("voice-lora");
         }
     }
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join(shared_types::brand::APP_SLUG)
-        .join("whisper-lora")
+        .join("voice-lora")
 }
 
 pub fn launchd_plist_path() -> Option<PathBuf> {
@@ -504,7 +489,7 @@ pub fn launchd_plist_path() -> Option<PathBuf> {
         dirs::home_dir().map(|h| {
             h.join("Library")
                 .join("LaunchAgents")
-                .join(format!("com.{}.whisper-lora.plist", shared_types::brand::APP_SLUG))
+                .join(format!("com.{}.voice-lora.plist", shared_types::brand::APP_SLUG))
         })
     }
     #[cfg(not(target_os = "macos"))]
@@ -513,7 +498,7 @@ pub fn launchd_plist_path() -> Option<PathBuf> {
     }
 }
 
-/// Mirrors `tools/whisper-lora/whisper_lora/tiering.py` without spawning Python.
+/// Mirrors `tools/voice-lora/voice_lora/tiering.py` without spawning Python.
 pub fn compute_tier(stats: &VoiceDatasetStats) -> (String, bool, String) {
     let total = stats.clip_count;
     let gold = stats.gold_count;
@@ -586,7 +571,7 @@ pub fn compute_parakeet_tier(stats: &VoiceDatasetStats) -> (String, bool, String
     ("vocab_only".to_string(), false, reason)
 }
 
-/// Parses a single `{"event":"progress", ...}` stderr JSON line emitted by `whisper-lora --progress-jsonl`.
+/// Parses a single `{"event":"progress", ...}` stderr JSON line emitted by `voice-lora --progress-jsonl`.
 pub fn parse_progress_jsonl_line(line: &str) -> Option<(u8, String, String)> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
@@ -614,7 +599,7 @@ pub fn parse_progress_jsonl_line(line: &str) -> Option<(u8, String, String)> {
     Some((pct, phase, msg))
 }
 
-/// Parses the JSON output of `whisper-lora parakeet train`.
+/// Parses the JSON output of `voice-lora parakeet train`.
 pub fn parse_parakeet_train_output(
     stdout: &str,
     stderr: &str,
@@ -644,7 +629,7 @@ pub fn parse_parakeet_train_output(
     (st, msg, false)
 }
 
-/// Parses the JSON output of `whisper-lora parakeet eval`.
+/// Parses the JSON output of `voice-lora parakeet eval`.
 pub fn parse_parakeet_eval_output(stdout: &str, stderr: &str, exit_ok: bool) -> (String, String) {
     if let Some(val) = extract_last_json_object(stdout) {
         let has_personal = val
@@ -715,15 +700,17 @@ fn find_uv_binary() -> Option<PathBuf> {
     find_executable_in_paths(name, &extra)
 }
 
-fn looks_like_whisper_lora_project(dir: &Path) -> bool {
+fn looks_like_voice_lora_project(dir: &Path) -> bool {
     dir.join("pyproject.toml").is_file()
-        && dir.join("whisper_lora").join("cli.py").is_file()
+        && dir.join("voice_lora").join("cli.py").is_file()
 }
 
 pub fn discover_trainer_command() -> Option<TrainerCommand> {
-    if let Ok(override_dir) = std::env::var("COMPUTER_HUD_WHISPER_LORA_DIR") {
+    if let Ok(override_dir) = std::env::var("BUGLE_VOICE_LORA_DIR")
+        .or_else(|_| std::env::var("COMPUTER_HUD_WHISPER_LORA_DIR"))
+    {
         let p = PathBuf::from(override_dir);
-        if looks_like_whisper_lora_project(&p) {
+        if looks_like_voice_lora_project(&p) {
             if let Some(uv_bin) = find_uv_binary() {
                 return Some(TrainerCommand::UvProject {
                     uv_bin,
@@ -751,8 +738,8 @@ pub fn discover_trainer_command() -> Option<TrainerCommand> {
             let mut cur = Some(root.as_path());
             for _ in 0..7 {
                 let Some(dir) = cur else { break };
-                let candidate = dir.join("tools").join("whisper-lora");
-                if looks_like_whisper_lora_project(&candidate) {
+                let candidate = dir.join("tools").join("voice-lora");
+                if looks_like_voice_lora_project(&candidate) {
                     return Some(TrainerCommand::UvProject {
                         uv_bin,
                         project_dir: candidate,
@@ -764,9 +751,9 @@ pub fn discover_trainer_command() -> Option<TrainerCommand> {
     }
 
     #[cfg(target_os = "windows")]
-    let bin_name = "whisper-lora.exe";
+    let bin_name = "voice-lora.exe";
     #[cfg(not(target_os = "windows"))]
-    let bin_name = "whisper-lora";
+    let bin_name = "voice-lora";
     let mut extra = vec![
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
@@ -813,7 +800,7 @@ fn extract_last_json_object(text: &str) -> Option<Value> {
 }
 
 pub fn parse_background_run_output(stdout: &str, stderr: &str, success: bool) -> (String, String) {
-    // `whisper-lora background run` emits a JSON document on stdout.
+    // `voice-lora background run` emits a JSON document on stdout.
     let trimmed = stdout.trim();
     if let Some(val) = extract_last_json_object(trimmed) {
         let status = val
@@ -859,7 +846,7 @@ pub fn parse_background_run_output(stdout: &str, stderr: &str, success: bool) ->
 
 pub fn run_schedule_command(enabled: bool, include_dev_recorder: bool) -> Result<String, String> {
     let trainer = discover_trainer_command()
-        .ok_or_else(|| "tools/whisper-lora trainer not found on this machine.".to_string())?;
+        .ok_or_else(|| "tools/voice-lora trainer not found on this machine.".to_string())?;
     let mut args: Vec<String> = vec!["background".to_string()];
     if enabled {
         args.push("install-schedule".to_string());
@@ -874,7 +861,7 @@ pub fn run_schedule_command(enabled: bool, include_dev_recorder: bool) -> Result
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("failed to run whisper-lora schedule command: {e}"))?;
+        .map_err(|e| format!("failed to run voice-lora schedule command: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("schedule command failed: {}", stderr.trim()));

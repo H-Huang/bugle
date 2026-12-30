@@ -3220,7 +3220,7 @@ wheels = [
 ]
 
 [[package]]
-name = "whisper-lora"
+name = "voice-lora"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

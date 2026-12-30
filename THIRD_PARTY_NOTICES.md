@@ -26,7 +26,7 @@ Bugle bundles permissive open-source native libraries and downloads optional on-
 | **SQLite (`rusqlite` bundled)** | `https://www.sqlite.org/` / `https://github.com/rusqlite/rusqlite` | Public Domain / MIT | Local `memory.db` storage & FTS5 search |
 | **ring** | `https://github.com/briansmith/ring` | ISC / Apache-2.0 / OpenSSL-legacy | Cryptographic primitives for `rustls` TLS |
 | **MPL-2.0 Rust crates** (`option-ext`, `cssparser`, `cssparser-macros`, `dtoa-short`, `selectors`) | `https://crates.io/` (exact versions pinned in `Cargo.lock`) | MPL-2.0 | Unmodified upstream crates included under MPL-2.0 §3.3 ("Larger Works"); source code is available via crates.io and `Cargo.lock` |
-| **Python Personal LoRA CLI (`tools/whisper-lora`, optional local tool)** | `https://github.com/bastibe/python-soundfile` / `https://github.com/libsndfile/libsndfile` | BSD-3-Clause / LGPL-2.1+ (dynamic) | Not bundled in the desktop binary; when installed locally, `soundfile` dynamically loads `libsndfile` (LGPL-2.1+) and `tqdm` (MPL-2.0 / MIT) |
+| **Python Personal LoRA CLI (`tools/voice-lora`, optional local tool)** | `https://github.com/bastibe/python-soundfile` / `https://github.com/libsndfile/libsndfile` | BSD-3-Clause / LGPL-2.1+ (dynamic) | Not bundled in the desktop binary; when installed locally, `soundfile` dynamically loads `libsndfile` (LGPL-2.1+) and `tqdm` (MPL-2.0 / MIT) |
 
 ## License Notes
 

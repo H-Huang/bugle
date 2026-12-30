@@ -1,23 +1,20 @@
 //! Live dictation engine orchestration, smart polish, Ask auto-send countdowns, and Anchor Pill dictation.
 
 use crate::*;
-#[allow(unused_imports)]
 pub(crate) use desktop_core::dictation_policy::{
-    adaptive_live_streaming_pass_delta_samples, classify_recent_speech_fast_path,
-    detect_recent_dictation_speech_with_vad, dictation_speech_gate,
-    dictation_whisper_pass_policy_spec, effective_entry_voice_lock_threshold,
-    effective_human_idle_secs, evaluate_unverified_voice_lock_action,
-    is_active_user_input_during_pass, is_post_pass_keyword_tail_quiet,
-    live_snapshot_poll_delta_samples,
-    mid_session_voice_lock_probe_len, mid_session_voice_lock_threshold, peak_frame_rms,
+    classify_recent_speech_fast_path, detect_recent_dictation_speech_with_vad,
+    dictation_speech_gate, dictation_whisper_pass_policy_spec,
+    effective_entry_voice_lock_threshold, effective_human_idle_secs,
+    evaluate_unverified_voice_lock_action, is_active_user_input_during_pass,
+    is_post_pass_keyword_tail_quiet, live_snapshot_poll_delta_samples,
+    mid_session_voice_lock_probe_len, mid_session_voice_lock_threshold,
     repro_window_start_sample, should_auto_clear_short_accidental_prefix_on_voice_lock,
     should_defer_live_voice_lock_reject, should_hard_reject_mid_session_voice_lock,
     should_pace_live_streaming_pass, should_run_mid_session_voice_lock,
     should_trigger_room_conversation_cooldown, slice_live_utterance_pcm, trim_pcm_vec_in_place,
     user_interacted_after_injection, window_matches_live_context, DictationWhisperPassKind,
     RecentSpeechFastPath, StreamingPreviewPoll, StreamingPreviewPoller, UnverifiedVoiceLockAction,
-    BASE_LIVE_SNAPSHOT_POLL_DELTA_SAMPLES, MID_SESSION_VOICE_LOCK_MIN_VOICED_SAMPLES,
-    MIN_LIVE_STREAMING_PASS_DELTA_SAMPLES, PREVIEW_MIN_NEW_SAMPLES, PREVIEW_MIN_POLL_DELTA_SAMPLES,
+    MID_SESSION_VOICE_LOCK_MIN_VOICED_SAMPLES, PREVIEW_MIN_POLL_DELTA_SAMPLES,
     PREVIEW_WINDOW_SAMPLES,
 };
 
@@ -6372,6 +6369,7 @@ pub(crate) fn start_wake_word_ask_session_with_seed(
         },
     );
     if started {
+        crate::work_context::dismiss_reentry_card(state);
         let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
             state: VoiceState::Listening,
             level: 0.0,
@@ -7455,6 +7453,7 @@ pub(crate) fn start_prompt_bar_dictation(
             message: Some(listen_msg.clone()),
         },
     );
+    crate::work_context::dismiss_reentry_card(state);
     let _ = state.events_tx.send(HudEvent::VoiceStateChanged {
         state: VoiceState::Listening,
         level: 0.0,
@@ -9176,7 +9175,6 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                                 &state,
                                 &effective_target_win,
                                 &display_text,
-                                Some(session_gen),
                             )
                             .await
                         {

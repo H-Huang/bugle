@@ -1571,6 +1571,88 @@ impl OrcaAgentSession {
     }
 }
 
+/// Builds the CLI arguments for programmatically renaming an Orca chat tab (`orca chat rename`)
+/// or terminal pane (`orca terminal set-pane-title`).
+pub fn build_orca_rename_args(session: &OrcaAgentSession, new_title: &str) -> Option<Vec<String>> {
+    let title = new_title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    if session.kind.eq_ignore_ascii_case("chat") {
+        let sid = session.orca_session_id.trim();
+        if sid.is_empty() {
+            return None;
+        }
+        return Some(vec![
+            "chat".to_string(),
+            "rename".to_string(),
+            "--session".to_string(),
+            sid.to_string(),
+            "--name".to_string(),
+            title.to_string(),
+            "--json".to_string(),
+        ]);
+    }
+    let handle = session
+        .terminal_handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(vec![
+        "terminal".to_string(),
+        "set-pane-title".to_string(),
+        "--terminal".to_string(),
+        handle.to_string(),
+        "--title".to_string(),
+        title.to_string(),
+        "--json".to_string(),
+    ])
+}
+
+/// Programmatically updates an Orca chat tab's name or terminal pane's title via the `orca` CLI.
+/// Falls back from `terminal set-pane-title` to `terminal rename` if pane-level renaming fails.
+pub async fn rename_orca_agent_thread(session: &OrcaAgentSession, new_title: &str) -> Result<()> {
+    let args = build_orca_rename_args(session, new_title)
+        .ok_or_else(|| anyhow!("Orca session has neither chat session ID nor terminal handle"))?;
+    let bin = find_orca_bin().ok_or_else(|| anyhow!("orca CLI binary not found"))?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(&args);
+    let output = run_cmd_with_timeout(cmd, Duration::from_secs(5), "`orca rename`").await?;
+    if output.status.success() {
+        return Ok(());
+    }
+    // Fallback for terminal sessions where `set-pane-title` is unsupported (e.g. headless mode)
+    if args.first().map(String::as_str) == Some("terminal") {
+        if let Some(handle) = session
+            .terminal_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut fb = tokio::process::Command::new(&bin);
+            fb.args([
+                "terminal",
+                "rename",
+                "--terminal",
+                handle,
+                "--title",
+                new_title.trim(),
+                "--json",
+            ]);
+            let fb_out =
+                run_cmd_with_timeout(fb, Duration::from_secs(5), "`orca terminal rename`").await?;
+            if fb_out.status.success() {
+                return Ok(());
+            }
+        }
+    }
+    Err(anyhow!(
+        "orca rename failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
 pub fn parse_orca_agent_list(raw: &str) -> Result<Vec<OrcaAgentSession>> {
     let val: serde_json::Value = serde_json::from_str(raw)?;
     let arr = val

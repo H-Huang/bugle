@@ -848,6 +848,7 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                             if !redacted {
                                 crate::attention::handle_focused_window_changed(&state, &scrubbed);
                                 crate::attention::check_undo_auto_next_jump(&state, &scrubbed);
+                                crate::work_context::handle_focused_window_changed(&state, &scrubbed);
                             }
                             last_key = Some(key);
 

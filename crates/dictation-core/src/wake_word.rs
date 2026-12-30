@@ -260,14 +260,6 @@ pub fn parse_wake_word_variants(spec: &str) -> Vec<Vec<String>> {
     variants
 }
 
-/// Returns the primary display wake word (e.g. `"Bugle"`) for UI hints and Whisper probe prompts.
-pub fn primary_wake_word(spec: &str) -> Option<String> {
-    spec.split([',', ';', '\n'])
-        .map(str::trim)
-        .find(|s| !s.is_empty())
-        .map(|s| s.to_string())
-}
-
 /// Builds a tiny 1–3 word Whisper `initial_prompt` hint (e.g. `"Bugle."`) used strictly by the
 /// standby wake-word probe so fast streaming models spell custom wake words reliably.
 pub fn build_wake_word_whisper_prompt(spec: &str) -> Option<String> {
