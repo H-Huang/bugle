@@ -420,7 +420,8 @@ pub fn should_allow_highlight_trigger(cfg: &AnchorPillSettings, is_right_click: 
 /// (as opposed to stray punctuation drags or bare single-token URLs selected for copying).
 pub fn selection_text_is_explainable(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.len() < 2 || trimmed.len() > 420 {
+    let char_count = trimmed.chars().count();
+    if !(2..=420).contains(&char_count) {
         return false;
     }
     if trimmed.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
@@ -495,7 +496,7 @@ pub fn build_deferred_canvas_terminal_selection(
 /// and rejects empty or non-explainable selections.
 pub fn normalize_deferred_copied_text(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.len() < 2 {
+    if trimmed.chars().count() < 2 {
         return None;
     }
     let bounded: String = if trimmed.chars().count() > 420 {
@@ -4197,6 +4198,28 @@ mod tests {
         let mut inline = ThinkStreamFilter::new();
         let out = inline.push("<think>hidden</think>  - **Clean:** answer");
         assert_eq!(out + &inline.finish(), "- **Clean:** answer");
+    }
+
+    #[test]
+    fn selection_text_bounds_use_unicode_chars_not_utf8_bytes() {
+        // 200 CJK chars = 600 UTF-8 bytes (> 420 bytes) -> must still be explainable.
+        let cjk_200 = "漢".repeat(200);
+        assert_eq!(cjk_200.len(), 600);
+        assert!(selection_text_is_explainable(&cjk_200));
+        assert_eq!(
+            normalize_deferred_copied_text(&cjk_200).as_deref(),
+            Some(cjk_200.as_str())
+        );
+
+        // 450 CJK chars gets truncated to 420 chars (1260 bytes) and accepted.
+        let cjk_450 = "漢".repeat(450);
+        assert!(!selection_text_is_explainable(&cjk_450));
+        let normalized = normalize_deferred_copied_text(&cjk_450).expect("should normalize");
+        assert_eq!(normalized.chars().count(), 420);
+
+        // Single multi-byte char (3 UTF-8 bytes, 1 char) must be rejected (< 2 chars).
+        assert!(!selection_text_is_explainable("漢"));
+        assert!(normalize_deferred_copied_text("漢").is_none());
     }
 
     #[test]

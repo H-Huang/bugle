@@ -83,10 +83,9 @@ async fn main() -> Result<()> {
             if let Some(name) = parsed
                 .pointer("/params/clientInfo/name")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .and_then(sanitize_mcp_client_header)
             {
-                client_name = Some(name.chars().take(64).collect());
+                client_name = Some(name);
             }
         }
 
@@ -170,4 +169,47 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Sanitizes an arbitrary MCP `clientInfo.name` so it is always a valid HTTP header value
+/// (printable ASCII, <= 64 bytes) and never poisons `reqwest`'s request builder.
+fn sanitize_mcp_client_header(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii() && !c.is_ascii_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    reqwest::header::HeaderValue::from_str(&cleaned)
+        .ok()
+        .map(|_| cleaned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_mcp_client_header_handles_non_ascii_and_control_chars() {
+        assert_eq!(
+            sanitize_mcp_client_header("Antigravity CLI 1.0"),
+            Some("Antigravity CLI 1.0".to_string())
+        );
+        // Mixed non-ASCII + CRLF gets scrubbed to valid ASCII header value.
+        assert_eq!(
+            sanitize_mcp_client_header("  MyClient 🚀\r\nInjected  "),
+            Some("MyClient Injected".to_string())
+        );
+        // Pure emoji/CJK falls back to None rather than poisoning reqwest headers.
+        assert_eq!(sanitize_mcp_client_header("🚀日本語"), None);
+        assert_eq!(sanitize_mcp_client_header("   \n\t  "), None);
+        // Long ASCII names are capped at 64 chars.
+        let long = "a".repeat(120);
+        assert_eq!(sanitize_mcp_client_header(&long).unwrap().len(), 64);
+    }
 }

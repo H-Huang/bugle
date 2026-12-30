@@ -77,31 +77,46 @@ pub fn set_tool_overrides(
 /// Pins a specific app's voice routing action (`"type"` | `"ask"` | `"auto"`), persists settings,
 /// clears any stale global `dictate` manual override so the per-app rule applies immediately, and
 /// returns the recomputed `ToolRouteState`.
+fn apply_voice_app_action(
+    routing: &mut shared_types::VoiceAppRoutingConfig,
+    app_name: &str,
+    action: &str,
+) -> Result<(), String> {
+    let trimmed = app_name.trim();
+    if trimmed.is_empty() {
+        return Err("app_name cannot be empty".to_string());
+    }
+    let validated_action = match action.trim().to_ascii_lowercase().as_str() {
+        "type" => "type",
+        "ask" => "ask",
+        "auto" => "auto",
+        other => return Err(format!("unsupported voice app action `{other}`")),
+    };
+    let normalized = trimmed.to_ascii_lowercase();
+    routing
+        .type_apps
+        .retain(|a| a.trim().to_ascii_lowercase() != normalized);
+    routing
+        .ask_apps
+        .retain(|a| a.trim().to_ascii_lowercase() != normalized);
+    match validated_action {
+        "type" => routing.type_apps.push(trimmed.to_string()),
+        "ask" => routing.ask_apps.push(trimmed.to_string()),
+        "auto" => {}
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn set_voice_app_action(
     state: State<'_, AppState>,
     app_name: String,
     action: String,
 ) -> Result<ToolRouteState, String> {
-    let trimmed = app_name.trim().to_string();
-    if trimmed.is_empty() {
-        return Err("app_name cannot be empty".to_string());
-    }
-    let normalized = trimmed.to_ascii_lowercase();
     let updated_settings = {
         let mut s = state.settings.write();
-        s.voice_app_routing
-            .type_apps
-            .retain(|a| a.trim().to_ascii_lowercase() != normalized);
-        s.voice_app_routing
-            .ask_apps
-            .retain(|a| a.trim().to_ascii_lowercase() != normalized);
-        match action.trim().to_ascii_lowercase().as_str() {
-            "type" => s.voice_app_routing.type_apps.push(trimmed),
-            "ask" => s.voice_app_routing.ask_apps.push(trimmed),
-            "auto" => {}
-            other => return Err(format!("unsupported voice app action `{other}`")),
-        }
+        apply_voice_app_action(&mut s.voice_app_routing, &app_name, &action)?;
         s.clone()
     };
     // Clear any temporary manual dictate override so the newly selected per-app rule takes effect immediately.
@@ -113,4 +128,29 @@ pub fn set_voice_app_action(
             updated_settings,
         )));
     Ok(compute_tool_route_state(state.inner()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_voice_app_action_rejects_invalid_action_without_mutating_existing_rule() {
+        let mut routing = shared_types::VoiceAppRoutingConfig::default();
+        routing.type_apps.push("Orca".to_string());
+        routing.ask_apps.push("Safari".to_string());
+
+        let err = apply_voice_app_action(&mut routing, "Orca", "invalid_mode").unwrap_err();
+        assert!(err.contains("unsupported voice app action"));
+        assert_eq!(routing.type_apps, vec!["Orca".to_string()]);
+        assert_eq!(routing.ask_apps, vec!["Safari".to_string()]);
+
+        // Valid transition moves app cleanly.
+        apply_voice_app_action(&mut routing, "Orca", "ask").unwrap();
+        assert!(routing.type_apps.is_empty());
+        assert_eq!(
+            routing.ask_apps,
+            vec!["Safari".to_string(), "Orca".to_string()]
+        );
+    }
 }

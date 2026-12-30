@@ -174,6 +174,7 @@ struct WorkerProcess {
     loaded_model_id: Option<String>,
     gpu_offload: bool,
     last_used: Instant,
+    shutdown_done: bool,
 }
 
 impl WorkerProcess {
@@ -208,24 +209,40 @@ impl WorkerProcess {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn shutdown(mut self) {
+    fn shutdown_inner(&mut self, wait_gracefully: bool) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
         clear_worker_meta();
-        let _ = self.send_cmd(&WorkerCommand::Quit);
-        let deadline = Instant::now() + Duration::from_millis(600);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        break;
+        if wait_gracefully {
+            let _ = self.send_cmd(&WorkerCommand::Quit);
+            let deadline = Instant::now() + Duration::from_millis(600);
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
                     }
-                    std::thread::sleep(Duration::from_millis(15));
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    fn shutdown(mut self) {
+        self.shutdown_inner(true);
+    }
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        self.shutdown_inner(false);
     }
 }
 
@@ -637,6 +654,7 @@ fn spawn_worker_process() -> Result<WorkerProcess> {
         loaded_model_id: None,
         gpu_offload: false,
         last_used: Instant::now(),
+        shutdown_done: false,
     };
 
     match worker.read_event()? {
@@ -1053,15 +1071,6 @@ pub async fn speculative_prefill_embedded_prefix(
 
         let worker = ensure_worker_loaded(&mut slot, spec)?;
 
-        struct PrefillTargetGuard;
-        impl Drop for PrefillTargetGuard {
-            fn drop(&mut self) {
-                *active_prefill_target().lock() = None;
-            }
-        }
-        *active_prefill_target().lock() = Some((req_id, Arc::clone(&worker.stdin)));
-        let _guard = PrefillTargetGuard;
-
         if should_abort() {
             return Ok(PrefillOutcome {
                 cancelled: true,
@@ -1082,6 +1091,21 @@ pub async fn speculative_prefill_embedded_prefix(
                 broken.shutdown();
             }
             return Err(err).context("failed sending prefill command to bugle-llm");
+        }
+
+        struct PrefillTargetGuard;
+        impl Drop for PrefillTargetGuard {
+            fn drop(&mut self) {
+                *active_prefill_target().lock() = None;
+            }
+        }
+        *active_prefill_target().lock() = Some((req_id, Arc::clone(&worker.stdin)));
+        let _guard = PrefillTargetGuard;
+
+        // Re-check after publishing target so a concurrent preemption right before send_cmd
+        // immediately cancels the now-queued Prefill on the worker.
+        if should_abort() {
+            let _ = worker.send_cmd(&WorkerCommand::Cancel { id: req_id });
         }
 
         loop {
@@ -1192,7 +1216,7 @@ where
         }
     }
     ACTIVE_GENERATIONS.fetch_add(1, Ordering::AcqRel);
-    let _active_gen_guard = ActiveGenerationGuard;
+    let active_gen_guard = ActiveGenerationGuard;
     // Immediately preempt any in-flight speculative prefill so we inherit its live GPU prefix.
     cancel_active_speculative_prefill();
 
@@ -1217,22 +1241,35 @@ where
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let cancel_worker = cancel_flag.clone();
 
+    struct FutureDropCancelGuard {
+        req_id: u64,
+        cancel_flag: Arc<AtomicBool>,
+        completed: bool,
+    }
+    impl Drop for FutureDropCancelGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                self.cancel_flag.store(true, Ordering::Release);
+                send_cancel_if_active(self.req_id);
+            }
+        }
+    }
+    let mut future_drop_guard = FutureDropCancelGuard {
+        req_id,
+        cancel_flag: cancel_flag.clone(),
+        completed: false,
+    };
+
     let worker_task = tokio::task::spawn_blocking(move || -> Result<String> {
+        // Keep ACTIVE_GENERATIONS elevated for the true lifetime of the blocking worker pass
+        // (even if the caller drops or aborts the outer async future).
+        let _active_gen_guard = active_gen_guard;
         if cancel_worker.load(Ordering::Relaxed) {
             return Ok(String::new());
         }
 
         let mut slot = worker_slot().lock();
         let worker = ensure_worker_loaded(&mut slot, spec)?;
-
-        struct CancelTargetGuard;
-        impl Drop for CancelTargetGuard {
-            fn drop(&mut self) {
-                *active_cancel_target().lock() = None;
-            }
-        }
-        *active_cancel_target().lock() = Some((req_id, Arc::clone(&worker.stdin)));
-        let _cancel_guard = CancelTargetGuard;
 
         if cancel_worker.load(Ordering::Relaxed) {
             return Ok(String::new());
@@ -1254,13 +1291,31 @@ where
             return Err(err).context("failed sending generate command to bugle-llm");
         }
 
+        struct CancelTargetGuard;
+        impl Drop for CancelTargetGuard {
+            fn drop(&mut self) {
+                *active_cancel_target().lock() = None;
+            }
+        }
+        *active_cancel_target().lock() = Some((req_id, Arc::clone(&worker.stdin)));
+        let _cancel_guard = CancelTargetGuard;
+
+        let mut cancel_sent = false;
+        if cancel_worker.load(Ordering::Acquire) {
+            let _ = worker.send_cmd(&WorkerCommand::Cancel { id: req_id });
+            cancel_sent = true;
+        }
+
         let mut assembled = String::new();
         loop {
             match worker.read_event() {
                 Ok(WorkerEvent::Delta { id, text }) if id == req_id => {
                     if !text.is_empty() {
                         assembled.push_str(&text);
-                        let _ = tx.send(text);
+                        if tx.send(text).is_err() && !cancel_sent {
+                            let _ = worker.send_cmd(&WorkerCommand::Cancel { id: req_id });
+                            cancel_sent = true;
+                        }
                     }
                 }
                 Ok(WorkerEvent::Done {
@@ -1346,6 +1401,7 @@ where
     let worker_out = worker_task
         .await
         .map_err(|e| anyhow!("embedded-llm worker task panicked: {e}"))??;
+    future_drop_guard.completed = true;
 
     if full.is_empty() && !worker_out.is_empty() && !cancel_flag.load(Ordering::Relaxed) {
         full = worker_out;

@@ -158,6 +158,20 @@ impl ControlState {
     fn is_prefill_cancelled(&self, id: u64, seq: u64) -> bool {
         self.is_cancelled(id) || self.latest_command_seq.load(Ordering::Acquire) > seq
     }
+
+    /// Clears a stale `cancelled_id` left over from a *different* earlier request without
+    /// erasing a valid `Cancel` that raced ahead of the incoming `incoming_id`.
+    fn clear_stale_cancel(&self, incoming_id: u64) {
+        let prev = self.cancelled_id.load(Ordering::Acquire);
+        if prev != 0 && prev != incoming_id {
+            let _ = self.cancelled_id.compare_exchange(
+                prev,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+    }
 }
 
 struct QueuedCommand {
@@ -194,6 +208,14 @@ fn clamp_n_ctx(requested: Option<u32>) -> u32 {
     requested
         .unwrap_or(DEFAULT_N_CTX)
         .clamp(MIN_N_CTX, MAX_N_CTX)
+}
+
+fn effective_target_ctx(requested: Option<u32>, model_n_ctx_train: u32) -> u32 {
+    clamp_n_ctx(requested).min(model_n_ctx_train.max(MIN_N_CTX))
+}
+
+fn needs_ctx_reload(requested: Option<u32>, effective_n_ctx: u32, model_n_ctx_train: u32) -> bool {
+    effective_target_ctx(requested, model_n_ctx_train) > effective_n_ctx
 }
 
 fn preferred_decode_threads(gpu_offload: bool) -> i32 {
@@ -1239,7 +1261,8 @@ fn run_loaded_model_loop(
     let model = LlamaModel::load_from_file(backend, model_path, &model_params)
         .with_context(|| format!("failed to load GGUF model {model_path}"))?;
 
-    let effective_n_ctx = n_ctx.min(model.n_ctx_train().max(MIN_N_CTX));
+    let model_n_ctx_train = model.n_ctx_train();
+    let effective_n_ctx = n_ctx.min(model_n_ctx_train.max(MIN_N_CTX));
     let n_batch = DEFAULT_N_BATCH.min(effective_n_ctx);
     let n_ubatch = DEFAULT_N_UBATCH.min(n_batch);
     let decode_threads = preferred_decode_threads(gpu_offload);
@@ -1288,8 +1311,9 @@ fn run_loaded_model_loop(
                 model_path: req_path,
                 n_ctx: req_ctx,
             } => {
-                let target_ctx = clamp_n_ctx(req_ctx);
-                if req_path == model_path && target_ctx <= effective_n_ctx {
+                if req_path == model_path
+                    && !needs_ctx_reload(req_ctx, effective_n_ctx, model_n_ctx_train)
+                {
                     writer.send(&WorkerEvent::Loaded {
                         model_path,
                         n_ctx: effective_n_ctx,
@@ -1311,8 +1335,9 @@ fn run_loaded_model_loop(
                 prefix,
                 n_ctx: req_ctx,
             } => {
-                let target_ctx = clamp_n_ctx(req_ctx);
-                if req_path != model_path || target_ctx > effective_n_ctx {
+                if req_path != model_path
+                    || needs_ctx_reload(req_ctx, effective_n_ctx, model_n_ctx_train)
+                {
                     return Ok(ModelLoopExit::Reload(QueuedCommand {
                         seq,
                         cmd: WorkerCommand::Prefill {
@@ -1350,8 +1375,9 @@ fn run_loaded_model_loop(
                 max_tokens,
                 n_ctx: req_ctx,
             } => {
-                let target_ctx = clamp_n_ctx(req_ctx);
-                if req_path != model_path || target_ctx > effective_n_ctx {
+                if req_path != model_path
+                    || needs_ctx_reload(req_ctx, effective_n_ctx, model_n_ctx_train)
+                {
                     return Ok(ModelLoopExit::Reload(QueuedCommand {
                         seq,
                         cmd: WorkerCommand::Generate {
@@ -1447,13 +1473,9 @@ fn main() -> Result<()> {
                         if let WorkerCommand::Generate { id, .. }
                         | WorkerCommand::Prefill { id, .. } = &cmd
                         {
-                            // Clear any stale cancel state for a different id.
-                            let _ = reader_control.cancelled_id.compare_exchange(
-                                *id,
-                                0,
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            );
+                            // Clear any stale cancel state for a different id while preserving
+                            // a Cancel that arrived for this exact incoming id.
+                            reader_control.clear_stale_cancel(*id);
                         }
                         if tx.send(QueuedCommand { seq, cmd }).is_err() {
                             break;
@@ -1711,5 +1733,33 @@ mod tests {
         // Explicit Cancel for id=11 also cancels it.
         ctrl.cancelled_id.store(11, Ordering::Relaxed);
         assert!(ctrl.is_prefill_cancelled(11, 6));
+    }
+
+    #[test]
+    fn clear_stale_cancel_preserves_matching_id_and_clears_earlier_id() {
+        let ctrl = ControlState::new();
+        // Cancel arrives for request 42 right before Generate(42) is read -> must stay cancelled!
+        ctrl.cancelled_id.store(42, Ordering::Release);
+        ctrl.clear_stale_cancel(42);
+        assert!(ctrl.is_cancelled(42));
+
+        // Next request 43 arrives -> stale cancel for 42 is cleared.
+        ctrl.clear_stale_cancel(43);
+        assert_eq!(ctrl.cancelled_id.load(Ordering::Acquire), 0);
+        assert!(!ctrl.is_cancelled(43));
+    }
+
+    #[test]
+    fn needs_ctx_reload_does_not_loop_when_requested_exceeds_model_train_ctx() {
+        // Model supports at most 2048 tokens; caller requests 8192 -> effective_n_ctx is 2048.
+        let eff = effective_target_ctx(Some(8192), 2048);
+        assert_eq!(eff, 2048);
+        assert!(
+            !needs_ctx_reload(Some(8192), eff, 2048),
+            "must not reload infinitely when already loaded at model_n_ctx_train"
+        );
+        // When loaded at 2048 on a 16384-ctx model and caller asks for 8192, reload IS needed.
+        assert!(needs_ctx_reload(Some(8192), 2048, 16384));
+        assert!(!needs_ctx_reload(Some(4096), 8192, 16384));
     }
 }

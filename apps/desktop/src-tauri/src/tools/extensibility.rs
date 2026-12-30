@@ -16,7 +16,7 @@ use shared_types::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::State;
 use uuid::Uuid;
@@ -68,6 +68,10 @@ struct SupervisedChild {
 /// Manages local Tier 2 child-process tools (`runtime.type == "process"`).
 #[derive(Default)]
 pub struct ToolProcessSupervisor {
+    /// Serializes `sync_with_registry` and `stop_all` so concurrent calls never spawn duplicate
+    /// orphaned process groups or respawn tools after shutdown begins.
+    sync_lock: Mutex<()>,
+    shutting_down: AtomicBool,
     children: Mutex<HashMap<String, SupervisedChild>>,
 }
 
@@ -105,6 +109,8 @@ impl ToolProcessSupervisor {
     }
 
     pub fn stop_all(&self, state: &AppState) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let _sync = self.sync_lock.lock();
         let keys: Vec<String> = self.children.lock().keys().cloned().collect();
         for tool_id in keys {
             self.stop_tool(state, &tool_id);
@@ -113,6 +119,10 @@ impl ToolProcessSupervisor {
 
     /// Reconciles running Tier 2 process tools against the enabled tools in `ToolRegistry`.
     pub fn sync_with_registry(&self, state: &AppState) {
+        let _sync = self.sync_lock.lock();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         let (mcp_enabled, mcp_port) = {
             let s = state.settings.read();
             (s.mcp_enabled, s.mcp_port)

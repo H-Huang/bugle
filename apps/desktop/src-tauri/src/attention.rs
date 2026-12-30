@@ -30,6 +30,7 @@ const FLOW_AUTO_ADVANCE_MAX_AGE_MS: u64 = 1_200;
 const UNDO_AUTO_NEXT_WINDOW_SECS: u64 = 10;
 
 struct WatchEntry {
+    watch_id: u64,
     context_key: String,
     started_at: Instant,
     task: tauri::async_runtime::JoinHandle<()>,
@@ -57,6 +58,7 @@ pub(crate) struct ProgrammaticFocusMark {
 /// plus Flow Mode auto-advance state.
 pub struct ThreadWatchManager {
     watches: Mutex<HashMap<String, WatchEntry>>,
+    next_watch_id: AtomicU64,
     orca_working_count: AtomicUsize,
     external_working_count: AtomicUsize,
     orca_worktree_paths: Mutex<Vec<String>>,
@@ -79,6 +81,7 @@ impl ThreadWatchManager {
     pub fn new() -> Self {
         Self {
             watches: Mutex::new(HashMap::new()),
+            next_watch_id: AtomicU64::new(1),
             orca_working_count: AtomicUsize::new(0),
             external_working_count: AtomicUsize::new(0),
             orca_worktree_paths: Mutex::new(Vec::new()),
@@ -257,8 +260,13 @@ impl ThreadWatchManager {
         }
     }
 
-    pub fn register(
+    pub fn allocate_watch_id(&self) -> u64 {
+        self.next_watch_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn register_with_id(
         &self,
+        watch_id: u64,
         handle: String,
         context_key: String,
         task: tauri::async_runtime::JoinHandle<()>,
@@ -281,6 +289,7 @@ impl ThreadWatchManager {
         guard.insert(
             handle,
             WatchEntry {
+                watch_id,
                 context_key,
                 started_at: Instant::now(),
                 task,
@@ -289,11 +298,19 @@ impl ThreadWatchManager {
         self.recompute_active_count(guard.len());
     }
 
-    pub fn remove(&self, handle: &str) -> bool {
+    /// Removes `handle` only if the currently registered entry still belongs to `watch_id`,
+    /// preventing a dying/replaced watcher task from evicting its successor.
+    pub fn remove_if_id(&self, handle: &str, watch_id: u64) -> bool {
         let mut guard = self.watches.lock();
-        let removed = guard.remove(handle).is_some();
+        let matches = guard
+            .get(handle)
+            .is_some_and(|entry| entry.watch_id == watch_id);
+        if !matches {
+            return false;
+        }
+        guard.remove(handle);
         self.recompute_active_count(guard.len());
-        removed
+        true
     }
 
     /// Cancels any active watch whose `context_key` matches the newly focused window.
@@ -2322,11 +2339,15 @@ pub(crate) fn maybe_auto_advance_within_app_after_submit(
 pub(crate) fn spawn_watch_orca_terminal(state: AppState, info: adapters::OrcaTerminalInfo) {
     let handle = info.handle.clone();
     let context_key = info.context_key();
+    let watch_id = state.thread_watches.allocate_watch_id();
+    let (registered_tx, registered_rx) = tokio::sync::oneshot::channel::<()>();
     let watch_state = state.clone();
     let watch_handle = handle.clone();
     let watch_context_key = context_key.clone();
 
     let task = tauri::async_runtime::spawn(async move {
+        // Ensure `register_with_id` completes before this task can ever exit and run `remove_if_id`.
+        let _ = registered_rx.await;
         tracing::info!(
             handle = %watch_handle,
             worktree = %info.display_worktree(),
@@ -2399,14 +2420,18 @@ pub(crate) fn spawn_watch_orca_terminal(state: AppState, info: adapters::OrcaTer
                 }
             }
         }
-        if watch_state.thread_watches.remove(&watch_handle) {
+        if watch_state
+            .thread_watches
+            .remove_if_id(&watch_handle, watch_id)
+        {
             emit_attention_snapshot(&watch_state);
         }
     });
 
     state
         .thread_watches
-        .register(handle, context_key, task);
+        .register_with_id(watch_id, handle, context_key, task);
+    let _ = registered_tx.send(());
     emit_attention_snapshot(&state);
 }
 
@@ -3805,5 +3830,36 @@ mod tests {
         // Previously panicked with `TryCurrentError` -> SIGABRT via `tokio::task::spawn_blocking`.
         persist_attention_history_async(store, entries);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_watch_remove_if_id_never_evicts_replacement_watch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mgr = ThreadWatchManager::new();
+        let id1 = mgr.allocate_watch_id();
+        let id2 = mgr.allocate_watch_id();
+        assert_ne!(id1, id2);
+
+        rt.block_on(async {
+            let t1 = tauri::async_runtime::spawn(std::future::pending::<()>());
+            mgr.register_with_id(id1, "term_1".into(), "orca:wt|pane:1".into(), t1);
+            assert_eq!(mgr.active_count(), 1);
+
+            // Replace handle with a newer watch id2.
+            let t2 = tauri::async_runtime::spawn(std::future::pending::<()>());
+            mgr.register_with_id(id2, "term_1".into(), "orca:wt|pane:1".into(), t2);
+            assert_eq!(mgr.active_count(), 1);
+
+            // Stale cleanup from old task id1 must NOT evict id2.
+            assert!(!mgr.remove_if_id("term_1", id1));
+            assert_eq!(mgr.active_count(), 1);
+
+            // Matching cleanup from id2 removes it cleanly.
+            assert!(mgr.remove_if_id("term_1", id2));
+            assert_eq!(mgr.active_count(), 0);
+        });
     }
 }
