@@ -486,6 +486,13 @@ pub fn inspect_text_at_position(ax_x: f64, ax_y: f64) -> Option<SelectedTextInfo
     }
 }
 
+/// Extracted Accessibility text (and optional browser URL) for a target window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedWindowAxText {
+    pub text: String,
+    pub url: Option<String>,
+}
+
 /// Fast (<20ms) Accessibility text extraction for a specific window PID (used by Anchor Pill
 /// context inspection without triggering a full screenshot/OCR pass).
 pub fn extract_window_ax_text(pid: u32, max_nodes: i32, max_chars: i32) -> Option<String> {
@@ -508,6 +515,54 @@ pub fn extract_window_ax_text(pid: u32, max_nodes: i32, max_chars: i32) -> Optio
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (pid, max_nodes, max_chars);
+        None
+    }
+}
+
+/// Non-focus-stealing Accessibility text extraction for a specific window (matched by `window_id`
+/// and optional `title_hint` under `pid`), prioritizing `AXWebArea` content so scrolled web pages
+/// and Electron documents return full DOM text rather than browser toolbar/tab-strip chrome.
+pub fn extract_target_window_ax_text(
+    pid: u32,
+    window_id: u32,
+    title_hint: Option<&str>,
+    max_nodes: i32,
+    max_chars: i32,
+    timeout_ms: i32,
+) -> Option<ExtractedWindowAxText> {
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let raw = crate::macos_ffi::ax_extract_window_by_id(
+            pid as i32,
+            window_id,
+            title_hint,
+            max_nodes,
+            max_chars,
+            timeout_ms,
+        )?;
+        let parsed: AxPayload = serde_json::from_str(&raw).ok()?;
+        let text = parsed
+            .text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let url = parsed
+            .url
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+        Some(ExtractedWindowAxText { text, url })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (window_id, title_hint, timeout_ms);
+        let text = crate::linux_a11y::extract_window_ax_text(pid, max_nodes, max_chars)?;
+        Some(ExtractedWindowAxText { text, url: None })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (window_id, title_hint, max_nodes, max_chars, timeout_ms);
         None
     }
 }
@@ -1186,7 +1241,7 @@ fn enrich_window_with_ax_and_url(
 
         if let Some(pid) = info.pid.filter(|&p| p != self_pid) {
             if let Some(json_str) =
-                crate::macos_ffi::ax_extract_focused_window(pid as i32, 240, 6000)
+                crate::macos_ffi::ax_extract_focused_window(pid as i32, 500, 6000)
             {
                 if let Ok(parsed) = serde_json::from_str::<AxPayload>(&json_str) {
                     if let Some(t) = parsed.title {
@@ -1517,45 +1572,95 @@ fn macos_chromium_browser_name(app_name: &str) -> Option<&'static str> {
 /// supported macOS browser as TSV lines:
 /// `<win_idx>\t<tab_idx>\t<0|1 active>\t<url>\t<title>`
 ///
-/// Incognito / Private windows are skipped inside AppleScript itself so private URLs
-/// never cross into Rust memory.
+/// Fetches tab properties in bulk Apple Event lists (e.g. `URL of every tab of every window`)
+/// instead of per-tab loops so 100+ tab browser sessions resolve in ~150 ms instead of timing out,
+/// and defines `tabChar` via `character id 9` outside `tell` so Safari's `tab` class never shadows
+/// the TSV delimiter. Incognito / Private windows are skipped inside AppleScript itself so private
+/// URLs never cross into Rust memory.
 #[cfg(target_os = "macos")]
 fn macos_browser_tabs_script(app_name: &str) -> Option<String> {
     if let Some(app) = macos_chromium_browser_name(app_name) {
         return Some(format!(
-            "tell application \"{app}\"
+            "set tabChar to character id 9
+tell application \"{app}\"
+    if (count of windows) is 0 then return \"\"
     set outLines to {{}}
-    set winIdx to 0
-    repeat with w in windows
-        set winIdx to winIdx + 1
-        set m to \"normal\"
-        try
-            set m to (mode of w) as text
-        end try
-        if m is not \"incognito\" then
-            set activeIdx to 0
+    set usedBulk to false
+    try
+        set allModes to mode of every window
+        set allActives to active tab index of every window
+        set allUrls to URL of every tab of every window
+        set allTitles to title of every tab of every window
+        set winCount to count of allUrls
+        if (count of allModes) is not winCount then error \"mode count mismatch\"
+        repeat with wi from 1 to winCount
+            set m to \"normal\"
             try
-                set activeIdx to (active tab index of w) as integer
+                set m to (item wi of allModes) as text
             end try
-            set tabIdx to 0
-            repeat with t in tabs of w
-                set tabIdx to tabIdx + 1
-                set u to \"\"
-                set ttl to \"\"
+            if m is not \"incognito\" then
+                set activeIdx to 0
                 try
-                    set u to (URL of t) as text
+                    set activeIdx to (item wi of allActives) as integer
+                end try
+                set urls to item wi of allUrls
+                set titles to item wi of allTitles
+                set tabCount to count of urls
+                repeat with ti from 1 to tabCount
+                    set u to \"\"
+                    try
+                        set u to (item ti of urls) as text
+                    end try
+                    if u starts with \"http://\" or u starts with \"https://\" then
+                        set ttl to \"\"
+                        try
+                            set ttl to (item ti of titles) as text
+                        end try
+                        set actFlag to \"0\"
+                        if ti is activeIdx then set actFlag to \"1\"
+                        set end of outLines to (wi as text) & tabChar & (ti as text) & tabChar & actFlag & tabChar & u & tabChar & ttl
+                    end if
+                end repeat
+            end if
+        end repeat
+        set usedBulk to true
+    end try
+    if not usedBulk then
+        set winIdx to 0
+        repeat with w in windows
+            set winIdx to winIdx + 1
+            set m to \"normal\"
+            try
+                set m to (mode of w) as text
+            end try
+            if m is not \"incognito\" then
+                set activeIdx to 0
+                try
+                    set activeIdx to (active tab index of w) as integer
                 end try
                 try
-                    set ttl to (title of t) as text
+                    set urls to URL of every tab of w
+                    set titles to title of every tab of w
+                    set tabCount to count of urls
+                    repeat with ti from 1 to tabCount
+                        set u to \"\"
+                        try
+                            set u to (item ti of urls) as text
+                        end try
+                        if u starts with \"http://\" or u starts with \"https://\" then
+                            set ttl to \"\"
+                            try
+                                set ttl to (item ti of titles) as text
+                            end try
+                            set actFlag to \"0\"
+                            if ti is activeIdx then set actFlag to \"1\"
+                            set end of outLines to (winIdx as text) & tabChar & (ti as text) & tabChar & actFlag & tabChar & u & tabChar & ttl
+                        end if
+                    end repeat
                 end try
-                if u starts with \"http://\" or u starts with \"https://\" then
-                    set actFlag to \"0\"
-                    if tabIdx is activeIdx then set actFlag to \"1\"
-                    set end of outLines to (winIdx as text) & tab & (tabIdx as text) & tab & actFlag & tab & u & tab & ttl
-                end if
-            end repeat
-        end if
-    end repeat
+            end if
+        end repeat
+    end if
     set AppleScript's text item delimiters to linefeed
     return outLines as text
 end tell"
@@ -1570,31 +1675,33 @@ end tell"
     };
     if let Some(app) = webkit_app {
         return Some(format!(
-            "tell application \"{app}\"
+            "set tabChar to character id 9
+tell application \"{app}\"
+    if (count of windows) is 0 then return \"\"
     set outLines to {{}}
-    set winIdx to 0
-    repeat with w in windows
-        set winIdx to winIdx + 1
+    set winCount to count of windows
+    repeat with wi from 1 to winCount
         set curUrl to \"\"
         try
-            set curUrl to (URL of current tab of w) as text
+            set curUrl to (URL of current tab of window wi) as text
         end try
-        set tabIdx to 0
         try
-            repeat with t in tabs of w
-                set tabIdx to tabIdx + 1
+            set urls to URL of every tab of window wi
+            set titles to name of every tab of window wi
+            set tabCount to count of urls
+            repeat with ti from 1 to tabCount
                 set u to \"\"
-                set ttl to \"\"
                 try
-                    set u to (URL of t) as text
-                end try
-                try
-                    set ttl to (name of t) as text
+                    set u to (item ti of urls) as text
                 end try
                 if u starts with \"http://\" or u starts with \"https://\" then
+                    set ttl to \"\"
+                    try
+                        set ttl to (item ti of titles) as text
+                    end try
                     set actFlag to \"0\"
                     if u is curUrl and curUrl is not \"\" then set actFlag to \"1\"
-                    set end of outLines to (winIdx as text) & tab & (tabIdx as text) & tab & actFlag & tab & u & tab & ttl
+                    set end of outLines to (wi as text) & tabChar & (ti as text) & tabChar & actFlag & tabChar & u & tabChar & ttl
                 end if
             end repeat
         end try
@@ -1662,7 +1769,7 @@ type BrowserTabsCacheMap =
     std::collections::HashMap<String, (std::time::Instant, Vec<shared_types::BrowserTabInfo>)>;
 
 #[cfg(target_os = "macos")]
-const BROWSER_TABS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+const BROWSER_TABS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Per-browser cached tab fetcher:
 /// - Reuses fresh per-browser entries across subset/superset queries (e.g. a full
@@ -1743,7 +1850,7 @@ where
 
 /// Lists open, non-incognito browser tabs for any supported browsers present in
 /// `running_app_names` (so closed browsers are NEVER launched by AppleScript).
-/// Results are cached per browser (5s TTL) and cache misses run in parallel.
+/// Results are cached per browser (15s TTL) and cache misses run in parallel.
 pub fn list_open_browser_tabs(running_app_names: &[String]) -> Vec<shared_types::BrowserTabInfo> {
     #[cfg(target_os = "macos")]
     {
@@ -2428,5 +2535,32 @@ Source Output #13
             fetch_calls, 4,
             "negative browser lookup must hit cache when CGWindowID is passed"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_browser_tabs_script_uses_bulk_fetches_and_safe_tsv_delimiter() {
+        let chrome = macos_browser_tabs_script("Google Chrome").expect("chrome script");
+        assert!(chrome.starts_with("set tabChar to character id 9"));
+        assert!(chrome.contains("if (count of windows) is 0 then return \"\""));
+        assert!(chrome.contains("URL of every tab of every window"));
+        assert!(chrome.contains("title of every tab of every window"));
+        assert!(chrome.contains("mode of every window"));
+        assert!(chrome.contains("if m is not \"incognito\""));
+        assert!(chrome.contains("URL of every tab of w"));
+        assert!(!chrome.contains("repeat with t in tabs of w"));
+        assert!(!chrome.contains("& tab &"));
+
+        let safari = macos_browser_tabs_script("Safari").expect("safari script");
+        assert!(safari.starts_with("set tabChar to character id 9"));
+        assert!(safari.contains("if (count of windows) is 0 then return \"\""));
+        assert!(safari.contains("URL of every tab of window wi"));
+        assert!(safari.contains("name of every tab of window wi"));
+        assert!(!safari.contains("repeat with t in tabs of w"));
+        assert!(!safari.contains("& tab &"));
+
+        assert!(macos_browser_tabs_script("Arc").is_some());
+        assert!(macos_browser_tabs_script("Orion").is_some());
+        assert!(macos_browser_tabs_script("Slack").is_none());
     }
 }

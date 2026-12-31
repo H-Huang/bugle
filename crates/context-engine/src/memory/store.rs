@@ -174,6 +174,36 @@ fn escape_sql_like(input: &str) -> String {
     out
 }
 
+/// FTS5 query for `search_memory_filtered`.
+/// Ordering strictly by `f.rank` (without a secondary column or alias collision) enables SQLite
+/// FTS5's native BM25-sorted scan (`INDEX 32`), streaming top hits directly without a `TEMP B-TREE`
+/// and computing `snippet()` + `snapshots` joins only for rows up to `LIMIT`.
+const SEARCH_MEMORY_FTS_SQL: &str = "
+    SELECT
+        f.kind,
+        f.item_id,
+        f.ts_ms,
+        f.app_name,
+        f.speaker_label,
+        f.title,
+        snippet(memory_fts, 6, '', '', '…', 28) AS snip,
+        f.rank AS bm25_score,
+        s.url,
+        s.frame_path,
+        s.redacted
+    FROM memory_fts f
+    LEFT JOIN snapshots s ON f.kind = 'screen' AND s.id = f.item_id
+    WHERE memory_fts MATCH ?1
+      AND f.ts_ms >= ?2
+      AND f.ts_ms <= ?3
+      AND (?4 IS NULL OR f.kind = ?4)
+      AND (?5 IS NULL OR instr(lower(f.app_name), ?5) > 0)
+      AND (?6 IS NULL OR (f.kind = 'screen' AND instr(lower(COALESCE(s.url, '')), ?6) > 0))
+      AND (f.kind != 'screen' OR COALESCE(s.redacted, 0) = 0)
+    ORDER BY f.rank
+    LIMIT ?7
+";
+
 impl ContextStore {
     /// Creates an in-memory SQLite FTS5-backed store (ideal for tests and isolated instances).
     pub fn new(max_snapshots: usize, max_transcripts: usize, latest_json_path: PathBuf) -> Self {
@@ -1009,33 +1039,7 @@ impl ContextStore {
             .map(|s| s.to_ascii_lowercase());
 
         let conn = self.db.lock();
-        let sql = "
-            SELECT
-                f.kind,
-                f.item_id,
-                f.ts_ms,
-                f.app_name,
-                f.speaker_label,
-                f.title,
-                snippet(memory_fts, 6, '', '', '…', 28) AS snip,
-                bm25(memory_fts) AS rank,
-                s.url,
-                s.frame_path,
-                s.redacted
-            FROM memory_fts f
-            LEFT JOIN snapshots s ON f.kind = 'screen' AND s.id = f.item_id
-            WHERE memory_fts MATCH ?1
-              AND f.ts_ms >= ?2
-              AND f.ts_ms <= ?3
-              AND (?4 IS NULL OR f.kind = ?4)
-              AND (?5 IS NULL OR instr(lower(f.app_name), ?5) > 0)
-              AND (?6 IS NULL OR (f.kind = 'screen' AND instr(lower(COALESCE(s.url, '')), ?6) > 0))
-              AND (f.kind != 'screen' OR COALESCE(s.redacted, 0) = 0)
-            ORDER BY rank ASC, f.ts_ms DESC
-            LIMIT ?7
-        ";
-
-        let Ok(mut stmt) = conn.prepare(sql) else {
+        let Ok(mut stmt) = conn.prepare_cached(SEARCH_MEMORY_FTS_SQL) else {
             return Vec::new();
         };
         let Ok(rows) = stmt.query_map(
@@ -1091,6 +1095,12 @@ impl ContextStore {
                 break;
             }
         }
+        // Preserve deterministic newest-first tie-breaking when two rows share the same BM25 score.
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| b.timestamp.cmp(&a.timestamp))
+        });
         hits
     }
 
@@ -3263,6 +3273,63 @@ mod tests {
             assert_eq!(fts_count, 0);
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_memory_uses_fts5_native_rank_index_without_temp_btree() {
+        let dir = std::env::temp_dir().join(format!("hud-fts-rank-{}", Uuid::new_v4()));
+        let store = ContextStore::new(50, 50, dir.join("latest.json"));
+        let t0 = Utc::now() - chrono::Duration::seconds(60);
+        let t1 = Utc::now() - chrono::Duration::seconds(30);
+
+        let older = sample_snap("Browser", "Alpha Notes", "release checklist alpha", t0);
+        let newer = sample_snap("Browser", "Alpha Notes", "release checklist alpha", t1);
+        let newer_id = newer.id.to_string();
+        let older_id = older.id.to_string();
+        store.push_snapshot(older);
+        store.push_snapshot(newer);
+
+        {
+            let conn = store.db.lock();
+            let explain_sql = format!("EXPLAIN QUERY PLAN {SEARCH_MEMORY_FTS_SQL}");
+            let plan: Vec<String> = conn
+                .prepare(&explain_sql)
+                .expect("prepare explain")
+                .query_map(
+                    params![
+                        "\"alpha\"",
+                        0i64,
+                        i64::MAX,
+                        Option::<&str>::None,
+                        Option::<&str>::None,
+                        Option::<&str>::None,
+                        20i64
+                    ],
+                    |r| r.get::<_, String>(3),
+                )
+                .expect("query explain")
+                .flatten()
+                .collect();
+            let joined = plan.join(" | ");
+            assert!(
+                !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+                "search_memory should use FTS5 native rank ordering without temp B-tree sort: {joined}"
+            );
+            assert!(
+                joined.contains("VIRTUAL TABLE INDEX 32:"),
+                "expected FTS5 native rank index (INDEX 32), got: {joined}"
+            );
+        }
+
+        let hits = store.search_memory("alpha", None, None, None, 10);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            hits[0].id, newer_id,
+            "equal-BM25 ties should sort newest-first"
+        );
+        assert_eq!(hits[1].id, older_id);
+        assert!(hits[0].snippet.to_lowercase().contains("alpha"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

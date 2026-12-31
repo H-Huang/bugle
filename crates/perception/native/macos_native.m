@@ -17,6 +17,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <Speech/Speech.h>
 #import <Vision/Vision.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -2610,6 +2611,327 @@ static BOOL hud_ax_ensure_manual_accessibility_for_pid(AXUIElementRef app, int32
     return enabledNow;
 }
 
+// Pure role classifier for container-only `AXWebArea` discovery (unit-tested from Rust via FFI):
+//   2  -> target (`AXWebArea`)
+//   1  -> primary structural container (walk immediately via BFS)
+//   0  -> deferred container (`AXTabGroup`: may hold dozens of tab radio buttons alongside a
+//         content view in Safari, so only inspect if primary containers yielded no `AXWebArea`)
+//  -1  -> leaf or browser chrome (`AXToolbar`, `AXMenuBar`, buttons, text, etc. — never recurse)
+int32_t hud_ax_web_area_search_role_priority(const char *role) {
+    if (!role || role[0] == '\0') {
+        return 1;
+    }
+    if (strcmp(role, "AXWebArea") == 0) {
+        return 2;
+    }
+    if (strcmp(role, "AXWindow") == 0 ||
+        strcmp(role, "AXGroup") == 0 ||
+        strcmp(role, "AXSplitGroup") == 0 ||
+        strcmp(role, "AXScrollArea") == 0 ||
+        strcmp(role, "AXLayoutArea") == 0 ||
+        strcmp(role, "AXSheet") == 0 ||
+        strcmp(role, "AXDrawer") == 0 ||
+        strcmp(role, "AXApplication") == 0 ||
+        strcmp(role, "AXUnknown") == 0) {
+        return 1;
+    }
+    if (strcmp(role, "AXTabGroup") == 0) {
+        return 0;
+    }
+    return -1;
+}
+
+typedef AXError (*HudAXUIElementGetWindowFn)(AXUIElementRef element, CGWindowID *idOut);
+
+static bool hud_ax_get_window_id(AXUIElementRef win, uint32_t *out_wid) {
+    if (!win || !out_wid) {
+        return false;
+    }
+    static HudAXUIElementGetWindowFn s_getWindowFn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_getWindowFn = (HudAXUIElementGetWindowFn)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
+    });
+    if (!s_getWindowFn) {
+        return false;
+    }
+    CGWindowID wid = 0;
+    if (s_getWindowFn(win, &wid) == kAXErrorSuccess && wid > 0) {
+        *out_wid = (uint32_t)wid;
+        return true;
+    }
+    return false;
+}
+
+static double hud_ax_element_pixel_area(AXUIElementRef el) {
+    if (!el) {
+        return 0.0;
+    }
+    CFTypeRef sizeRef = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sizeRef) != kAXErrorSuccess || sizeRef == NULL) {
+        return 0.0;
+    }
+    double area = 0.0;
+    if (CFGetTypeID(sizeRef) == AXValueGetTypeID()) {
+        CGSize sz = CGSizeZero;
+        if (AXValueGetValue((AXValueRef)sizeRef, kAXValueTypeCGSize, &sz) && sz.width > 0.0 && sz.height > 0.0) {
+            area = (double)sz.width * (double)sz.height;
+        }
+    }
+    CFRelease(sizeRef);
+    return area;
+}
+
+// Fast two-tier BFS over structural container roles to locate active `AXWebArea` content nodes
+// (in Chrome, Arc, Brave, Edge, Safari, and Electron apps) without spending the AX walk budget on
+// browser toolbars, bookmarks bars, or dozens of open tab buttons.
+// Returns a newly created CFMutableArrayRef of retained AXUIElementRef web areas sorted largest-first
+// (caller must CFRelease if non-NULL).
+static CFMutableArrayRef hud_ax_collect_web_areas(AXUIElementRef win, CFAbsoluteTime deadline) {
+    if (!win) {
+        return NULL;
+    }
+    static CFArrayRef s_probeAttrs = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        CFStringRef attrs[2] = { kAXRoleAttribute, kAXChildrenAttribute };
+        s_probeAttrs = CFArrayCreate(kCFAllocatorDefault, (const void **)attrs, 2, &kCFTypeArrayCallBacks);
+    });
+
+    CFMutableArrayRef primaryElems = CFArrayCreateMutable(kCFAllocatorDefault, 32, &kCFTypeArrayCallBacks);
+    NSMutableArray<NSNumber *> *primaryDepths = [NSMutableArray arrayWithCapacity:32];
+    CFMutableArrayRef secondaryElems = CFArrayCreateMutable(kCFAllocatorDefault, 16, &kCFTypeArrayCallBacks);
+    NSMutableArray<NSNumber *> *secondaryDepths = [NSMutableArray arrayWithCapacity:16];
+    CFMutableArrayRef foundAreas = CFArrayCreateMutable(kCFAllocatorDefault, 4, &kCFTypeArrayCallBacks);
+
+    CFArrayAppendValue(primaryElems, win);
+    [primaryDepths addObject:@0];
+
+    const int maxProbeNodes = 120;
+    const int maxProbeDepth = 10;
+    const CFIndex maxFoundAreas = 4;
+    int probed = 0;
+
+    while (probed < maxProbeNodes && CFArrayGetCount(foundAreas) < maxFoundAreas) {
+        double remaining = deadline - CFAbsoluteTimeGetCurrent();
+        if (remaining <= 0.0) {
+            break;
+        }
+        AXUIElementRef cur = NULL;
+        int curDepth = 0;
+        if (CFArrayGetCount(primaryElems) > 0) {
+            cur = (AXUIElementRef)CFRetain(CFArrayGetValueAtIndex(primaryElems, 0));
+            CFArrayRemoveValueAtIndex(primaryElems, 0);
+            curDepth = [primaryDepths[0] intValue];
+            [primaryDepths removeObjectAtIndex:0];
+        } else if (CFArrayGetCount(foundAreas) == 0 && CFArrayGetCount(secondaryElems) > 0) {
+            cur = (AXUIElementRef)CFRetain(CFArrayGetValueAtIndex(secondaryElems, 0));
+            CFArrayRemoveValueAtIndex(secondaryElems, 0);
+            curDepth = [secondaryDepths[0] intValue];
+            [secondaryDepths removeObjectAtIndex:0];
+        } else {
+            break;
+        }
+
+        probed++;
+        AXUIElementSetMessagingTimeout(cur, (float)fmax(0.03, fmin(0.12, remaining)));
+        CFArrayRef values = NULL;
+        AXError err = AXUIElementCopyMultipleAttributeValues(cur, s_probeAttrs, 0, &values);
+        if (err != kAXErrorSuccess || values == NULL) {
+            CFRelease(cur);
+            continue;
+        }
+
+        CFIndex count = CFArrayGetCount(values);
+        NSString *role = count >= 1 ? axValueToNSString(CFArrayGetValueAtIndex(values, 0)) : nil;
+        int32_t priority = hud_ax_web_area_search_role_priority(role ? [role UTF8String] : NULL);
+
+        if (priority == 2) {
+            CFArrayAppendValue(foundAreas, cur);
+        } else if ((priority == 1 || priority == 0) && curDepth < maxProbeDepth && count >= 2) {
+            CFTypeRef childrenRef = CFArrayGetValueAtIndex(values, 1);
+            if (childrenRef != NULL && CFGetTypeID(childrenRef) == CFArrayGetTypeID()) {
+                CFArrayRef children = (CFArrayRef)childrenRef;
+                CFIndex childCount = CFArrayGetCount(children);
+                if (priority == 0) {
+                    // For `AXTabGroup` (e.g. Safari), iterate in reverse and cap fan-out so the
+                    // active tab content container (typically last) is visited before dozens of
+                    // `AXRadioButton` tab items.
+                    CFIndex limit = MIN(childCount, 12);
+                    for (CFIndex k = 0; k < limit; k++) {
+                        CFIndex idx = childCount - 1 - k;
+                        CFTypeRef childRef = CFArrayGetValueAtIndex(children, idx);
+                        if (childRef != NULL && CFGetTypeID(childRef) == AXUIElementGetTypeID()) {
+                            CFArrayAppendValue(secondaryElems, childRef);
+                            [secondaryDepths addObject:@(curDepth + 1)];
+                        }
+                    }
+                } else {
+                    CFIndex limit = MIN(childCount, 24);
+                    for (CFIndex idx = 0; idx < limit; idx++) {
+                        CFTypeRef childRef = CFArrayGetValueAtIndex(children, idx);
+                        if (childRef != NULL && CFGetTypeID(childRef) == AXUIElementGetTypeID()) {
+                            CFArrayAppendValue(primaryElems, childRef);
+                            [primaryDepths addObject:@(curDepth + 1)];
+                        }
+                    }
+                }
+            }
+        }
+
+        CFRelease(values);
+        CFRelease(cur);
+    }
+
+    CFRelease(primaryElems);
+    CFRelease(secondaryElems);
+
+    CFIndex n = CFArrayGetCount(foundAreas);
+    if (n == 0) {
+        CFRelease(foundAreas);
+        return NULL;
+    }
+
+    // Sort multiple web areas largest-first so the primary page content is always walked before
+    // any auxiliary sidebar or DevTools pane.
+    if (n > 1) {
+        double areas[4] = {0};
+        for (CFIndex i = 0; i < n && i < 4; i++) {
+            areas[i] = hud_ax_element_pixel_area((AXUIElementRef)CFArrayGetValueAtIndex(foundAreas, i));
+        }
+        for (CFIndex i = 0; i < n; i++) {
+            for (CFIndex j = i + 1; j < n; j++) {
+                if (areas[j] > areas[i]) {
+                    double tmpArea = areas[i];
+                    areas[i] = areas[j];
+                    areas[j] = tmpArea;
+                    CFArrayExchangeValuesAtIndices(foundAreas, i, j);
+                }
+            }
+        }
+    }
+
+    return foundAreas;
+}
+
+static char *hud_ax_extract_window_element(
+    AXUIElementRef app,
+    AXUIElementRef win,
+    BOOL include_selected_text,
+    int max_nodes,
+    int max_chars,
+    int timeout_ms
+) {
+    if (!app || !win) {
+        return NULL;
+    }
+    double budgetSecs = timeout_ms > 0
+        ? fmax(0.10, fmin(2.0, (double)timeout_ms / 1000.0))
+        : 0.25;
+    int effectiveMaxNodes = max_nodes > 0 ? max_nodes : 400;
+    NSUInteger effectiveMaxChars = max_chars > 0 ? (NSUInteger)max_chars : 6000;
+
+    AXUIElementSetMessagingTimeout(win, (float)fmin(0.25, budgetSecs));
+    NSString *title = copyAXStringAttr(win, kAXTitleAttribute) ?: @"";
+    NSString *url = nil;
+    NSMutableArray<NSString *> *chunks = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    int visited = 0;
+    NSUInteger totalChars = 0;
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+    CFAbsoluteTime deadline = start + budgetSecs;
+
+    // Capture any currently highlighted/selected text in the focused UI element first
+    // (e.g. highlighted passage in Chrome, Safari, editor, or PDF viewer).
+    if (include_selected_text) {
+        CFTypeRef focusedElemRef = NULL;
+        if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focusedElemRef) == kAXErrorSuccess
+            && focusedElemRef != NULL) {
+            AXUIElementRef focusedElem = (AXUIElementRef)focusedElemRef;
+            AXUIElementSetMessagingTimeout(focusedElem, 0.15f);
+            NSString *selectedText = hud_ax_is_secure_element(focusedElem)
+                ? nil
+                : copyAXStringAttr(focusedElem, kAXSelectedTextAttribute);
+            if (selectedText != nil) {
+                NSString *trimmedSel = [selectedText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (trimmedSel.length > 0) {
+                    if (trimmedSel.length > 3000) {
+                        trimmedSel = [trimmedSel substringToIndex:3000];
+                    }
+                    NSString *selBlock = [NSString stringWithFormat:@"[Selected Text]\n%@", trimmedSel];
+                    [chunks addObject:selBlock];
+                    [seen addObject:trimmedSel];
+                    totalChars += selBlock.length;
+                }
+            }
+            CFRelease(focusedElemRef);
+        }
+    }
+
+    // Prioritize active `AXWebArea` content (browsers & Electron apps) with a deep DOM depth cap
+    // so toolbar/bookmarks/tab-strip chrome never starves or pollutes page content.
+    CFAbsoluteTime probeDeadline = start + fmin(0.12, budgetSecs * 0.35);
+    CFMutableArrayRef webAreas = hud_ax_collect_web_areas(win, probeDeadline);
+    NSUInteger chunksBeforeWeb = chunks.count;
+    if (webAreas != NULL) {
+        CFIndex areaCount = CFArrayGetCount(webAreas);
+        for (CFIndex i = 0; i < areaCount; i++) {
+            if (visited >= effectiveMaxNodes || totalChars >= effectiveMaxChars) break;
+            if (CFAbsoluteTimeGetCurrent() >= deadline) break;
+            AXUIElementRef webArea = (AXUIElementRef)CFArrayGetValueAtIndex(webAreas, i);
+            walkAXElement(
+                webArea,
+                chunks,
+                seen,
+                &url,
+                0,
+                32,
+                &visited,
+                effectiveMaxNodes,
+                &totalChars,
+                effectiveMaxChars,
+                deadline
+            );
+        }
+        CFRelease(webAreas);
+    }
+
+    // Fallback for native AppKit/SwiftUI windows (Terminal, Notes, Finder, Xcode, etc.) or empty
+    // web areas: walk the window directly with a generous depth cap.
+    if (chunks.count == chunksBeforeWeb && CFAbsoluteTimeGetCurrent() < deadline) {
+        walkAXElement(
+            win,
+            chunks,
+            seen,
+            &url,
+            0,
+            16,
+            &visited,
+            effectiveMaxNodes,
+            &totalChars,
+            effectiveMaxChars,
+            deadline
+        );
+    }
+
+    NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+    payload[@"title"] = title;
+    if (url != nil) {
+        payload[@"url"] = url;
+    }
+    payload[@"text"] = [chunks componentsJoinedByString:@"\n"];
+
+    NSError *jsonError = nil;
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonError];
+    if (!jsonData || jsonError) {
+        return NULL;
+    }
+
+    NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+    const char *utf8 = [jsonStr UTF8String];
+    return utf8 ? strdup(utf8) : NULL;
+}
+
 char *hud_ax_extract_focused_window(int32_t pid, int max_nodes, int max_chars) {
     // Never inspect our own process via AXUIElement on a background thread:
     // macOS dispatches in-process AX queries synchronously into WKWebView, which asserts main-thread-only.
@@ -2633,74 +2955,117 @@ char *hud_ax_extract_focused_window(int32_t pid, int max_nodes, int max_chars) {
             return NULL;
         }
 
-        AXUIElementRef win = (AXUIElementRef)windowRef;
-        AXUIElementSetMessagingTimeout(win, 0.25f);
-        NSString *title = copyAXStringAttr(win, kAXTitleAttribute) ?: @"";
-        NSString *url = nil;
-        NSMutableArray<NSString *> *chunks = [NSMutableArray array];
-        NSMutableSet<NSString *> *seen = [NSMutableSet set];
-        int visited = 0;
-        NSUInteger totalChars = 0;
-        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.20;
-
-        // Capture any currently highlighted/selected text in the focused UI element first
-        // (e.g. highlighted passage in Chrome, Safari, editor, or PDF viewer).
-        CFTypeRef focusedElemRef = NULL;
-        if (AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focusedElemRef) == kAXErrorSuccess
-            && focusedElemRef != NULL) {
-            AXUIElementRef focusedElem = (AXUIElementRef)focusedElemRef;
-            AXUIElementSetMessagingTimeout(focusedElem, 0.15f);
-            NSString *selectedText = hud_ax_is_secure_element(focusedElem)
-                ? nil
-                : copyAXStringAttr(focusedElem, kAXSelectedTextAttribute);
-            if (selectedText != nil) {
-                NSString *trimmedSel = [selectedText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                if (trimmedSel.length > 0) {
-                    if (trimmedSel.length > 3000) {
-                        trimmedSel = [trimmedSel substringToIndex:3000];
-                    }
-                    NSString *selBlock = [NSString stringWithFormat:@"[Selected Text]\n%@", trimmedSel];
-                    [chunks addObject:selBlock];
-                    [seen addObject:trimmedSel];
-                    totalChars += selBlock.length;
-                }
-            }
-            CFRelease(focusedElemRef);
-        }
-
-        walkAXElement(
-            win,
-            chunks,
-            seen,
-            &url,
-            0,
-            10,
-            &visited,
-            max_nodes > 0 ? max_nodes : 250,
-            &totalChars,
-            max_chars > 0 ? (NSUInteger)max_chars : 6000,
-            deadline
+        char *result = hud_ax_extract_window_element(
+            app,
+            (AXUIElementRef)windowRef,
+            YES,
+            max_nodes,
+            max_chars,
+            250
         );
 
         CFRelease(windowRef);
         CFRelease(app);
+        return result;
+    }
+}
 
-        NSMutableDictionary *payload = [NSMutableDictionary dictionary];
-        payload[@"title"] = title;
-        if (url != nil) {
-            payload[@"url"] = url;
-        }
-        payload[@"text"] = [chunks componentsJoinedByString:@"\n"];
+char *hud_ax_extract_window_by_id(
+    int32_t pid,
+    uint32_t window_id,
+    const char *title_hint,
+    int max_nodes,
+    int max_chars,
+    int timeout_ms
+) {
+    if (pid <= 0 || pid == (int32_t)getpid() || !AXIsProcessTrusted() || IsSecureEventInputEnabled()) {
+        return NULL;
+    }
 
-        NSError *jsonError = nil;
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonError];
-        if (!jsonData || jsonError) {
+    @autoreleasepool {
+        AXUIElementRef app = AXUIElementCreateApplication((pid_t)pid);
+        if (!app) {
             return NULL;
         }
+        AXUIElementSetMessagingTimeout(app, 0.25f);
+        hud_ax_ensure_manual_accessibility_for_pid(app, pid);
 
-        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-        const char *utf8 = [jsonStr UTF8String];
-        return utf8 ? strdup(utf8) : NULL;
+        NSString *hint = (title_hint && title_hint[0] != '\0')
+            ? [[NSString stringWithUTF8String:title_hint]
+                stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+            : nil;
+
+        AXUIElementRef targetWin = NULL;
+        BOOL isFocusedWin = NO;
+
+        // First try matching exact CGWindowID or title hint across all app windows without
+        // stealing focus or raising any window.
+        if (window_id > 0 || hint.length > 0) {
+            CFTypeRef winsRef = NULL;
+            if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess &&
+                winsRef != NULL && CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+                CFArrayRef wins = (CFArrayRef)winsRef;
+                CFIndex winCount = MIN(CFArrayGetCount(wins), 32);
+                AXUIElementRef titleMatch = NULL;
+                for (CFIndex i = 0; i < winCount; i++) {
+                    CFTypeRef item = CFArrayGetValueAtIndex(wins, i);
+                    if (item == NULL || CFGetTypeID(item) != AXUIElementGetTypeID()) {
+                        continue;
+                    }
+                    AXUIElementRef cand = (AXUIElementRef)item;
+                    if (window_id > 0) {
+                        uint32_t candWid = 0;
+                        if (hud_ax_get_window_id(cand, &candWid) && candWid == window_id) {
+                            targetWin = (AXUIElementRef)CFRetain(cand);
+                            break;
+                        }
+                    }
+                    if (titleMatch == NULL && hint.length > 0) {
+                        AXUIElementSetMessagingTimeout(cand, 0.10f);
+                        NSString *candTitle = copyAXStringAttr(cand, kAXTitleAttribute) ?: @"";
+                        if (candTitle.length > 0 &&
+                            ([candTitle isEqualToString:hint] ||
+                             [candTitle localizedCaseInsensitiveContainsString:hint] ||
+                             [hint localizedCaseInsensitiveContainsString:candTitle])) {
+                            titleMatch = (AXUIElementRef)CFRetain(cand);
+                        }
+                    }
+                }
+                if (targetWin == NULL && titleMatch != NULL) {
+                    targetWin = titleMatch;
+                } else if (titleMatch != NULL) {
+                    CFRelease(titleMatch);
+                }
+                CFRelease(winsRef);
+            }
+        }
+
+        // Fallback to focused window when no specific window_id was requested (or if matching
+        // against kAXWindowsAttribute failed).
+        if (targetWin == NULL) {
+            CFTypeRef focusedWinRef = NULL;
+            if (AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &focusedWinRef) == kAXErrorSuccess &&
+                focusedWinRef != NULL && CFGetTypeID(focusedWinRef) == AXUIElementGetTypeID()) {
+                targetWin = (AXUIElementRef)focusedWinRef;
+                isFocusedWin = YES;
+            }
+        }
+
+        char *result = NULL;
+        if (targetWin != NULL) {
+            result = hud_ax_extract_window_element(
+                app,
+                targetWin,
+                isFocusedWin,
+                max_nodes,
+                max_chars,
+                timeout_ms > 0 ? timeout_ms : 500
+            );
+            CFRelease(targetWin);
+        }
+
+        CFRelease(app);
+        return result;
     }
 }
 

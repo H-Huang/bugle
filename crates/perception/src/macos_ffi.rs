@@ -118,7 +118,17 @@ extern "C" {
         quality: f32,
         out_len: *mut usize,
     ) -> *mut u8;
+    #[cfg(test)]
+    fn hud_ax_web_area_search_role_priority(role: *const c_char) -> i32;
     fn hud_ax_extract_focused_window(pid: i32, max_nodes: c_int, max_chars: c_int) -> *mut c_char;
+    fn hud_ax_extract_window_by_id(
+        pid: i32,
+        window_id: u32,
+        title_hint: *const c_char,
+        max_nodes: c_int,
+        max_chars: c_int,
+        timeout_ms: c_int,
+    ) -> *mut c_char;
     fn hud_ax_extract_app_windows(
         pid: i32,
         max_nodes_per_window: c_int,
@@ -638,6 +648,40 @@ pub fn ax_extract_focused_window(pid: i32, max_nodes: i32, max_chars: i32) -> Op
     }
     unsafe {
         let ptr = hud_ax_extract_focused_window(pid, max_nodes as c_int, max_chars as c_int);
+        if ptr.is_null() {
+            return None;
+        }
+        let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        hud_free_string(ptr);
+        Some(result)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn ax_extract_window_by_id(
+    pid: i32,
+    window_id: u32,
+    title_hint: Option<&str>,
+    max_nodes: i32,
+    max_chars: i32,
+    timeout_ms: i32,
+) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let c_hint = title_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| CString::new(s).ok());
+    unsafe {
+        let ptr = hud_ax_extract_window_by_id(
+            pid,
+            window_id,
+            c_hint.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            max_nodes as c_int,
+            max_chars as c_int,
+            timeout_ms as c_int,
+        );
         if ptr.is_null() {
             return None;
         }
@@ -1549,5 +1593,58 @@ mod tests {
             classify(Some("AXStaticText"), None, None, None, None),
             -1
         );
+    }
+
+    #[test]
+    fn web_area_role_priority_targets_web_areas_defers_tab_groups_and_skips_chrome() {
+        let priority = |role: Option<&str>| -> i32 {
+            let c_role = role.map(|s| CString::new(s).unwrap());
+            unsafe {
+                hud_ax_web_area_search_role_priority(
+                    c_role.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                )
+            }
+        };
+
+        assert_eq!(priority(Some("AXWebArea")), 2);
+        for container in [
+            "AXWindow",
+            "AXGroup",
+            "AXSplitGroup",
+            "AXScrollArea",
+            "AXLayoutArea",
+            "AXSheet",
+            "AXDrawer",
+            "AXApplication",
+        ] {
+            assert_eq!(
+                priority(Some(container)),
+                1,
+                "structural container {container} should be searched immediately"
+            );
+        }
+        // Empty/missing role stays searchable as a container.
+        assert_eq!(priority(None), 1);
+        assert_eq!(priority(Some("")), 1);
+        // AXTabGroup is deferred behind primary containers so Chrome's 30+ open tabs don't starve
+        // the AXWebArea probe, while Safari's nested tab-group content is still found.
+        assert_eq!(priority(Some("AXTabGroup")), 0);
+        // Browser chrome & leaf roles must be skipped completely (-1).
+        for skip in [
+            "AXToolbar",
+            "AXMenuBar",
+            "AXButton",
+            "AXRadioButton",
+            "AXStaticText",
+            "AXImage",
+            "AXTextField",
+            "AXOutline",
+        ] {
+            assert_eq!(
+                priority(Some(skip)),
+                -1,
+                "chrome/leaf role {skip} must not be recursed during AXWebArea probe"
+            );
+        }
     }
 }

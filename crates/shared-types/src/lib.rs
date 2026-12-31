@@ -176,6 +176,10 @@ pub struct WindowCaptureSelector {
     pub title: Option<String>,
     #[serde(default = "default_true_selector")]
     pub run_ocr: bool,
+    #[serde(default)]
+    pub include_ax_text: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_text_chars: Option<usize>,
 }
 
 fn default_true_selector() -> bool {

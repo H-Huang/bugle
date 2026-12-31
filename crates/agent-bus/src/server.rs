@@ -43,6 +43,8 @@ pub struct TargetedWindowCaptureResult {
     pub timestamp: chrono::DateTime<Utc>,
     #[serde(default)]
     pub ocr_text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ax_text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,6 +361,7 @@ pub fn capture_window_with_privacy_and_options(
                     window,
                     timestamp: Utc::now(),
                     ocr_text: String::new(),
+                    ax_text: String::new(),
                     screenshot_path: None,
                     screenshot_mime: None,
                     screenshot_width: None,
@@ -371,27 +374,96 @@ pub fn capture_window_with_privacy_and_options(
             ))
         }
         RawWindowCaptureOutcome::Captured { mut window, pixels } => {
-            let processed = crate::image_ops::process_rgb_pixels(
-                &pixels.rgb,
-                pixels.width,
-                pixels.height,
-                image_opts,
-                capturer.jpeg_quality,
-            )?;
-            let ext = if processed.mime_type.eq_ignore_ascii_case("image/png") {
-                "png"
-            } else {
-                "jpg"
-            };
-            let saved_path = capturer.save_window_snapshot_bytes(&processed.bytes, ext);
+            let need_tab_enrichment = window.url.is_none() && !window.is_private;
+            let want_ax_text = selector.include_ax_text && !window.is_private;
+            let ax_max_chars = selector
+                .max_text_chars
+                .unwrap_or(DEFAULT_MCP_MAX_TEXT_CHARS)
+                .clamp(200, 20_000) as i32;
+            let app_for_tabs = window.app_name.clone();
+            let ax_pid = window.pid;
+            let ax_wid = window.window_id;
+            let ax_title_hint = window.window_title.clone();
+            let (processed_res, saved_path, tabs, extracted_ax) =
+                if need_tab_enrichment || want_ax_text {
+                    std::thread::scope(|scope| {
+                        let tabs_handle = need_tab_enrichment.then(|| {
+                            scope.spawn(|| {
+                                list_browser_tabs_with_privacy(
+                                    privacy,
+                                    std::slice::from_ref(&app_for_tabs),
+                                )
+                            })
+                        });
+                        let ax_handle = want_ax_text.then(|| {
+                            scope.spawn(|| {
+                                perception::extract_target_window_ax_text(
+                                    ax_pid,
+                                    ax_wid,
+                                    Some(&ax_title_hint),
+                                    1500,
+                                    ax_max_chars,
+                                    500,
+                                )
+                            })
+                        });
+                        let processed_res = crate::image_ops::process_rgb_pixels(
+                            &pixels.rgb,
+                            pixels.width,
+                            pixels.height,
+                            image_opts,
+                            capturer.jpeg_quality,
+                        );
+                        let saved_path = processed_res.as_ref().ok().and_then(|processed| {
+                            let ext = if processed.mime_type.eq_ignore_ascii_case("image/png") {
+                                "png"
+                            } else {
+                                "jpg"
+                            };
+                            capturer.save_window_snapshot_bytes(&processed.bytes, ext)
+                        });
+                        let tabs = tabs_handle
+                            .and_then(|h| h.join().ok())
+                            .unwrap_or_default();
+                        let extracted_ax = ax_handle.and_then(|h| h.join().ok()).flatten();
+                        (processed_res, saved_path, tabs, extracted_ax)
+                    })
+                } else {
+                    let processed_res = crate::image_ops::process_rgb_pixels(
+                        &pixels.rgb,
+                        pixels.width,
+                        pixels.height,
+                        image_opts,
+                        capturer.jpeg_quality,
+                    );
+                    let saved_path = processed_res.as_ref().ok().and_then(|processed| {
+                        let ext = if processed.mime_type.eq_ignore_ascii_case("image/png") {
+                            "png"
+                        } else {
+                            "jpg"
+                        };
+                        capturer.save_window_snapshot_bytes(&processed.bytes, ext)
+                    });
+                    (processed_res, saved_path, Vec::new(), None)
+                };
+            let processed = processed_res?;
 
-            if window.url.is_none() && !window.is_private {
-                let tabs = list_browser_tabs_with_privacy(privacy, &[window.app_name.clone()]);
+            if need_tab_enrichment && !tabs.is_empty() {
                 perception::enrich_visible_windows_with_browser_urls(
                     std::slice::from_mut(&mut window),
                     &tabs,
                 );
             }
+            let ax_text = if let Some(ax) = extracted_ax {
+                if window.url.is_none() {
+                    if let Some(ax_url) = ax.url {
+                        window.url = Some(ax_url);
+                    }
+                }
+                shared_types::redact::redact_secrets_and_pii(&ax.text)
+            } else {
+                String::new()
+            };
             if !window.window_title.is_empty() {
                 window.window_title =
                     shared_types::redact::redact_secrets_and_pii(&window.window_title);
@@ -424,6 +496,7 @@ pub fn capture_window_with_privacy_and_options(
                 window,
                 timestamp: Utc::now(),
                 ocr_text,
+                ax_text,
                 screenshot_path: saved_path,
                 screenshot_mime: Some(frame.mime_type.clone()),
                 screenshot_width: Some(frame.width),
@@ -1366,6 +1439,17 @@ fn lean_targeted_capture_json(result: &TargetedWindowCaptureResult, max_text_cha
             obj.insert("ocrText".into(), json!(taken));
         }
     }
+    let ax_trimmed = result.ax_text.trim();
+    if !ax_trimmed.is_empty() && max_text_chars > 0 {
+        let mut chars = ax_trimmed.chars();
+        let taken: String = chars.by_ref().take(max_text_chars).collect();
+        if chars.next().is_some() {
+            obj.insert("axText".into(), json!(format!("{}…", taken.trim_end())));
+            obj.insert("textTruncated".into(), json!(true));
+        } else {
+            obj.insert("axText".into(), json!(taken));
+        }
+    }
     Value::Object(obj)
 }
 
@@ -1705,10 +1789,10 @@ struct JsonRpcResponse {
 fn mcp_server_instructions() -> String {
     let app = shared_types::brand::APP_NAME;
     format!(
-        "{app} continuously observes the user's desktop windows across all displays, recent app/browser transitions, and diarized voice or call transcripts (always respecting Privacy Guard). Whenever the user refers to what is on their screen ('this page', 'the landing page', 'this bug', 'look at this', 'the UI'), a window open side-by-side or on another monitor, a recently visited app/tab, a recent meeting/call, or includes a `[HUD Context | ...]` trailer, proactively call {app} MCP tools instead of asking the user to paste context manually:\n\
+        "{app} continuously observes the user's desktop windows across all displays, recent app/browser transitions, and diarized voice or call transcripts (always respecting Privacy Guard). Whenever the user refers to what is on their screen ('this page', 'the landing page', 'this bug', 'look at this', 'the UI'), a window open side-by-side or on another monitor, a named app, channel, ticket, or document that may already be open on desktop (especially when a direct service connector like Slack is disconnected or unavailable), a recently visited app/tab, a recent meeting/call, or includes a `[HUD Context | ...]` trailer, proactively call {app} MCP tools before asking the user to connect a service or paste context manually:\n\
 - `get_current_context`: fast snapshot of active app, title, URL, detected theme appearance, deduplicated screen text, recent transcripts, screenshot path, and `otherVisibleWindows`; pass `includeImage: true` to attach the latest saved screenshot immediately.\n\
-- `capture_screen`: take a fresh live screenshot right now (returns JPEG by default or crisp `format: 'png'`; optional `crop: 'content'` or normalized `{{ x, y, w, h }}` and `maxWidth`; skips slow OCR unless `runOcr: true` or `includeImage: false`) — pass optional `windowId`, `appName`, or `title` to capture a specific non-focused window (like Chrome) without switching focus.\n\
-- `list_visible_windows`: list all non-redacted visible windows across all displays (with browser URLs; pass `includeBrowserTabs: true` to also return open non-private browser tabs).\n\
+- `capture_screen`: take a fresh live screenshot right now (returns JPEG by default or crisp `format: 'png'`; optional `crop: 'content'` or normalized `{{ x, y, w, h }}` and `maxWidth`; pass `includeAxText: true` to also return full scrolled Accessibility/DOM text — including below-the-fold web page content — in the same call, or combine with `includeImage: false` for fast text-only reads; skips slow OCR unless `runOcr: true` or `includeImage: false` without `includeAxText`) — pass optional `windowId`, `appName`, or `title` to target a specific non-focused window (like Chrome) without switching focus.\n\
+- `list_visible_windows`: list all non-redacted visible windows across all displays (with browser URLs; pass `includeBrowserTabs: true` to also return open non-private browser tabs) — check this with `query` before telling the user a connector (e.g. Slack) is disconnected when they name a channel, app, or document that may already be open on screen.\n\
 - `list_browser_tabs`: list open, non-incognito browser tab titles and URLs across running browsers (Chrome, Arc, Safari, Brave, Edge, etc.) to map vague references ('the settings tab', 'that localhost page') to exact routes.\n\
 - `get_browser_diagnostics`: read-only, strictly localhost-only (`127.0.0.1` / `localhost`) console errors, failed local assets (`4xx`/`5xx`/`504`), DOM empty-island checks, and CDP target discovery for debugging local web/docs servers.\n\
 - `get_recent_moments`: inspect high-frequency clicks, tab/app switches, and newly-appeared UI text from the last 0–180s; pass `dedupeBy: 'page'` for distinct pages, `titleContains` / `urlContains` to filter, `contactSheet: true` for a grid JPEG, or `includeTopImages: 1..4` to attach top keyframes in one call.\n\
@@ -2042,17 +2126,17 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "list_visible_windows",
-            "description": "Lists all visible, non-minimized, non-redacted application windows across all connected displays (ordered front-to-back, enriched with browser URLs, cached briefly for fast lookup). Use this when the user is chatting in an IDE/Orca while referring to another open window (e.g. Chrome, Simulator, Figma) on the same or another monitor.",
+            "description": "Lists all visible, non-minimized, non-redacted application windows across all connected displays (ordered front-to-back, enriched with browser URLs, cached briefly for fast lookup). Use this when the user is chatting in an IDE/Orca while referring to another open window (e.g. Chrome, Simulator, Figma), OR whenever the user names an app, channel, ticket, or document without saying it is on screen — especially when a direct service connector (e.g. Slack, Linear, Notion) is disconnected or unavailable. Example: for \"Can you see the latest posts by Alex Rivera in #project-prs?\", call list_visible_windows with query: \"project-prs\" (or appName: \"Slack\"), then capture_screen on any matching window, and report which posts are visibly rendered and whether thread replies are open.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "appName": {
                         "type": "string",
-                        "description": "Optional case-insensitive app name substring filter (e.g. 'Chrome', 'Safari')."
+                        "description": "Optional case-insensitive app name substring filter (e.g. 'Chrome', 'Safari', 'Slack')."
                     },
                     "query": {
                         "type": "string",
-                        "description": "Optional case-insensitive substring filter matched against app name, window title, or URL."
+                        "description": "Optional case-insensitive substring filter matched against app name, window title, or URL (e.g. 'project-prs', 'Pull Request', 'Figma')."
                     },
                     "limit": {
                         "type": "integer",
@@ -2135,13 +2219,23 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "capture_screen",
-            "description": "Captures a fresh screenshot right now and returns compact metadata (including detected dark/light `appearance` and browser `url`) plus the image. By default captures the active window; pass optional `windowId`, `appName`, or `title` (from `list_visible_windows`) to capture any visible non-focused window across any display without stealing focus (always respecting Privacy Guard). Supports optional `crop` ('content' or normalized `{ x, y, w, h }`), `maxWidth`, and crisp lossless `format: 'png'`. OCR is skipped by default when `includeImage: true` for speed; pass `runOcr: true` if you also need extracted OCR text.",
+            "description": "Captures a fresh screenshot right now and returns compact metadata (including detected dark/light `appearance` and browser `url`) plus the image. By default captures the active window; pass optional `windowId`, `appName`, or `title` (from `list_visible_windows`) to capture any visible non-focused window across any display without stealing focus (always respecting Privacy Guard). Pass `includeAxText: true` to also extract full Accessibility/DOM page text (including off-screen scrolled content below the fold in browsers and Electron apps), or combine `includeAxText: true` with `includeImage: false` for a fast text-only read. Supports optional `crop` ('content' or normalized `{ x, y, w, h }`), `maxWidth`, `maxTextChars`, and crisp lossless `format: 'png'`. OCR is skipped by default when `includeImage: true` or `includeAxText: true` for speed; pass `runOcr: true` if you also need visual OCR text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "includeImage": {
                         "type": "boolean",
                         "description": "Whether to return the base64 image content block (default true)."
+                    },
+                    "includeAxText": {
+                        "type": "boolean",
+                        "description": "Whether to extract full Accessibility/DOM text for the target window (default false). Captures off-screen scrolled web page and document text (prioritizing `AXWebArea` over browser tabs/toolbars) without switching focus."
+                    },
+                    "maxTextChars": {
+                        "type": "integer",
+                        "minimum": 200,
+                        "maximum": 20000,
+                        "description": "Maximum characters of extracted `axText` / `ocrText` / `text` to return (default 6000)."
                     },
                     "windowId": {
                         "type": "integer",
@@ -2157,7 +2251,7 @@ fn mcp_tool_definitions() -> Value {
                     },
                     "runOcr": {
                         "type": "boolean",
-                        "description": "Whether to run on-device OCR (defaults to false when includeImage is true, true when includeImage is false)."
+                        "description": "Whether to run on-device OCR (defaults to false when includeImage or includeAxText is true, true only when both are false)."
                     },
                     "crop": {
                         "description": "Optional crop: `'content'` to trim OS/browser top chrome and dock, or normalized `{ x, y, w, h }` in `[0, 1]`.",
@@ -3160,10 +3254,19 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .get("includeImage")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let include_ax_text = args
+                .get("includeAxText")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let max_text_chars = args
+                .get("maxTextChars")
+                .and_then(|v| v.as_u64())
+                .map(|v| (v as usize).clamp(200, 20_000))
+                .unwrap_or(DEFAULT_MCP_MAX_TEXT_CHARS);
             let run_ocr = args
                 .get("runOcr")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(!include_image);
+                .unwrap_or(!include_image && !include_ax_text);
             let image_opts = parse_image_opts_or_err(&args)?;
             let selector = WindowCaptureSelector {
                 window_id: args
@@ -3179,6 +3282,8 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
                 run_ocr,
+                include_ax_text,
+                max_text_chars: Some(max_text_chars),
             };
             let _capture_permit = state
                 .capture_lock
@@ -3213,7 +3318,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                         (r, f, false, false)
                     };
 
-                let mut meta = lean_targeted_capture_json(&result, DEFAULT_MCP_MAX_TEXT_CHARS);
+                let mut meta = lean_targeted_capture_json(&result, max_text_chars);
                 let mut appearance: Option<&'static str> = None;
                 let mut image_block = None;
                 if !result.redacted {
@@ -3311,10 +3416,55 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             };
 
             let (snapshot, frame) = capture_res;
-            let mut meta = lean_snapshot_json(&snapshot, DEFAULT_MCP_MAX_TEXT_CHARS);
+            let mut meta = lean_snapshot_json(&snapshot, max_text_chars);
             let mut appearance: Option<&'static str> = None;
             let mut image_block = None;
             if !snapshot.redacted {
+                if include_ax_text {
+                    let expected_app = snapshot.window.app_name.clone();
+                    let expected_title = snapshot.window.window_title.clone();
+                    let ax_chars = max_text_chars as i32;
+                    let ax_extracted = tokio::task::spawn_blocking(move || {
+                        let active = perception::window::inspect_focused_window_basic();
+                        if active.is_private
+                            || (!expected_app.is_empty()
+                                && !active.app_name.eq_ignore_ascii_case(&expected_app))
+                        {
+                            return None;
+                        }
+                        let pid = active.pid?;
+                        perception::extract_target_window_ax_text(
+                            pid,
+                            0,
+                            Some(&expected_title),
+                            1500,
+                            ax_chars,
+                            500,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(ax) = ax_extracted {
+                        let redacted = shared_types::redact::redact_secrets_and_pii(&ax.text);
+                        let trimmed = redacted.trim();
+                        if !trimmed.is_empty() {
+                            if let Some(obj) = meta.as_object_mut() {
+                                let mut chars = trimmed.chars();
+                                let taken: String = chars.by_ref().take(max_text_chars).collect();
+                                if chars.next().is_some() {
+                                    obj.insert(
+                                        "axText".into(),
+                                        json!(format!("{}…", taken.trim_end())),
+                                    );
+                                    obj.insert("textTruncated".into(), json!(true));
+                                } else {
+                                    obj.insert("axText".into(), json!(taken));
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(f) = frame {
                     if include_image {
                         let encoded = tokio::task::spawn_blocking(move || {
@@ -4004,6 +4154,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                     };
                     let mut top_imgs: Vec<(String, EncodedMcpImage)> = Vec::new();
                     if include_top_images > 0 {
+                        let mut disk_candidates: Vec<(String, Vec<u8>, String)> = Vec::new();
                         for s in kept_snaps.into_iter().rev() {
                             if let Some(ref p) = s.screenshot_path {
                                 if let Some(safe) = resolve_allowed_snapshot_frame_path(p, &store) {
@@ -4012,14 +4163,14 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                                             let orig_mime = s
                                                 .screenshot_mime
                                                 .as_deref()
-                                                .unwrap_or("image/jpeg");
-                                            let enc = encode_processed_mcp_image(
-                                                &bytes,
+                                                .unwrap_or("image/jpeg")
+                                                .to_string();
+                                            disk_candidates.push((
+                                                s.id.to_string(),
+                                                bytes,
                                                 orig_mime,
-                                                &image_opts,
-                                            );
-                                            top_imgs.push((s.id.to_string(), enc));
-                                            if top_imgs.len() >= include_top_images {
+                                            ));
+                                            if disk_candidates.len() >= include_top_images {
                                                 break;
                                             }
                                         }
@@ -4027,7 +4178,35 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                                 }
                             }
                         }
-                        top_imgs.reverse();
+                        disk_candidates.reverse();
+                        if disk_candidates.len() <= 1 {
+                            for (id, bytes, orig_mime) in disk_candidates {
+                                let enc =
+                                    encode_processed_mcp_image(&bytes, &orig_mime, &image_opts);
+                                top_imgs.push((id, enc));
+                            }
+                        } else {
+                            top_imgs = std::thread::scope(|scope| {
+                                let handles: Vec<_> = disk_candidates
+                                    .into_iter()
+                                    .map(|(id, bytes, orig_mime)| {
+                                        let opts_ref = &image_opts;
+                                        scope.spawn(move || {
+                                            let enc = encode_processed_mcp_image(
+                                                &bytes,
+                                                &orig_mime,
+                                                opts_ref,
+                                            );
+                                            (id, enc)
+                                        })
+                                    })
+                                    .collect();
+                                handles
+                                    .into_iter()
+                                    .filter_map(|h| h.join().ok())
+                                    .collect()
+                            });
+                        }
                     }
                     (summaries, sheet, top_imgs, "sqlite_snapshots")
                 })
@@ -5403,7 +5582,16 @@ mod tests {
                 TargetedWindowCaptureResult {
                     window: win,
                     timestamp: Utc::now(),
-                    ocr_text: "Open-source, local-first AI".into(),
+                    ocr_text: if selector.run_ocr {
+                        "Open-source, local-first AI".into()
+                    } else {
+                        String::new()
+                    },
+                    ax_text: if selector.include_ax_text {
+                        "Full scrolled page text including below-the-fold options".into()
+                    } else {
+                        String::new()
+                    },
                     screenshot_path: frame.saved_path.clone(),
                     screenshot_mime: Some("image/jpeg".into()),
                     screenshot_width: Some(1440),
@@ -5421,11 +5609,24 @@ mod tests {
         // 1. Tool list advertises list_visible_windows + targeted capture_screen params
         let defs = mcp_tool_definitions();
         let tools = defs.as_array().unwrap();
-        assert!(tools.iter().any(|t| t["name"] == "list_visible_windows"));
+        let list_def = tools
+            .iter()
+            .find(|t| t["name"] == "list_visible_windows")
+            .expect("list_visible_windows tool definition");
+        let list_desc = list_def["description"].as_str().unwrap_or("");
+        assert!(list_desc.contains("#project-prs"));
+        assert!(list_desc.contains("capture_screen"));
+        assert!(list_desc.contains("thread replies"));
         let cap_def = tools.iter().find(|t| t["name"] == "capture_screen").unwrap();
         assert!(cap_def["inputSchema"]["properties"].get("windowId").is_some());
         assert!(cap_def["inputSchema"]["properties"].get("appName").is_some());
         assert!(cap_def["inputSchema"]["properties"].get("title").is_some());
+        assert!(cap_def["inputSchema"]["properties"]
+            .get("includeAxText")
+            .is_some());
+        assert!(cap_def["inputSchema"]["properties"]
+            .get("maxTextChars")
+            .is_some());
 
         // 2. list_visible_windows filters by appName & query cleanly
         let list_res = handle_mcp_tool_call(
@@ -5444,7 +5645,12 @@ mod tests {
             &state,
             &json!({
                 "name": "capture_screen",
-                "arguments": { "appName": "Google Chrome", "title": "Landing Page", "includeImage": true }
+                "arguments": {
+                    "appName": "Google Chrome",
+                    "title": "Landing Page",
+                    "includeImage": true,
+                    "runOcr": true
+                }
             }),
         )
         .await
@@ -5455,6 +5661,61 @@ mod tests {
         let meta: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(meta["window"]["windowId"], 22);
         assert_eq!(meta["ocrText"], "Open-source, local-first AI");
+        assert!(meta.get("axText").is_none());
+
+        // 4. capture_screen with includeAxText: true + includeImage: false returns full AX text
+        //    and skips slow OCR by default without attaching an image block.
+        let ax_res = handle_mcp_tool_call(
+            &state,
+            &json!({
+                "name": "capture_screen",
+                "arguments": {
+                    "windowId": 22,
+                    "includeImage": false,
+                    "includeAxText": true,
+                    "maxTextChars": 200
+                }
+            }),
+        )
+        .await
+        .expect("targeted ax capture_screen ok");
+        let ax_blocks = ax_res["content"].as_array().unwrap();
+        assert_eq!(ax_blocks.len(), 1);
+        let ax_meta: Value =
+            serde_json::from_str(ax_blocks[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            ax_meta["axText"],
+            "Full scrolled page text including below-the-fold options"
+        );
+        assert!(
+            ax_meta.get("ocrText").is_none(),
+            "runOcr should default to false when includeAxText is true"
+        );
+
+        // 5. Redacted windows must never emit axText even when populated.
+        let redacted_meta = lean_targeted_capture_json(
+            &TargetedWindowCaptureResult {
+                window: VisibleWindowInfo {
+                    window_id: 23,
+                    app_name: "1Password".into(),
+                    window_title: "[redacted]".into(),
+                    ..Default::default()
+                },
+                timestamp: Utc::now(),
+                ocr_text: "should not appear".into(),
+                ax_text: "secret vault text".into(),
+                screenshot_path: None,
+                screenshot_mime: None,
+                screenshot_width: None,
+                screenshot_height: None,
+                redacted: true,
+                redaction_reason: Some("excluded app".into()),
+            },
+            6000,
+        );
+        assert_eq!(redacted_meta["redacted"], true);
+        assert!(redacted_meta.get("axText").is_none());
+        assert!(redacted_meta.get("ocrText").is_none());
     }
 
     #[test]
@@ -7096,6 +7357,7 @@ mod tests {
                         },
                         timestamp: Utc::now(),
                         ocr_text: String::new(),
+                        ax_text: String::new(),
                         screenshot_path: None,
                         screenshot_mime: Some("image/png".into()),
                         screenshot_width: Some(640),
