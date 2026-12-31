@@ -195,6 +195,7 @@ export default defineConfig({
             },
             { label: "Privacy Policy", slug: "privacy" },
             { label: "Terms of Use", slug: "terms" },
+            { label: "Contact", slug: "contact" },
           ],
         },
       ],

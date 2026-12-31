@@ -1,0 +1,41 @@
+---
+title: Contact
+description: Reach the Bugle maintainers with feedback, questions, bug reports, or private security disclosures.
+---
+
+import { LinkCard, CardGrid, LinkButton } from "@astrojs/starlight/components";
+
+Have feedback, a workflow question, or want to reach out privately? Use the form below or pick the best channel for your request.
+
+<LinkButton
+  href="https://forms.gle/KBuwy8HNYYjAj3Lk8"
+  variant="primary"
+  icon="external"
+  target="_blank"
+  rel="noopener noreferrer"
+>
+  Open Contact &amp; Feedback Form
+</LinkButton>
+
+## Other Channels
+
+<CardGrid>
+  <LinkCard
+    title="Bug Reports &amp; Feature Requests"
+    description="Report an issue, share a repro, or suggest a new capability on GitHub Issues."
+    href="https://github.com/H-Huang/bugle/issues"
+    target="_blank"
+    rel="noopener noreferrer"
+  />
+  <LinkCard
+    title="Security &amp; Privacy Disclosures"
+    description="Report a vulnerability privately via GitHub Security Advisories (see SECURITY.md)."
+    href="https://github.com/H-Huang/bugle/security/advisories"
+    target="_blank"
+    rel="noopener noreferrer"
+  />
+</CardGrid>
+
+:::note[Privacy]
+Bugle itself is local-first and collects no telemetry. The contact form above is hosted on Google Forms—only the information you choose to enter is submitted. Providing an email address is optional unless you would like a reply.
+:::
