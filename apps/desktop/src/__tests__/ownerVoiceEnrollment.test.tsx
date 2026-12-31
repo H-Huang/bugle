@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   testOwnerVoiceMatch: vi.fn(),
   cancelOwnerVoiceCapture: vi.fn(),
   getOwnerVoiceEnrollmentClipWav: vi.fn(),
+  deleteOwnerVoiceSample: vi.fn(),
 }));
 
 vi.mock("../lib/ipc", async () => {
@@ -26,6 +27,7 @@ vi.mock("../lib/ipc", async () => {
       testOwnerVoiceMatch: mocks.testOwnerVoiceMatch,
       cancelOwnerVoiceCapture: mocks.cancelOwnerVoiceCapture,
       getOwnerVoiceEnrollmentClipWav: mocks.getOwnerVoiceEnrollmentClipWav,
+      deleteOwnerVoiceSample: mocks.deleteOwnerVoiceSample,
     },
   };
 });
@@ -217,5 +219,171 @@ describe("OwnerVoiceEnrollment", () => {
       expect.any(String),
       false
     );
+  });
+
+  it("removes an individual enrolled sample and updates status + callbacks", async () => {
+    const onSampleSaved = vi.fn();
+    const onCleared = vi.fn();
+    const clip1 = {
+      id: "clip-1",
+      promptText: "First enrollment prompt.",
+      durationSecs: 2.3,
+      createdAt: "2026-04-20T18:00:00.000Z",
+    };
+    const clip2 = {
+      id: "clip-2",
+      promptText: "Second enrollment prompt.",
+      durationSecs: 2.1,
+      createdAt: "2026-04-20T18:01:00.000Z",
+    };
+    const initialStatus = {
+      enrolled: true,
+      sampleCount: 2,
+      backendId: "coreml-campplus-v1",
+      activeBackendId: "coreml-campplus-v1",
+      needsReEnroll: false,
+      neuralAneReady: true,
+      threshold: 0.62,
+      enabled: true,
+      strictManual: false,
+      enrollmentClipsSaved: 2,
+      datasetDir: "/tmp/voice-dataset",
+      enrollmentClips: [clip1, clip2],
+    };
+
+    mocks.deleteOwnerVoiceSample
+      .mockResolvedValueOnce({
+        ...initialStatus,
+        sampleCount: 1,
+        enrollmentClipsSaved: 1,
+        enrollmentClips: [clip1],
+      })
+      .mockResolvedValueOnce({
+        ...initialStatus,
+        enrolled: false,
+        enabled: false,
+        sampleCount: 0,
+        enrollmentClipsSaved: 0,
+        enrollmentClips: [],
+      });
+
+    render(
+      <OwnerVoiceEnrollment
+        variant="settings"
+        micGranted={true}
+        initialStatus={initialStatus}
+        onSampleSaved={onSampleSaved}
+        onCleared={onCleared}
+      />
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("enrolled-clip-delete-clip-2"));
+      await Promise.resolve();
+    });
+
+    expect(mocks.deleteOwnerVoiceSample).toHaveBeenCalledWith("clip-2");
+    expect(onSampleSaved).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("enrolled-clip-row-clip-2")).toBeNull();
+    expect(screen.getByText(/Sample #2 removed — voiceprint rebuilt from 1 sample/i)).toBeTruthy();
+
+    // Removing the last remaining sample triggers onCleared cleanly.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("enrolled-clip-delete-clip-1"));
+      await Promise.resolve();
+    });
+
+    expect(mocks.deleteOwnerVoiceSample).toHaveBeenCalledWith("clip-1");
+    expect(onCleared).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Sample #1 removed — voiceprint cleared/i)).toBeTruthy();
+  });
+
+  it("replaces an individual enrolled sample in place and supports cancelling cleanly", async () => {
+    const clip1 = {
+      id: "clip-1",
+      promptText: "First enrollment prompt.",
+      durationSecs: 2.3,
+      createdAt: "2026-04-20T18:00:00.000Z",
+    };
+    const clip2 = {
+      id: "clip-2",
+      promptText: "Second enrollment prompt.",
+      durationSecs: 2.1,
+      createdAt: "2026-04-20T18:01:00.000Z",
+    };
+    const initialStatus = {
+      enrolled: true,
+      sampleCount: 2,
+      backendId: "coreml-campplus-v1",
+      activeBackendId: "coreml-campplus-v1",
+      needsReEnroll: false,
+      neuralAneReady: true,
+      threshold: 0.62,
+      enabled: true,
+      strictManual: false,
+      enrollmentClipsSaved: 2,
+      datasetDir: "/tmp/voice-dataset",
+      enrollmentClips: [clip1, clip2],
+    };
+
+    mocks.finishOwnerVoiceSample.mockResolvedValue({
+      status: {
+        ...initialStatus,
+        enrollmentClips: [
+          clip1,
+          { ...clip2, id: "clip-2-new", durationSecs: 2.9 },
+        ],
+      },
+      similarityToExisting: 0.89,
+      durationSecs: 2.9,
+      clipId: "clip-2-new",
+      playbackWavBase64: "UklGRg==",
+    });
+
+    render(
+      <OwnerVoiceEnrollment
+        variant="settings"
+        micGranted={true}
+        initialStatus={initialStatus}
+      />
+    );
+
+    // Clicking Replace starts capture for clip-2, then Cancel aborts without calling finish.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("enrolled-clip-replace-clip-2"));
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("owner-voice-replacing-banner")).toHaveTextContent(
+      /Replacing sample #2/i
+    );
+    expect(screen.getByTestId("owner-voice-stop-save")).toHaveTextContent(
+      /Stop & Replace/i
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("owner-voice-cancel"));
+      await Promise.resolve();
+    });
+    expect(mocks.cancelOwnerVoiceCapture).toHaveBeenCalledTimes(1);
+    expect(mocks.finishOwnerVoiceSample).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("owner-voice-replacing-banner")).toBeNull();
+
+    // Now complete replacement in place.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("enrolled-clip-replace-clip-2"));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("owner-voice-stop-save"));
+      await Promise.resolve();
+    });
+
+    expect(mocks.finishOwnerVoiceSample).toHaveBeenCalledWith(
+      "Second enrollment prompt.",
+      true,
+      "clip-2"
+    );
+    expect(screen.getByTestId("enrolled-clip-row-clip-2-new")).toBeTruthy();
+    expect(screen.getByText(/Sample #2 replaced \(2\.9s/i)).toBeTruthy();
   });
 });

@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { Loader2, Square, Volume2 } from "lucide-react";
+import { Loader2, RotateCcw, Square, Trash2, Volume2 } from "lucide-react";
 import type { WavPlaybackControls } from "../lib/audioPlayback";
 import { formatDateTime, formatFullDateTime } from "../lib/hooks";
 import { api } from "../lib/ipc";
@@ -12,10 +12,18 @@ export interface EnrolledVoiceClipsListProps {
   preloadedWavs?: Readonly<Record<string, string>>;
   compact?: boolean;
   disabled?: boolean;
+  /** Optional handler to re-record and replace an individual sample in place. */
+  onReplaceClip?: (clip: OwnerVoiceEnrollmentClip, index: number) => void;
+  /** Optional handler to delete an individual sample and rebuild the voiceprint. */
+  onDeleteClip?: (clip: OwnerVoiceEnrollmentClip, index: number) => void;
+  /** Clip ID currently being re-recorded/replaced (highlighted in the list). */
+  replacingClipId?: string | null;
+  /** Clip ID currently being deleted (shows spinner & locks row actions). */
+  deletingClipId?: string | null;
 }
 
 /**
- * Persistent playback list for all archived owner voiceprint enrollment clips.
+ * Persistent playback & management list for all archived owner voiceprint enrollment clips.
  * Fetches WAV audio lazily on demand via `getOwnerVoiceEnrollmentClipWav` and
  * caches it in-memory so replaying any enrolled sample is instantaneous.
  */
@@ -25,6 +33,10 @@ export const EnrolledVoiceClipsList = memo(function EnrolledVoiceClipsList({
   preloadedWavs,
   compact = false,
   disabled = false,
+  onReplaceClip,
+  onDeleteClip,
+  replacingClipId = null,
+  deletingClipId = null,
 }: EnrolledVoiceClipsListProps) {
   const wavCacheRef = useRef<Map<string, string>>(new Map());
   const disabledRef = useRef(disabled);
@@ -109,7 +121,9 @@ export const EnrolledVoiceClipsList = memo(function EnrolledVoiceClipsList({
           Enrolled samples ({clips.length})
         </span>
         <span className="text-[9.5px] text-slate-500">
-          Click Play to hear what HUD learned
+          {onReplaceClip || onDeleteClip
+            ? "Play, replace, or remove any sample"
+            : "Click Play to hear what HUD learned"}
         </span>
       </div>
 
@@ -118,13 +132,19 @@ export const EnrolledVoiceClipsList = memo(function EnrolledVoiceClipsList({
           const key = `clip:${clip.id}`;
           const isPlaying = playback.playingKey === key;
           const isLoading = loadingClipId === clip.id;
+          const isReplacing = replacingClipId === clip.id;
+          const isDeleting = deletingClipId === clip.id;
+          const actionsLocked = disabled || Boolean(deletingClipId);
           return (
             <div
               key={clip.id}
+              data-testid={`enrolled-clip-row-${clip.id}`}
               className={`flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-[10px] transition ${
-                isPlaying
-                  ? "border-emerald-400/35 bg-emerald-500/10 text-emerald-100"
-                  : "border-white/6 bg-black/20 text-slate-300"
+                isReplacing
+                  ? "border-amber-400/45 bg-amber-500/12 text-amber-100"
+                  : isPlaying
+                    ? "border-emerald-400/35 bg-emerald-500/10 text-emerald-100"
+                    : "border-white/6 bg-black/20 text-slate-300"
               }`}
             >
               <div className="flex min-w-0 items-center gap-1.5">
@@ -148,34 +168,75 @@ export const EnrolledVoiceClipsList = memo(function EnrolledVoiceClipsList({
                 )}
               </div>
 
-              <button
-                type="button"
-                data-testid={`enrolled-clip-play-${clip.id}`}
-                disabled={disabled || isLoading}
-                onClick={() => void handleToggleClip(clip)}
-                className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[9.5px] font-medium transition disabled:opacity-40 ${
-                  isPlaying
-                    ? "border-emerald-300/45 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
-                    : "border-white/12 bg-white/[0.06] text-slate-200 hover:bg-white/15"
-                }`}
-              >
-                {isLoading ? (
-                  <>
-                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                    <span>Loading</span>
-                  </>
-                ) : isPlaying ? (
-                  <>
-                    <Square className="h-2.5 w-2.5 fill-current" />
-                    <span>Stop</span>
-                  </>
-                ) : (
-                  <>
-                    <Volume2 className="h-2.5 w-2.5" />
-                    <span>Play</span>
-                  </>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  data-testid={`enrolled-clip-play-${clip.id}`}
+                  disabled={actionsLocked || isLoading}
+                  onClick={() => void handleToggleClip(clip)}
+                  className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[9.5px] font-medium transition disabled:opacity-40 ${
+                    isPlaying
+                      ? "border-emerald-300/45 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
+                      : "border-white/12 bg-white/[0.06] text-slate-200 hover:bg-white/15"
+                  }`}
+                >
+                  {isLoading ? (
+                    <>
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      <span>Loading</span>
+                    </>
+                  ) : isPlaying ? (
+                    <>
+                      <Square className="h-2.5 w-2.5 fill-current" />
+                      <span>Stop</span>
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="h-2.5 w-2.5" />
+                      <span>Play</span>
+                    </>
+                  )}
+                </button>
+
+                {onReplaceClip && (
+                  <button
+                    type="button"
+                    data-testid={`enrolled-clip-replace-${clip.id}`}
+                    title="Re-record and replace this sample"
+                    aria-label={`Replace sample #${idx + 1}`}
+                    disabled={actionsLocked}
+                    onClick={() => onReplaceClip(clip, idx)}
+                    className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[9.5px] font-medium transition disabled:opacity-40 ${
+                      isReplacing
+                        ? "border-amber-300/50 bg-amber-500/20 text-amber-100"
+                        : "border-white/12 bg-white/[0.05] text-slate-200 hover:border-amber-400/35 hover:bg-amber-500/15 hover:text-amber-100"
+                    }`}
+                  >
+                    <RotateCcw className="h-2.5 w-2.5" />
+                    {!compact && (
+                      <span>{isReplacing ? "Replacing" : "Replace"}</span>
+                    )}
+                  </button>
                 )}
-              </button>
+
+                {onDeleteClip && (
+                  <button
+                    type="button"
+                    data-testid={`enrolled-clip-delete-${clip.id}`}
+                    title="Remove sample and rebuild voiceprint"
+                    aria-label={`Remove sample #${idx + 1}`}
+                    disabled={actionsLocked}
+                    onClick={() => onDeleteClip(clip, idx)}
+                    className="inline-flex shrink-0 items-center justify-center rounded border border-white/10 bg-white/[0.04] p-1 text-slate-400 transition hover:border-rose-400/40 hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-40"
+                  >
+                    {isDeleting ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-2.5 w-2.5" />
+                    )}
+                  </button>
+                )}
+              </div>
             </div>
           );
         })}

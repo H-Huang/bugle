@@ -190,16 +190,18 @@ describe("VoiceDatasetInspectorApp", () => {
     });
     expect(screen.getByTestId("voice-clip-row-time")).toHaveTextContent(/Dec 29/i);
     expect(screen.getByTestId("voice-clip-added-at")).toHaveTextContent(/Added .*Dec 29/i);
+    // Plain-English guide banner is visible by default and collapsible
+    expect(screen.getByTestId("voice-inspector-guide")).toBeInTheDocument();
     expect(
       screen.getByText(/Possible missing-space typo in the label/i)
     ).toBeInTheDocument();
 
-    // Edit label and click Save as Gold
-    const editor = screen.getByLabelText(/Training Label/i);
+    // Edit transcript and click Save Fix
+    const editor = screen.getByLabelText(/Spoken Transcript/i);
     fireEvent.change(editor, {
       target: { value: "Let's commit and push the changes." },
     });
-    fireEvent.click(screen.getByRole("button", { name: /Save as Gold/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Save Fix/i }));
 
     await waitFor(() => {
       expect(mockApi.updateVoiceInspectorClip).toHaveBeenCalledWith(
@@ -212,16 +214,16 @@ describe("VoiceDatasetInspectorApp", () => {
       );
     });
 
-    // Bulk exclude quarantined button calls IPC
+    // Bulk exclude skipped button calls IPC
     fireEvent.click(
-      screen.getByRole("button", { name: /Exclude All Quarantined/i })
+      screen.getByRole("button", { name: /Exclude All Skipped/i })
     );
     await waitFor(() => {
       expect(mockApi.bulkExcludeQuarantinedClips).toHaveBeenCalledWith(true);
     });
   });
 
-  it("allows promoting an accurate non-Gold clip to Gold without editing its text", async () => {
+  it("allows verifying an accurate auto-saved clip while hinting no verification is needed", async () => {
     const promoted = makeSampleState();
     promoted.clips[2].quality = "gold_user_edit";
     promoted.counts.gold = 2;
@@ -229,18 +231,23 @@ describe("VoiceDatasetInspectorApp", () => {
 
     render(<VoiceDatasetInspectorApp />);
 
-    // Already-Gold unchanged clip shows disabled "Gold Verified"
+    // Already-saved unchanged fix shows disabled "Saved as Your Fix"
     await waitFor(() => {
       expect(screen.getByText("clip-review")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /Gold Verified/i })).toBeDisabled();
+      expect(
+        screen.getByRole("button", { name: /Saved as Your Fix/i })
+      ).toBeDisabled();
     });
 
-    // Switch to All tab and pick the AUTO ("pseudo_large_model") clean clip
+    // Switch to All tab and pick the AUTO-SAVED ("pseudo_large_model") clean clip
     fireEvent.click(screen.getByRole("tab", { name: /^All/i }));
     fireEvent.click(screen.getByText(/Run the fast test suite/i));
 
-    // "Verify as Gold" is immediately enabled even with zero text changes
-    const verifyBtn = screen.getByRole("button", { name: /Verify as Gold/i });
+    // Shows plain-English hint that stock model already matches, while still allowing verification
+    expect(
+      screen.getByText(/Stock model already matches this clip/i)
+    ).toBeInTheDocument();
+    const verifyBtn = screen.getByRole("button", { name: /Mark as Verified/i });
     expect(verifyBtn).toBeEnabled();
     fireEvent.click(verifyBtn);
 

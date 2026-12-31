@@ -1045,8 +1045,12 @@ impl OwnerVerifyOutcome {
 ///
 /// - Rejects when `cosine_similarity(owner_emb, candidate_emb) < threshold`.
 /// - When `active_remote_embeddings` are supplied (e.g., active YouTube/call speakers tracked by
-///   `CallDiarizer`), also rejects if a remote speaker matches strongly (`>= 0.42`) AND beats the
-///   owner by a clear margin (`rival_similarity > similarity + 0.08`).
+///   `CallDiarizer`), also rejects if a **distinct non-owner** remote speaker matches strongly
+///   (`>= 0.42`) AND beats the owner by a clear margin (`rival_similarity > similarity + 0.08`).
+///   Any remote centroid that itself matches `owner_emb` at or above the owner threshold
+///   (`>= threshold.max(DEFAULT_OWNER_VOICE_LOCK_THRESHOLD)`) is excluded as a rival so playing
+///   back the owner's own voice (e.g. Voice Dataset Explorer, Loom/Zoom recordings, or call echo)
+///   can never self-poison Voice Lock into rejecting the owner.
 pub fn verify_owner_embedding(
     owner_emb: &[f32],
     candidate_emb: &[f32],
@@ -1059,9 +1063,14 @@ pub fn verify_owner_embedding(
         DEFAULT_OWNER_VOICE_LOCK_THRESHOLD
     };
     let similarity = cosine_similarity(owner_emb, candidate_emb);
+    let self_cluster_floor = clamped_threshold.max(DEFAULT_OWNER_VOICE_LOCK_THRESHOLD);
     let rival_similarity = active_remote_embeddings
         .iter()
-        .filter(|r| r.len() == candidate_emb.len() && !r.is_empty())
+        .filter(|r| {
+            r.len() == candidate_emb.len()
+                && !r.is_empty()
+                && cosine_similarity(owner_emb, r) < self_cluster_floor
+        })
         .map(|r| cosine_similarity(candidate_emb, r))
         .fold(None::<f32>, |acc, s| {
             Some(acc.map_or(s, |prev| prev.max(s)))
@@ -1219,6 +1228,32 @@ mod tests {
         assert!(
             ok_over_yt.is_accepted(),
             "owner speaking while YouTube plays must still be accepted: {ok_over_yt:?}"
+        );
+
+        // Distinct non-owner rival still rejects bleed even under lowered mid-session threshold (0.26).
+        let rej_rival_mid = verify_owner_embedding(&owner, &bleed, 0.26, &[&rival]);
+        assert!(
+            !rej_rival_mid.is_accepted(),
+            "distinct YouTube/remote speaker bleed must still reject under mid-session threshold: {rej_rival_mid:?}"
+        );
+
+        // Owner self-poisoning guard: if the owner's own voice was captured by system audio
+        // (e.g. Voice Dataset playback, Loom/Zoom recording, or echo), that centroid itself matches
+        // `owner` (>= 0.38) and may match a fresh live owner utterance even more strongly than the
+        // older enrolled centroid. It must NOT be treated as a non-owner rival.
+        let owner_playback_cluster = [0.65f32, 0.76, 0.0]; // sim(owner, cluster) = 0.65 >= 0.38
+        let owner_live_drift = [0.50f32, 0.866, 0.0]; // sim(owner, live) = 0.50, sim(cluster, live) = 0.983
+        let ok_self_cluster_entry =
+            verify_owner_embedding(&owner, &owner_live_drift, 0.38, &[&owner_playback_cluster]);
+        assert!(
+            ok_self_cluster_entry.is_accepted() && ok_self_cluster_entry.rival_similarity().is_none(),
+            "owner-matching system-audio cluster must never self-poison entry verification: {ok_self_cluster_entry:?}"
+        );
+        let ok_self_cluster_mid =
+            verify_owner_embedding(&owner, &owner_live_drift, 0.26, &[&owner_playback_cluster]);
+        assert!(
+            ok_self_cluster_mid.is_accepted() && ok_self_cluster_mid.rival_similarity().is_none(),
+            "owner-matching system-audio cluster must never self-poison mid-session verification: {ok_self_cluster_mid:?}"
         );
     }
 

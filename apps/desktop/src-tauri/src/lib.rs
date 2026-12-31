@@ -1505,6 +1505,7 @@ pub fn run() {
             owner_voice::finish_owner_voice_sample,
             owner_voice::test_owner_voice_match,
             owner_voice::get_owner_voice_enrollment_clip_wav,
+            owner_voice::delete_owner_voice_sample,
             owner_voice::clear_owner_voiceprint,
             commands::get_personal_lora_status,
             commands::start_personal_lora_training,

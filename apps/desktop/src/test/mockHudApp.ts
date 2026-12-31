@@ -279,6 +279,7 @@ export const mockApi = {
   finishOwnerVoiceSample: vi.fn(),
   testOwnerVoiceMatch: vi.fn(),
   getOwnerVoiceEnrollmentClipWav: vi.fn(),
+  deleteOwnerVoiceSample: vi.fn(),
   clearOwnerVoiceprint: vi.fn(),
   getPersonalLoraStatus: vi.fn(),
   startPersonalLoraTraining: vi.fn(),
@@ -829,6 +830,7 @@ export function resetHudAppMocks() {
   mockApi.finishOwnerVoiceSample.mockResolvedValue(undefined);
   mockApi.testOwnerVoiceMatch.mockResolvedValue(undefined);
   mockApi.getOwnerVoiceEnrollmentClipWav.mockResolvedValue("");
+  mockApi.deleteOwnerVoiceSample.mockResolvedValue(undefined);
   mockApi.clearOwnerVoiceprint.mockResolvedValue(undefined);
   mockApi.getPersonalLoraStatus.mockResolvedValue(null);
   mockApi.startPersonalLoraTraining.mockResolvedValue(null);

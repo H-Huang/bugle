@@ -13,7 +13,8 @@
 use std::sync::atomic::Ordering;
 
 use dictation_core::voiceprint::{
-    verify_owner_embedding, OwnerVerifyOutcome, SpeakerEmbedder, OWNER_VERIFY_MIN_SAMPLES,
+    cosine_similarity, verify_owner_embedding, OwnerVerifyOutcome, SavedVoiceprint,
+    SpeakerEmbedder, OWNER_VERIFY_MIN_SAMPLES,
 };
 use shared_types::{
     HudCardStatus, HudEvent, OwnerVoiceSampleResult, OwnerVoiceTestResult, OwnerVoiceprintStatus,
@@ -24,6 +25,83 @@ use tauri::State;
 use crate::{
     save_latest_settings, spawn_speaker_model_ensure, AppState, VOICEPRINT_IO_LOCK,
 };
+
+/// Rebuilds the owner voiceprint centroid from all currently archived enrollment WAV clips so
+/// removing or replacing an individual sample completely eliminates the old clip's embedding.
+/// Clears the owner voiceprint when no clips remain.
+pub(crate) fn rebuild_owner_voiceprint_from_clips(
+    state: &AppState,
+) -> Result<Option<SavedVoiceprint>, String> {
+    let backend_id = state.call_embedder.backend_id();
+    let clips = state.voice_dataset.list_enrollment_clips();
+    if clips.is_empty() {
+        let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .voiceprints
+            .clear_owner()
+            .map_err(|e| format!("Failed to clear owner voiceprint: {e}"))?;
+        *state.owner_voiceprint.write() = None;
+        state.clear_owner_verified();
+        return Ok(None);
+    }
+
+    let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(clips.len());
+    for clip in &clips {
+        match state.voice_dataset.read_enrollment_clip_pcm_16khz(&clip.id) {
+            Ok(pcm) => {
+                if let Some(emb) = state.call_embedder.embed(&pcm) {
+                    embeddings.push(emb);
+                } else {
+                    tracing::warn!(
+                        clip_id = %clip.id,
+                        "skipped archived enrollment clip with unextractable embedding during rebuild"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    clip_id = %clip.id,
+                    %err,
+                    "failed to read archived enrollment clip during voiceprint rebuild"
+                );
+            }
+        }
+    }
+
+    let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let rebuilt = state
+        .voiceprints
+        .replace_owner_embeddings(backend_id, &embeddings)
+        .map_err(|e| format!("Failed to rebuild owner voiceprint: {e}"))?;
+    *state.owner_voiceprint.write() = rebuilt.clone();
+    if rebuilt.is_none() {
+        state.clear_owner_verified();
+    }
+    Ok(rebuilt)
+}
+
+async fn disable_owner_voice_lock_if_enabled(st: &AppState) {
+    let updated_settings = {
+        let mut s = st.settings.write();
+        if s.stt.owner_voice_lock_enabled {
+            s.stt.owner_voice_lock_enabled = false;
+            Some(s.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(next_settings) = updated_settings {
+        let settings_lock = st.settings.clone();
+        if let Ok(Err(err)) =
+            tokio::task::spawn_blocking(move || save_latest_settings(&settings_lock)).await
+        {
+            tracing::warn!(%err, "failed to persist cleared owner_voice_lock_enabled");
+        }
+        let _ = st
+            .events_tx
+            .send(HudEvent::SettingsUpdated(Box::new(next_settings)));
+    }
+}
 
 /// Refreshes the in-RAM cached owner voiceprint for the currently active speaker backend.
 pub fn refresh_owner_voiceprint_cache(state: &AppState) {
@@ -109,6 +187,32 @@ pub fn verify_owner_pcm(
     verify_owner_pcm_with_min_voiced(state, pcm_16k, threshold, OWNER_VERIFY_MIN_SAMPLES)
 }
 
+/// Selects remote speaker centroids from `call_diarizer` that can physically bleed out of the
+/// speakers into the microphone right now.
+///
+/// - When system audio is silent (`!system_audio_speaking`), returns empty — an idle Dashcam
+///   loopback session or a meeting that ended minutes ago cannot bleed through silent speakers.
+/// - When system audio is actively speaking, restricts rivals to clusters belonging to the
+///   currently active media/call `source_scope` so stale speakers from earlier tabs/calls do not
+///   interfere with the active playback scope.
+pub(crate) fn select_active_rival_centroids(
+    system_audio_speaking: bool,
+    active_scope: Option<&str>,
+    clusters: &[call_core::diarization::SpeakerCluster],
+    expected_dim: usize,
+) -> Vec<Vec<f32>> {
+    if !system_audio_speaking || expected_dim == 0 {
+        return Vec::new();
+    }
+    clusters
+        .iter()
+        .filter(|c| {
+            c.centroid.len() == expected_dim && c.source_scope.as_deref() == active_scope
+        })
+        .map(|c| c.centroid.clone())
+        .collect()
+}
+
 /// Variant of [`verify_owner_pcm`] that requires at least `min_voiced_samples` (clamped at or
 /// above `OWNER_VERIFY_MIN_SAMPLES`) of Silero-confirmed voiced speech inside the trailing probe
 /// window before scoring. Used by mid-session Voice Lock so a 3 s tail dominated by a thinking
@@ -152,17 +256,21 @@ pub fn verify_owner_pcm_with_min_voiced(
         return None;
     }
 
-    // When system audio (YouTube / call / Dashcam) is active, supply live remote speaker
-    // centroids as rival voiceprints so borderline speaker-to-mic bleed is rejected decisively.
-    let rival_vecs: Vec<Vec<f32>> = if state.is_any_system_audio_session_active() {
+    // Only supply remote speaker centroids as rival voiceprints when system audio is actually
+    // speaking/recently active — idle Dashcam loopback cannot physically bleed into the mic, and
+    // scoping to `active_source_scope()` prevents stale speakers from earlier calls/tabs from
+    // vetoing the owner.
+    let system_audio_speaking =
+        crate::always_on_voice::is_system_audio_recently_speaking(state);
+    let rival_vecs: Vec<Vec<f32>> = if system_audio_speaking {
         let diarizer = state.call_diarizer.lock();
         if diarizer.backend_id() == active_backend {
-            diarizer
-                .clusters()
-                .iter()
-                .filter(|c| c.centroid.len() == candidate_emb.len())
-                .map(|c| c.centroid.clone())
-                .collect()
+            select_active_rival_centroids(
+                true,
+                diarizer.active_source_scope(),
+                diarizer.clusters(),
+                candidate_emb.len(),
+            )
         } else {
             Vec::new()
         }
@@ -302,6 +410,7 @@ pub async fn finish_owner_voice_sample(
     state: State<'_, AppState>,
     prompt_text: String,
     save_for_training: Option<bool>,
+    replace_clip_id: Option<String>,
 ) -> Result<OwnerVoiceSampleResult, String> {
     let st = state.inner();
     if !st.owner_enroll_capture_active.swap(false, Ordering::SeqCst) {
@@ -347,6 +456,11 @@ pub async fn finish_owner_voice_sample(
     }
 
     let save_training = save_for_training.unwrap_or(true);
+    let replace_id = replace_clip_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let (language, max_storage_mb) = {
         let s = st.settings.read();
         (s.stt.language.clone(), s.stt.data_collection.max_storage_mb)
@@ -354,6 +468,7 @@ pub async fn finish_owner_voice_sample(
 
     let st_work = st.clone();
     let prompt_clean = prompt_text.trim().to_string();
+    let replace_id_for_log = replace_id.clone();
     let (vp, sim_to_existing, clip_id, playback_wav_base64) = tokio::task::spawn_blocking(move || {
         if !perception::passes_silero_speech_gate(&trimmed) {
             return Err(
@@ -367,31 +482,69 @@ pub async fn finish_owner_voice_sample(
             .embed(&trimmed)
             .ok_or_else(|| "Voice sample was too quiet to extract a voiceprint — please try again.".to_string())?;
 
-        let (vp, sim_to_existing) = {
-            let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            st_work
-                .voiceprints
-                .upsert_owner_sample(backend_id, &embedding)
-                .map_err(|e| format!("Failed to persist owner voiceprint: {e}"))?
-        };
-        *st_work.owner_voiceprint.write() = Some(vp.clone());
+        let (vp, sim_to_existing, clip_id) = if let Some(old_clip_id) = replace_id {
+            let sim_to_existing = st_work
+                .owner_voiceprint
+                .read()
+                .as_ref()
+                .filter(|existing| {
+                    existing.backend_id == backend_id && existing.embedding.len() == embedding.len()
+                })
+                .map(|existing| cosine_similarity(&existing.embedding, &embedding));
 
-        let clip_id = if save_training && !prompt_clean.is_empty() {
-            match st_work.voice_dataset.save_gold_enrollment_clip(
-                &trimmed,
-                &prompt_clean,
-                &language,
-                backend_id,
-                max_storage_mb,
-            ) {
-                Ok(id) => id,
-                Err(err) => {
-                    tracing::warn!(%err, "failed to archive voice enrollment clip to voice dataset");
-                    None
+            let new_clip_id = st_work
+                .voice_dataset
+                .replace_gold_enrollment_clip(
+                    &old_clip_id,
+                    &trimmed,
+                    &prompt_clean,
+                    &language,
+                    backend_id,
+                    max_storage_mb,
+                )
+                .map_err(|e| format!("Failed to replace enrollment sample: {e}"))?;
+
+            let vp = match rebuild_owner_voiceprint_from_clips(&st_work)? {
+                Some(rebuilt) => rebuilt,
+                None => {
+                    let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    let (fallback_vp, _) = st_work
+                        .voiceprints
+                        .upsert_owner_sample(backend_id, &embedding)
+                        .map_err(|e| format!("Failed to persist owner voiceprint: {e}"))?;
+                    *st_work.owner_voiceprint.write() = Some(fallback_vp.clone());
+                    fallback_vp
                 }
-            }
+            };
+            (vp, sim_to_existing, Some(new_clip_id))
         } else {
-            None
+            let (vp, sim_to_existing) = {
+                let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                st_work
+                    .voiceprints
+                    .upsert_owner_sample(backend_id, &embedding)
+                    .map_err(|e| format!("Failed to persist owner voiceprint: {e}"))?
+            };
+            *st_work.owner_voiceprint.write() = Some(vp.clone());
+
+            let clip_id = if save_training && !prompt_clean.is_empty() {
+                match st_work.voice_dataset.save_gold_enrollment_clip(
+                    &trimmed,
+                    &prompt_clean,
+                    &language,
+                    backend_id,
+                    max_storage_mb,
+                ) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to archive voice enrollment clip to voice dataset");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            (vp, sim_to_existing, clip_id)
         };
 
         let playback_wav_base64 = perception::encode_pcm_16khz_to_wav_base64(&trimmed, 10).ok();
@@ -401,7 +554,7 @@ pub async fn finish_owner_voice_sample(
     .map_err(|e| format!("enrollment embedding worker error: {e}"))??;
 
     // Auto-enable Voice Lock on first enrolled sample so it works right out of the box.
-    if vp.sample_count == 1 {
+    if vp.sample_count == 1 && replace_id_for_log.is_none() {
         let updated_settings = {
             let mut s = st.settings.write();
             if !s.stt.owner_voice_lock_enabled {
@@ -435,6 +588,7 @@ pub async fn finish_owner_voice_sample(
         sim_to_existing = ?sim_to_existing,
         duration_secs = format!("{duration_secs:.2}"),
         saved_clip = ?clip_id,
+        replaced_clip = ?replace_id_for_log,
         "enrolled owner voiceprint sample"
     );
 
@@ -513,44 +667,69 @@ pub async fn get_owner_voice_enrollment_clip_wav(
 }
 
 #[tauri::command]
+pub async fn delete_owner_voice_sample(
+    state: State<'_, AppState>,
+    clip_id: String,
+) -> Result<OwnerVoiceprintStatus, String> {
+    let target_id = clip_id.trim().to_string();
+    if target_id.is_empty() {
+        return Err("clip_id must not be empty".to_string());
+    }
+    let st = state.inner();
+    let st_work = st.clone();
+    let rebuilt = tokio::task::spawn_blocking(move || {
+        let deleted = st_work
+            .voice_dataset
+            .delete_enrollment_clip(&target_id)
+            .map_err(|e| format!("Failed to delete enrollment sample: {e}"))?;
+        if !deleted {
+            return Err("Enrollment sample not found.".to_string());
+        }
+        rebuild_owner_voiceprint_from_clips(&st_work)
+    })
+    .await
+    .map_err(|e| format!("delete enrollment sample worker error: {e}"))??;
+
+    if rebuilt.is_none() {
+        disable_owner_voice_lock_if_enabled(st).await;
+    }
+
+    tracing::info!(
+        remaining_samples = rebuilt.as_ref().map(|v| v.sample_count).unwrap_or(0),
+        "removed owner voiceprint enrollment sample and rebuilt centroid"
+    );
+
+    let st_status = st.clone();
+    tokio::task::spawn_blocking(move || build_owner_voiceprint_status(&st_status))
+        .await
+        .map_err(|e| format!("voiceprint status worker error: {e}"))
+}
+
+#[tauri::command]
 pub async fn clear_owner_voiceprint(
     state: State<'_, AppState>,
 ) -> Result<OwnerVoiceprintStatus, String> {
     let st = state.inner();
     let st_del = st.clone();
     tokio::task::spawn_blocking(move || {
-        let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        st_del
-            .voiceprints
-            .clear_owner()
-            .map_err(|e| format!("Failed to clear owner voiceprint: {e}"))?;
-        *st_del.owner_voiceprint.write() = None;
-        st_del.clear_owner_verified();
+        {
+            let _io_guard = VOICEPRINT_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            st_del
+                .voiceprints
+                .clear_owner()
+                .map_err(|e| format!("Failed to clear owner voiceprint: {e}"))?;
+            *st_del.owner_voiceprint.write() = None;
+            st_del.clear_owner_verified();
+        }
+        if let Err(err) = st_del.voice_dataset.delete_all_enrollment_clips() {
+            tracing::warn!(%err, "failed to clean up archived enrollment clips during clear");
+        }
         Ok::<(), String>(())
     })
     .await
     .map_err(|e| format!("clear voiceprint worker error: {e}"))??;
 
-    let updated_settings = {
-        let mut s = st.settings.write();
-        if s.stt.owner_voice_lock_enabled {
-            s.stt.owner_voice_lock_enabled = false;
-            Some(s.clone())
-        } else {
-            None
-        }
-    };
-    if let Some(next_settings) = updated_settings {
-        let settings_lock = st.settings.clone();
-        if let Ok(Err(err)) =
-            tokio::task::spawn_blocking(move || save_latest_settings(&settings_lock)).await
-        {
-            tracing::warn!(%err, "failed to persist cleared owner_voice_lock_enabled");
-        }
-        let _ = st
-            .events_tx
-            .send(HudEvent::SettingsUpdated(Box::new(next_settings)));
-    }
+    disable_owner_voice_lock_if_enabled(st).await;
 
     let st_status = st.clone();
     tokio::task::spawn_blocking(move || build_owner_voiceprint_status(&st_status))

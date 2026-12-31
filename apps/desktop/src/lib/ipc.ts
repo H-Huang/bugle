@@ -276,15 +276,22 @@ export const api = {
     invoke<OwnerVoiceprintStatus>("get_owner_voiceprint_status"),
   startOwnerVoiceCapture: () => invoke<void>("start_owner_voice_capture"),
   cancelOwnerVoiceCapture: () => invoke<void>("cancel_owner_voice_capture"),
-  finishOwnerVoiceSample: (promptText: string, saveForTraining = true) =>
+  finishOwnerVoiceSample: (
+    promptText: string,
+    saveForTraining = true,
+    replaceClipId?: string | null
+  ) =>
     invoke<OwnerVoiceSampleResult>("finish_owner_voice_sample", {
       promptText,
       saveForTraining,
+      replaceClipId: replaceClipId ?? null,
     }),
   testOwnerVoiceMatch: () =>
     invoke<OwnerVoiceTestResult>("test_owner_voice_match"),
   getOwnerVoiceEnrollmentClipWav: (clipId: string) =>
     invoke<string>("get_owner_voice_enrollment_clip_wav", { clipId }),
+  deleteOwnerVoiceSample: (clipId: string) =>
+    invoke<OwnerVoiceprintStatus>("delete_owner_voice_sample", { clipId }),
   clearOwnerVoiceprint: () =>
     invoke<OwnerVoiceprintStatus>("clear_owner_voiceprint"),
   getPersonalLoraStatus: () =>

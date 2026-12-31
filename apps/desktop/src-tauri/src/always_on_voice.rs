@@ -1445,7 +1445,7 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 desktop_core::dictation_policy::effective_entry_voice_lock_threshold(
                     vp_threshold,
                     state.secs_since_owner_verified(),
-                    system_audio_speaking || state.is_any_system_audio_session_active(),
+                    system_audio_speaking,
                 );
             let state_for_gate = state.clone();
             let gate_res = tokio::task::spawn_blocking(move || {

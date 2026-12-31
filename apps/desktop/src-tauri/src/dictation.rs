@@ -4292,7 +4292,7 @@ pub(crate) fn maybe_start_live_dictation(
                     && st.has_active_owner_voiceprint()
                     && (auto_armed
                         || vp_strict_manual
-                        || st.is_any_system_audio_session_active());
+                        || crate::always_on_voice::is_system_audio_recently_speaking(&st));
                 if mid_session_voice_lock_episode_start != episode_start_sample {
                     mid_session_voice_lock_episode_start = episode_start_sample;
                     last_mid_session_voice_lock_sample = episode_start_sample;
@@ -4326,8 +4326,7 @@ pub(crate) fn maybe_start_live_dictation(
                     let vp_t0 = std::time::Instant::now();
                     let st_vp = st.clone();
                     let sys_audio_active_for_vp =
-                        crate::always_on_voice::is_system_audio_recently_speaking(&st)
-                            || st.is_any_system_audio_session_active();
+                        crate::always_on_voice::is_system_audio_recently_speaking(&st);
                     let entry_vp_threshold = effective_entry_voice_lock_threshold(
                         vp_threshold,
                         st.secs_since_owner_verified(),
@@ -4560,12 +4559,18 @@ pub(crate) fn maybe_start_live_dictation(
                                         let s = st.settings.read();
                                         (s.stt.model.clone(), s.stt.vad_threshold)
                                     };
+                                    let rival_str = outcome
+                                        .rival_similarity()
+                                        .map(|r| format!("{r:.3}"))
+                                        .unwrap_or_else(|| "none".to_string());
                                     let anomaly = format!(
-                                        "mid_session_voice_lock_reject(sim={:.3},thr={:.2},base_thr={:.2},rejects={})",
+                                        "mid_session_voice_lock_reject(sim={:.3},rival={},thr={:.2},base_thr={:.2},rejects={},sys={})",
                                         outcome.similarity(),
+                                        rival_str,
                                         mid_vp_threshold,
                                         vp_threshold,
                                         mid_session_voice_lock_rejects,
+                                        sys_speaking,
                                     );
                                     spawn_dev_utterance_recording_with_meta(
                                         st.clone(),

@@ -869,6 +869,57 @@ impl VoiceprintStore {
         ))
     }
 
+    /// Rebuilds the device-owner voiceprint for `backend_id` from an exact list of sample
+    /// embeddings (used after removing or replacing an individual enrollment sample so the
+    /// removed clip's embedding is completely eliminated from the centroid). When `embeddings`
+    /// has no valid entries, removes the owner voiceprint for `backend_id` while keeping remote
+    /// speakers intact.
+    pub fn replace_owner_embeddings(
+        &self,
+        backend_id: &str,
+        embeddings: &[Vec<f32>],
+    ) -> anyhow::Result<Option<SavedVoiceprint>> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = self.read_file_unlocked();
+        file.version = 1;
+
+        let mut acc: Option<(Vec<f32>, u32)> = None;
+        for emb in embeddings {
+            if let Some(merged) = merge_voiceprint_centroid(
+                acc.as_ref().map(|(e, c)| (e.as_slice(), *c)),
+                emb,
+            ) {
+                acc = Some(merged);
+            }
+        }
+
+        file.voiceprints
+            .retain(|v| !(v.id == OWNER_VOICEPRINT_ID && v.backend_id == backend_id));
+
+        let Some((centroid, sample_count)) = acc else {
+            self.write_file_unlocked(&file)?;
+            return Ok(None);
+        };
+
+        let entry = PersistedVoiceprint {
+            id: OWNER_VOICEPRINT_ID.to_string(),
+            name: OWNER_VOICEPRINT_NAME.to_string(),
+            backend_id: backend_id.to_string(),
+            embedding: centroid.clone(),
+            sample_count,
+        };
+        file.voiceprints.push(entry);
+        self.write_file_unlocked(&file)?;
+
+        Ok(Some(SavedVoiceprint {
+            id: OWNER_VOICEPRINT_ID.to_string(),
+            name: OWNER_VOICEPRINT_NAME.to_string(),
+            backend_id: backend_id.to_string(),
+            embedding: centroid,
+            sample_count,
+        }))
+    }
+
     /// Deletes all enrolled device-owner voiceprints across backends while keeping remote speakers intact.
     pub fn clear_owner(&self) -> anyhow::Result<bool> {
         self.delete(OWNER_VOICEPRINT_ID)
@@ -1462,6 +1513,62 @@ mod tests {
             store.load_all().is_empty(),
             "zero-norm voiceprint must be rejected so Voice Lock cannot break"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voiceprint_store_replaces_owner_embeddings_and_preserves_remote_speakers() {
+        let dir = std::env::temp_dir().join(format!(
+            "hud-vp-replace-owner-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = VoiceprintStore::new(&dir);
+        let backend = "acoustic-v1";
+
+        // Seed a remote speaker voiceprint that must never be affected.
+        store
+            .upsert(SavedVoiceprint {
+                id: "remote-alex".to_string(),
+                name: "Alex Rivera".to_string(),
+                backend_id: backend.to_string(),
+                embedding: vec![0.0, 0.0, 1.0],
+                sample_count: 2,
+            })
+            .unwrap();
+
+        let e1 = vec![1.0, 0.0, 0.0];
+        let e2_bad = vec![0.0, 1.0, 0.0];
+        let e3 = vec![0.98, 0.2, 0.0];
+
+        // Build centroid with all 3 (contaminated by e2_bad), then rebuild without e2_bad.
+        let vp_all = store
+            .replace_owner_embeddings(backend, &[e1.clone(), e2_bad.clone(), e3.clone()])
+            .unwrap()
+            .expect("owner saved");
+        assert_eq!(vp_all.sample_count, 3);
+        let sim_bad_before = cosine_similarity(&vp_all.embedding, &e2_bad);
+
+        let vp_clean = store
+            .replace_owner_embeddings(backend, &[e1.clone(), e3.clone()])
+            .unwrap()
+            .expect("rebuilt owner saved");
+        assert_eq!(vp_clean.sample_count, 2);
+        let sim_bad_after = cosine_similarity(&vp_clean.embedding, &e2_bad);
+        assert!(
+            sim_bad_after < sim_bad_before - 0.3,
+            "removing outlier sample should dramatically reduce similarity to removed sample: before={sim_bad_before:.3}, after={sim_bad_after:.3}"
+        );
+        assert!(
+            cosine_similarity(&vp_clean.embedding, &e1) > 0.98,
+            "remaining samples must dominate rebuilt centroid"
+        );
+
+        // Removing the last sample clears owner while preserving remote speakers.
+        assert!(store.replace_owner_embeddings(backend, &[]).unwrap().is_none());
+        assert!(store.load_owner(backend).is_none());
+        assert_eq!(store.load_remote_only().len(), 1);
+        assert_eq!(store.load_remote_only()[0].name, "Alex Rivera");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

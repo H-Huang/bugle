@@ -1171,15 +1171,174 @@ impl VoiceDatasetStore {
             .collect()
     }
 
-    /// Reads an archived enrollment clip WAV by manifest ID and returns it as base64.
-    /// Looks up the exact manifest entry to prevent arbitrary path access.
-    pub fn read_enrollment_clip_wav_base64(&self, clip_id: &str) -> Result<String> {
-        use base64::Engine as _;
+    /// Deletes a single archived voice-enrollment clip by manifest ID (strictly restricted to
+    /// `VOICE_ENROLLMENT_APP_CATEGORY` so general dictation clips cannot be deleted through the
+    /// Voice Lock sample-removal endpoint). Returns `Ok(true)` if removed, `Ok(false)` if absent.
+    pub fn delete_enrollment_clip(&self, clip_id: &str) -> Result<bool> {
+        let cid = clip_id.trim();
+        if cid.is_empty() {
+            return Ok(false);
+        }
+        let _io = self.io_lock.lock();
+        let mut records = self.read_manifest_locked();
+        let Some(idx) = records
+            .iter()
+            .position(|r| r.app_category == VOICE_ENROLLMENT_APP_CATEGORY && r.id == cid)
+        else {
+            return Ok(false);
+        };
+        let removed = records.remove(idx);
+        self.write_manifest_locked(&records)?;
+        self.cached_clip_bytes.store(u64::MAX, Ordering::Relaxed);
+        if let Some(full_path) = self.safe_clip_path(&removed.audio_path) {
+            if full_path.is_file() {
+                let _ = fs::remove_file(&full_path);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Deletes all archived `VOICE_ENROLLMENT_APP_CATEGORY` clips and their WAV files while
+    /// leaving non-enrollment dictation dataset clips completely untouched.
+    pub fn delete_all_enrollment_clips(&self) -> Result<usize> {
+        let _io = self.io_lock.lock();
+        let records = self.read_manifest_locked();
+        let mut kept = Vec::with_capacity(records.len());
+        let mut removed_paths = Vec::new();
+        for rec in records {
+            if rec.app_category == VOICE_ENROLLMENT_APP_CATEGORY {
+                removed_paths.push(rec.audio_path);
+            } else {
+                kept.push(rec);
+            }
+        }
+        if removed_paths.is_empty() {
+            return Ok(0);
+        }
+        self.write_manifest_locked(&kept)?;
+        self.cached_clip_bytes.store(u64::MAX, Ordering::Relaxed);
+        for rel_path in &removed_paths {
+            if let Some(full_path) = self.safe_clip_path(rel_path) {
+                if full_path.is_file() {
+                    let _ = fs::remove_file(&full_path);
+                }
+            }
+        }
+        Ok(removed_paths.len())
+    }
+
+    /// Atomically replaces an existing archived voice-enrollment clip in place (preserving its
+    /// chronological slot in `manifest.jsonl`). Writes the new WAV before updating the manifest
+    /// and only deletes the old WAV after the manifest update succeeds, so a write failure never
+    /// loses the original clip. Returns the new clip ID.
+    pub fn replace_gold_enrollment_clip(
+        &self,
+        old_clip_id: &str,
+        pcm_16k: &[f32],
+        reference_text: &str,
+        language: &str,
+        backend_id: &str,
+        max_storage_mb: u32,
+    ) -> Result<String> {
+        let target_id = old_clip_id.trim();
+        if target_id.is_empty() {
+            anyhow::bail!("old_clip_id must not be empty");
+        }
+        if pcm_16k.len() < MIN_CLIP_SAMPLES {
+            anyhow::bail!("Replacement enrollment clip is too short");
+        }
+        let pcm_to_save = trim_clip_outer_silence(pcm_16k);
+        if pcm_to_save.len() < MIN_CLIP_SAMPLES || pcm_to_save.len() > MAX_CLIP_SAMPLES {
+            anyhow::bail!("Replacement enrollment clip length is out of bounds");
+        }
+
+        let _io = self.io_lock.lock();
+        let mut records = self.read_manifest_locked();
+        let Some(idx) = records
+            .iter()
+            .position(|r| r.app_category == VOICE_ENROLLMENT_APP_CATEGORY && r.id == target_id)
+        else {
+            anyhow::bail!("Enrollment clip not found");
+        };
+
+        let existing_prompt = records[idx]
+            .user_corrected_text
+            .clone()
+            .unwrap_or_else(|| records[idx].raw_final_text.clone());
+        let ref_text = if reference_text.trim().is_empty() {
+            existing_prompt
+        } else {
+            reference_text.trim().to_string()
+        };
+        if ref_text.is_empty() {
+            anyhow::bail!("Enrollment clip prompt text must not be empty");
+        }
+
+        let now = Utc::now();
+        let new_id = Uuid::new_v4().to_string();
+        let month_dir = now.format("%Y-%m").to_string();
+        let new_rel_path = format!("clips/{month_dir}/{new_id}.wav");
+        let new_full_path = self.root_dir.join(&new_rel_path);
+
+        write_wav_16khz_mono_private(&new_full_path, pcm_to_save)?;
+
+        let duration_ms = ((pcm_to_save.len() as u64) * 1000) / (SAMPLE_RATE_16K as u64);
+        let lang = if language.trim().is_empty() {
+            "en".to_string()
+        } else {
+            language.trim().to_string()
+        };
+
+        let new_record = VoiceClipRecord {
+            id: new_id.clone(),
+            timestamp: now,
+            audio_path: new_rel_path,
+            duration_ms,
+            sample_rate: SAMPLE_RATE_16K,
+            speaker_id: "owner_me".to_string(),
+            language: lang,
+            streaming_model: None,
+            final_model: format!("voice_enrollment:{backend_id}"),
+            beam_size: 0,
+            raw_streaming_text: None,
+            raw_final_text: ref_text.clone(),
+            polished_text: None,
+            user_corrected_text: Some(ref_text),
+            label_quality: VoiceLabelQuality::GoldUserEdit,
+            avg_token_prob: Some(1.0),
+            min_token_prob: Some(1.0),
+            initial_prompt_used: None,
+            app_category: VOICE_ENROLLMENT_APP_CATEGORY.to_string(),
+            sync_status: VoiceSyncStatus::LocalOnly,
+            excluded_from_pseudo: false,
+            excluded_from_training: false,
+            exclusion_reason: None,
+        };
+
+        let old_audio_path = records[idx].audio_path.clone();
+        records[idx] = new_record;
+        if let Err(err) = self.write_manifest_locked(&records) {
+            let _ = fs::remove_file(&new_full_path);
+            return Err(err);
+        }
+
+        if let Some(old_full_path) = self.safe_clip_path(&old_audio_path) {
+            if old_full_path.is_file() {
+                let _ = fs::remove_file(&old_full_path);
+            }
+        }
+        self.cached_clip_bytes.store(u64::MAX, Ordering::Relaxed);
+        let max_bytes = (max_storage_mb.max(10) as u64) * 1024 * 1024;
+        self.prune_to_budget_locked(max_bytes)?;
+
+        Ok(new_id)
+    }
+
+    fn resolve_enrollment_clip_path_locked(&self, clip_id: &str) -> Result<PathBuf> {
         let target_id = clip_id.trim();
         if target_id.is_empty() {
             anyhow::bail!("clip_id must not be empty");
         }
-        let _io = self.io_lock.lock();
         let rec = self
             .read_manifest_locked()
             .into_iter()
@@ -1196,6 +1355,58 @@ impl VoiceDatasetStore {
         if !canonical_clip.starts_with(&canonical_root) {
             anyhow::bail!("Enrollment clip path escapes dataset root");
         }
+        Ok(canonical_clip)
+    }
+
+    /// Reads an archived enrollment clip WAV by manifest ID and decodes it to mono `f32` PCM
+    /// (in `[-1.0, 1.0]`) for speaker-centroid re-embedding after sample removal or replacement.
+    pub fn read_enrollment_clip_pcm_16khz(&self, clip_id: &str) -> Result<Vec<f32>> {
+        let canonical_clip = {
+            let _io = self.io_lock.lock();
+            self.resolve_enrollment_clip_path_locked(clip_id)?
+        };
+        let mut reader = hound::WavReader::open(&canonical_clip)
+            .with_context(|| format!("failed to open enrollment WAV {}", canonical_clip.display()))?;
+        let spec = reader.spec();
+        let channels = (spec.channels as usize).max(1);
+        let interleaved: Vec<f32> = match spec.sample_format {
+            hound::SampleFormat::Float => reader
+                .samples::<f32>()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .context("failed to read float WAV samples")?,
+            hound::SampleFormat::Int => {
+                let scale = match spec.bits_per_sample {
+                    0..=8 => 128.0_f32,
+                    9..=16 => 32768.0_f32,
+                    17..=24 => 8_388_608.0_f32,
+                    _ => 2_147_483_648.0_f32,
+                };
+                reader
+                    .samples::<i32>()
+                    .map(|res| res.map(|s| (s as f32 / scale).clamp(-1.0, 1.0)))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .context("failed to read int WAV samples")?
+            }
+        };
+        if channels == 1 {
+            return Ok(interleaved);
+        }
+        let mut mono = Vec::with_capacity(interleaved.len() / channels);
+        for frame in interleaved.chunks_exact(channels) {
+            let sum: f32 = frame.iter().copied().sum();
+            mono.push(sum / channels as f32);
+        }
+        Ok(mono)
+    }
+
+    /// Reads an archived enrollment clip WAV by manifest ID and returns it as base64.
+    /// Looks up the exact manifest entry to prevent arbitrary path access.
+    pub fn read_enrollment_clip_wav_base64(&self, clip_id: &str) -> Result<String> {
+        use base64::Engine as _;
+        let canonical_clip = {
+            let _io = self.io_lock.lock();
+            self.resolve_enrollment_clip_path_locked(clip_id)?
+        };
         let bytes = std::fs::read(&canonical_clip)?;
         Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
@@ -2021,6 +2232,107 @@ mod tests {
             "persisted clip duration should reflect trimmed audio (~2700ms), got {}ms",
             rec.duration_ms
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enrollment_clip_replace_delete_read_and_clear_invariants() {
+        let (dir, store) = temp_store();
+        let make_tone = |freq_step: f32, secs: usize| -> Vec<f32> {
+            (0..16_000 * secs)
+                .map(|i| ((i as f32) * freq_step).sin() * 0.25)
+                .collect()
+        };
+
+        // Save one non-enrollment dictation clip to verify enrollment delete/clear never touches it.
+        let non_enroll_id = store
+            .save_clip(NewVoiceClipInput {
+                pcm_16k: make_tone(0.05, 2),
+                speaker_id: "local-user".to_string(),
+                language: "en".to_string(),
+                streaming_model: None,
+                final_model: "parakeet-tdt-0.6b-v2".to_string(),
+                beam_size: 1,
+                raw_streaming_text: None,
+                raw_final_text: "Regular dictation clip".to_string(),
+                polished_text: None,
+                avg_token_prob: Some(0.95),
+                min_token_prob: Some(0.9),
+                initial_prompt_used: None,
+                app_category: "code".to_string(),
+                max_storage_mb: 100,
+            })
+            .unwrap()
+            .expect("dictation clip saved");
+
+        let id1 = store
+            .save_gold_enrollment_clip(&make_tone(0.06, 2), "Prompt one.", "en", "acoustic-v1", 100)
+            .unwrap()
+            .expect("enroll 1");
+        let id2 = store
+            .save_gold_enrollment_clip(&make_tone(0.07, 2), "Prompt two.", "en", "acoustic-v1", 100)
+            .unwrap()
+            .expect("enroll 2");
+        let id3 = store
+            .save_gold_enrollment_clip(&make_tone(0.08, 2), "Prompt three.", "en", "acoustic-v1", 100)
+            .unwrap()
+            .expect("enroll 3");
+
+        // Negative guard: delete_enrollment_clip must refuse to delete a non-enrollment clip.
+        assert!(!store.delete_enrollment_clip(&non_enroll_id).unwrap());
+
+        // Replace middle sample in place: slot order stays [id1, id2_new, id3] and old WAV is removed.
+        let old_rec2 = store
+            .list_clips()
+            .into_iter()
+            .find(|c| c.id == id2)
+            .expect("old rec 2");
+        let old_wav2 = dir.join(&old_rec2.audio_path);
+        assert!(old_wav2.is_file());
+
+        let id2_new = store
+            .replace_gold_enrollment_clip(
+                &id2,
+                &make_tone(0.09, 3),
+                "Prompt two.",
+                "en",
+                "acoustic-v1",
+                100,
+            )
+            .unwrap();
+        assert_ne!(id2_new, id2);
+        assert!(!old_wav2.exists(), "old WAV should be removed after replace");
+
+        let clips = store.list_enrollment_clips();
+        assert_eq!(
+            clips.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec![id1.as_str(), id2_new.as_str(), id3.as_str()],
+            "replacement must preserve chronological slot order"
+        );
+        assert!(clips[1].duration_secs >= 2.8);
+
+        // Decoded PCM round-trip matches saved length and non-zero energy.
+        let decoded = store.read_enrollment_clip_pcm_16khz(&id2_new).unwrap();
+        assert!(decoded.len() >= 16_000 * 2);
+        let peak = decoded.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(peak > 0.2, "decoded PCM peak should match tone, got {peak}");
+
+        // Negative guard: replacing a non-existent or non-enrollment clip fails cleanly.
+        assert!(store
+            .replace_gold_enrollment_clip(&non_enroll_id, &make_tone(0.09, 2), "X", "en", "acoustic-v1", 100)
+            .is_err());
+
+        // Delete one enrollment clip.
+        assert!(store.delete_enrollment_clip(&id1).unwrap());
+        assert!(!store.delete_enrollment_clip(&id1).unwrap());
+        assert_eq!(store.list_enrollment_clips().len(), 2);
+
+        // Delete all remaining enrollment clips without touching non-enrollment clips.
+        assert_eq!(store.delete_all_enrollment_clips().unwrap(), 2);
+        assert!(store.list_enrollment_clips().is_empty());
+        assert_eq!(store.list_clips().len(), 1);
+        assert_eq!(store.list_clips()[0].id, non_enroll_id);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

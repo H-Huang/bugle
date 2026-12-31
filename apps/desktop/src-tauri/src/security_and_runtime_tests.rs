@@ -27,8 +27,8 @@ use crate::always_on_voice::{
     DEFAULT_ALWAYS_ON_AFK_DISARM_SECS,
 };
 use crate::owner_voice::{
-    build_owner_voiceprint_status, refresh_owner_voiceprint_cache, verify_owner_pcm,
-    verify_owner_pcm_with_min_voiced,
+    build_owner_voiceprint_status, refresh_owner_voiceprint_cache, select_active_rival_centroids,
+    verify_owner_pcm, verify_owner_pcm_with_min_voiced,
 };
 use crate::{
     check_target_window_privacy_blocked, scrub_window_if_redacted, AppState, LiveDictationSession,
@@ -465,6 +465,220 @@ fn owner_voiceprint_status_and_verify_handle_unenrolled_legacy_and_active_profil
     refresh_owner_voiceprint_cache(&state);
     assert!(!state.has_active_owner_voiceprint());
     assert!(!build_owner_voiceprint_status(&state).enrolled);
+}
+
+#[test]
+fn active_rival_centroids_require_live_system_speech_and_match_active_scope() {
+    let mut diarizer = call_core::diarization::SpeakerClusterer::new("coreml-campplus-v1", 0.44, 8);
+    diarizer.set_source_scope(Some("meeting:zoom:demo".to_string()));
+    diarizer.assign(&[1.0, 0.0, 0.0], 3.0);
+
+    diarizer.set_source_scope(Some("youtube:vid-b".to_string()));
+    diarizer.assign(&[0.0, 1.0, 0.0], 3.0);
+
+    // 1. Silent system audio (e.g. idle Dashcam minutes after a meeting ended) -> zero rivals.
+    assert!(
+        select_active_rival_centroids(false, diarizer.active_source_scope(), diarizer.clusters(), 3)
+            .is_empty(),
+        "silent speakers cannot physically bleed into the mic"
+    );
+
+    // 2. Actively speaking on YouTube Video B -> only Video B's cluster is returned; stale Zoom
+    // speaker from earlier session is excluded.
+    let active_rivals =
+        select_active_rival_centroids(true, diarizer.active_source_scope(), diarizer.clusters(), 3);
+    assert_eq!(active_rivals.len(), 1);
+    assert!((active_rivals[0][1] - 1.0).abs() < 1e-5);
+
+    // 3. Switched to a fresh video scope with no clustered speakers yet -> do not borrow stale
+    // speakers from previous calls/videos.
+    diarizer.set_source_scope(Some("youtube:vid-c".to_string()));
+    assert!(
+        select_active_rival_centroids(true, diarizer.active_source_scope(), diarizer.clusters(), 3)
+            .is_empty()
+    );
+
+    // 4. Dimension mismatch is filtered safely.
+    diarizer.set_source_scope(Some("youtube:vid-b".to_string()));
+    assert!(
+        select_active_rival_centroids(true, diarizer.active_source_scope(), diarizer.clusters(), 4)
+            .is_empty()
+    );
+}
+
+#[test]
+fn verify_owner_pcm_ignores_idle_dashcam_and_self_matching_diarizer_clusters() {
+    let tmp = TempTestDir::new("hud-owner-vp-idle-rival");
+    let state = make_isolated_test_app_state(tmp.path());
+    let active_backend = state.call_embedder.backend_id().to_string();
+
+    let owner_pcm = load_test_wav_pcm("voices/af_heart_complete_turn.wav");
+    let speech_for_enroll = perception::silero_vad::extract_human_speech_pcm(
+        &owner_pcm,
+        perception::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD,
+    )
+    .unwrap_or_else(|| owner_pcm.clone());
+    let live_emb = state
+        .call_embedder
+        .embed(&speech_for_enroll)
+        .expect("embedder extracts owner embedding");
+
+    // Construct an enrolled owner centroid with realistic mic/prosody drift (~0.58 cosine sim to
+    // `live_emb`) so a stale `call_diarizer` cluster matching `live_emb` (~1.00 sim) beats the
+    // enrolled centroid by far more than +0.08 — reproducing the exact mid-session self-poisoning
+    // failure mode when Dashcam system-audio capture is armed in a silent room.
+    let mut ortho = vec![0.0f32; live_emb.len()];
+    if let Some((idx, _)) = live_emb
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+    {
+        ortho[idx] = 1.0;
+    }
+    let dot_ol: f32 = ortho.iter().zip(&live_emb).map(|(a, b)| a * b).sum();
+    for (o, &l) in ortho.iter_mut().zip(&live_emb) {
+        *o -= dot_ol * l;
+    }
+    assert!(dictation_core::voiceprint::l2_normalize(&mut ortho));
+
+    let mut drifted_owner: Vec<f32> = live_emb
+        .iter()
+        .zip(&ortho)
+        .map(|(&l, &o)| 0.58 * l + (1.0f32 - 0.58 * 0.58).sqrt() * o)
+        .collect();
+    assert!(dictation_core::voiceprint::l2_normalize(&mut drifted_owner));
+
+    state
+        .voiceprints
+        .upsert_owner_sample(&active_backend, &drifted_owner)
+        .expect("save drifted owner voiceprint");
+    refresh_owner_voiceprint_cache(&state);
+
+    // Seed `call_diarizer` with a stale cluster from earlier system-audio playback matching the
+    // owner's live voice, and arm Dashcam system-audio capture while speakers are silent.
+    {
+        let mut diarizer = state.call_diarizer.lock();
+        diarizer.set_source_scope(Some("meeting:zoom:earlier".to_string()));
+        diarizer.assign(&live_emb, 4.0);
+    }
+    state
+        .dashcam_sys_audio_active
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(state.is_any_system_audio_session_active());
+    assert!(!crate::always_on_voice::is_system_audio_recently_speaking(&state));
+
+    // Entry (0.38) and mid-session (0.26) checks must both Accept with `rival_similarity == None`.
+    for thr in [0.38f32, 0.26f32] {
+        match verify_owner_pcm(&state, &owner_pcm, thr) {
+            Some(OwnerVerifyOutcome::Accept {
+                similarity,
+                rival_similarity,
+            }) => {
+                assert!(
+                    similarity > 0.50,
+                    "expected drifted owner similarity > 0.50 at thr={thr}, got {similarity}"
+                );
+                assert!(
+                    rival_similarity.is_none(),
+                    "silent Dashcam session must not supply rival centroids (got {rival_similarity:?})"
+                );
+            }
+            other => panic!(
+                "expected Accept with no rival when Dashcam is armed but silent (thr={thr}), got {other:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn owner_voice_sample_remove_and_replace_rebuilds_exact_centroid() {
+    let tmp = TempTestDir::new("hud-owner-vp-remove-replace");
+    let state = make_isolated_test_app_state(tmp.path());
+    let backend = state.call_embedder.backend_id().to_string();
+
+    let owner_a = load_test_wav_pcm("voices/af_heart_complete_turn.wav");
+    let owner_b = load_test_wav_pcm("voices/af_bella_fast_switch_submit.wav");
+    let intruder = load_test_wav_pcm("voices/bm_george_false_positive_send.wav");
+    let intruder_emb = state
+        .call_embedder
+        .embed(&intruder)
+        .expect("embedder extracts intruder embedding");
+
+    let clip1 = state
+        .voice_dataset
+        .save_gold_enrollment_clip(&owner_a, "Sample prompt one.", "en", &backend, 100)
+        .unwrap()
+        .expect("clip 1 saved");
+    let clip2_bad = state
+        .voice_dataset
+        .save_gold_enrollment_clip(&intruder, "Sample prompt two.", "en", &backend, 100)
+        .unwrap()
+        .expect("clip 2 saved");
+    let clip3 = state
+        .voice_dataset
+        .save_gold_enrollment_clip(&owner_a, "Sample prompt three.", "en", &backend, 100)
+        .unwrap()
+        .expect("clip 3 saved");
+
+    // Initial centroid with contaminated middle clip.
+    let vp_contaminated = crate::owner_voice::rebuild_owner_voiceprint_from_clips(&state)
+        .expect("rebuild contaminated")
+        .expect("owner vp present");
+    assert_eq!(vp_contaminated.sample_count, 3);
+    let intruder_sim_before =
+        dictation_core::voiceprint::cosine_similarity(&vp_contaminated.embedding, &intruder_emb);
+
+    // Replace bad middle clip in place with clean speech and rebuild centroid.
+    let clip2_replaced = state
+        .voice_dataset
+        .replace_gold_enrollment_clip(&clip2_bad, &owner_b, "Sample prompt two.", "en", &backend, 100)
+        .expect("replace clip 2");
+    let vp_replaced = crate::owner_voice::rebuild_owner_voiceprint_from_clips(&state)
+        .expect("rebuild after replace")
+        .expect("owner vp present");
+    assert_eq!(vp_replaced.sample_count, 3);
+    let intruder_sim_after_replace =
+        dictation_core::voiceprint::cosine_similarity(&vp_replaced.embedding, &intruder_emb);
+    assert!(
+        intruder_sim_after_replace < intruder_sim_before - 0.05,
+        "replacing contaminated clip must reduce similarity to removed speaker: before={intruder_sim_before:.3}, after={intruder_sim_after_replace:.3}"
+    );
+    let clips = state.voice_dataset.list_enrollment_clips();
+    assert_eq!(
+        clips.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        vec![clip1.as_str(), clip2_replaced.as_str(), clip3.as_str()],
+        "in-place replace must keep slot ordering intact"
+    );
+
+    // Delete replaced middle clip -> centroid rebuilds cleanly from the remaining 2 clips.
+    assert!(state
+        .voice_dataset
+        .delete_enrollment_clip(&clip2_replaced)
+        .unwrap());
+    let vp_two = crate::owner_voice::rebuild_owner_voiceprint_from_clips(&state)
+        .expect("rebuild after delete")
+        .expect("owner vp present");
+    assert_eq!(vp_two.sample_count, 2);
+    assert_eq!(
+        state
+            .owner_voiceprint
+            .read()
+            .as_ref()
+            .map(|v| v.sample_count),
+        Some(2)
+    );
+
+    // Removing the last clips clears the owner voiceprint cleanly.
+    assert!(state.voice_dataset.delete_enrollment_clip(&clip1).unwrap());
+    assert!(state.voice_dataset.delete_enrollment_clip(&clip3).unwrap());
+    let vp_none = crate::owner_voice::rebuild_owner_voiceprint_from_clips(&state)
+        .expect("rebuild empty");
+    assert!(vp_none.is_none());
+    assert!(state.owner_voiceprint.read().is_none());
+    let status = crate::owner_voice::build_owner_voiceprint_status(&state);
+    assert!(!status.enrolled);
+    assert_eq!(status.sample_count, 0);
+    assert!(status.enrollment_clips.is_empty());
 }
 
 // ---------------------------------------------------------------------------

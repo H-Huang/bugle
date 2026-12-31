@@ -12,7 +12,11 @@ import {
 } from "lucide-react";
 import { useWavPlayback } from "../lib/audioPlayback";
 import { api } from "../lib/ipc";
-import type { OwnerVoiceprintStatus, OwnerVoiceTestResult } from "../types";
+import type {
+  OwnerVoiceEnrollmentClip,
+  OwnerVoiceprintStatus,
+  OwnerVoiceTestResult,
+} from "../types";
 import { EnrolledVoiceClipsList } from "./EnrolledVoiceClipsList";
 import { LiveVoiceWaveform } from "./LiveVoiceWaveform";
 
@@ -77,6 +81,11 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
   const [preloadedClipWavs, setPreloadedClipWavs] = useState<
     Record<string, string>
   >({});
+  const [replacingClip, setReplacingClip] = useState<{
+    clip: OwnerVoiceEnrollmentClip;
+    slotNumber: number;
+  } | null>(null);
+  const [deletingClipId, setDeletingClipId] = useState<string | null>(null);
   const [testCountdownSecs, setTestCountdownSecs] = useState<number>(
     OWNER_TEST_AUTO_STOP_SECS
   );
@@ -127,8 +136,10 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     status?.enrolled && sampleCount >= targetSamples
   );
 
-  const handleStartEnroll = async () => {
-    if (captureModeRef.current !== "idle") return;
+  const handleStartEnroll = async (
+    replaceTarget?: { clip: OwnerVoiceEnrollmentClip; slotNumber: number }
+  ) => {
+    if (captureModeRef.current !== "idle" || deletingClipId) return;
     if (!micGranted && onRequestMicPermission) {
       onRequestMicPermission();
       return;
@@ -137,6 +148,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     setFeedback(null);
     setTestResult(null);
     setLastSampleWav(null);
+    setReplacingClip(replaceTarget ?? null);
     captureModeRef.current = "starting";
     setCaptureMode("starting");
     try {
@@ -153,6 +165,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
       if (mountedRef.current) {
         captureModeRef.current = "idle";
         setCaptureMode("idle");
+        setReplacingClip(null);
         setFeedback({
           text: err instanceof Error ? err.message : String(err),
           tone: "err",
@@ -161,35 +174,63 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     }
   };
 
+  const handleReplaceClip = (
+    clip: OwnerVoiceEnrollmentClip,
+    index: number
+  ) => {
+    void handleStartEnroll({ clip, slotNumber: index + 1 });
+  };
+
   const handleFinishEnroll = async () => {
+    const activeReplace = replacingClip;
     setCaptureMode("saving");
     setFeedback(null);
     try {
-      const res = await api.finishOwnerVoiceSample(
-        OWNER_VOICE_PROMPTS[promptIdx],
-        saveForTraining
-      );
+      const res = activeReplace
+        ? await api.finishOwnerVoiceSample(
+            activeReplace.clip.promptText,
+            true,
+            activeReplace.clip.id
+          )
+        : await api.finishOwnerVoiceSample(
+            OWNER_VOICE_PROMPTS[promptIdx],
+            saveForTraining
+          );
       setStatus(res.status);
       onStatusChange?.(res.status);
       onSampleSaved?.(res.status);
-      setPromptIdx((idx) => (idx + 1) % OWNER_VOICE_PROMPTS.length);
+      if (!activeReplace) {
+        setPromptIdx((idx) => (idx + 1) % OWNER_VOICE_PROMPTS.length);
+      }
       setLastSampleWav(res.playbackWavBase64 ?? null);
       if (res.clipId && res.playbackWavBase64) {
         const clipId = res.clipId;
         const wavB64 = res.playbackWavBase64;
-        setPreloadedClipWavs((prev) => ({
-          ...prev,
-          [clipId]: wavB64,
-        }));
+        setPreloadedClipWavs((prev) => {
+          const next = { ...prev };
+          if (activeReplace) {
+            delete next[activeReplace.clip.id];
+          }
+          next[clipId] = wavB64;
+          return next;
+        });
+      } else if (activeReplace) {
+        setPreloadedClipWavs((prev) => {
+          const next = { ...prev };
+          delete next[activeReplace.clip.id];
+          return next;
+        });
       }
       const simText =
         isSettings && typeof res.similarityToExisting === "number"
           ? ` · ${Math.round(res.similarityToExisting * 100)}% match to existing voiceprint`
           : "";
       setFeedback({
-        text: isSettings
-          ? `Sample #${res.status.sampleCount} saved (${res.durationSecs.toFixed(1)}s${simText}).`
-          : `Sample ${res.status.sampleCount}/${targetSamples} saved (${res.durationSecs.toFixed(1)}s).`,
+        text: activeReplace
+          ? `Sample #${activeReplace.slotNumber} replaced (${res.durationSecs.toFixed(1)}s${simText}) — voiceprint rebuilt.`
+          : isSettings
+            ? `Sample #${res.status.sampleCount} saved (${res.durationSecs.toFixed(1)}s${simText}).`
+            : `Sample ${res.status.sampleCount}/${targetSamples} saved (${res.durationSecs.toFixed(1)}s).`,
         tone: "ok",
       });
     } catch (err) {
@@ -198,6 +239,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
         tone: "err",
       });
     } finally {
+      setReplacingClip(null);
       setCaptureMode("idle");
     }
   };
@@ -246,7 +288,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
   }, [captureMode, handleFinishTest]);
 
   const handleStartTest = async () => {
-    if (captureModeRef.current !== "idle") return;
+    if (captureModeRef.current !== "idle" || deletingClipId) return;
     if (!micGranted && onRequestMicPermission) {
       onRequestMicPermission();
       return;
@@ -282,6 +324,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     wavPlayback.stop();
     captureModeRef.current = "idle";
     setCaptureMode("idle");
+    setReplacingClip(null);
     try {
       await api.cancelOwnerVoiceCapture();
     } catch {
@@ -289,13 +332,64 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     }
   };
 
+  const handleDeleteClip = async (
+    clip: OwnerVoiceEnrollmentClip,
+    index: number
+  ) => {
+    if (captureModeRef.current !== "idle" || deletingClipId) return;
+    wavPlayback.stop();
+    setDeletingClipId(clip.id);
+    setFeedback(null);
+    setTestResult(null);
+    try {
+      const next = await api.deleteOwnerVoiceSample(clip.id);
+      setPreloadedClipWavs((prev) => {
+        if (!(clip.id in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[clip.id];
+        return copy;
+      });
+      setStatus(next);
+      onStatusChange?.(next);
+      if (!next.enrolled) {
+        setPromptIdx(0);
+        setLastSampleWav(null);
+        onCleared?.(next);
+        setFeedback({
+          text: `Sample #${index + 1} removed — voiceprint cleared.`,
+          tone: "ok",
+        });
+      } else {
+        onSampleSaved?.(next);
+        setFeedback({
+          text: `Sample #${index + 1} removed — voiceprint rebuilt from ${next.sampleCount} ${
+            next.sampleCount === 1 ? "sample" : "samples"
+          }.`,
+          tone: "ok",
+        });
+      }
+    } catch (err) {
+      setFeedback({
+        text: err instanceof Error ? err.message : String(err),
+        tone: "err",
+      });
+    } finally {
+      if (mountedRef.current) {
+        setDeletingClipId(null);
+      }
+    }
+  };
+
   const handleClear = async () => {
+    if (captureModeRef.current !== "idle" || deletingClipId) return;
     wavPlayback.stop();
     setFeedback(null);
     setTestResult(null);
     setLastSampleWav(null);
+    setReplacingClip(null);
     try {
       const next = await api.clearOwnerVoiceprint();
+      setPreloadedClipWavs({});
       setStatus(next);
       setPromptIdx(0);
       onStatusChange?.(next);
@@ -312,8 +406,12 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
     }
   };
 
-  const showPromptBox = isSettings || !completedRecommended;
+  const showPromptBox =
+    isSettings || !completedRecommended || Boolean(replacingClip);
   const showRecordButton = isSettings || !completedRecommended;
+  const activePromptText = replacingClip
+    ? replacingClip.clip.promptText
+    : OWNER_VOICE_PROMPTS[promptIdx];
 
   return (
     <div
@@ -369,7 +467,7 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
           status?.enrolled && (
             <button
               type="button"
-              disabled={captureMode !== "idle"}
+              disabled={captureMode !== "idle" || Boolean(deletingClipId)}
               onClick={() => void handleClear()}
               className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-400/30 bg-rose-500/10 px-2 py-1 text-[10px] font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:opacity-40"
             >
@@ -433,27 +531,44 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
 
       {showPromptBox && (
         <div className="mt-2">
-          {isSettings && (
-            <div className="mb-1 flex items-center justify-between gap-2">
-              <div className="text-[10.5px] font-semibold text-slate-200">
-                {status?.enrolled
-                  ? `Add another sample (prompt ${promptIdx + 1}/${targetSamples})`
-                  : `Enrollment prompt ${promptIdx + 1} of ${targetSamples}`}
-              </div>
-              <button
-                type="button"
-                disabled={captureMode !== "idle"}
-                onClick={() =>
-                  setPromptIdx((idx) => (idx + 1) % OWNER_VOICE_PROMPTS.length)
-                }
-                className="text-[9.5px] text-slate-400 underline-offset-2 hover:text-slate-200 hover:underline disabled:opacity-40"
-              >
-                Next sentence
-              </button>
+          {replacingClip ? (
+            <div
+              data-testid="owner-voice-replacing-banner"
+              className="mb-1 flex items-center justify-between gap-2 text-[10.5px] font-semibold text-amber-200"
+            >
+              <span>
+                Replacing sample #{replacingClip.slotNumber} — read this sentence again
+              </span>
             </div>
+          ) : (
+            isSettings && (
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <div className="text-[10.5px] font-semibold text-slate-200">
+                  {status?.enrolled
+                    ? `Add another sample (prompt ${promptIdx + 1}/${targetSamples})`
+                    : `Enrollment prompt ${promptIdx + 1} of ${targetSamples}`}
+                </div>
+                <button
+                  type="button"
+                  disabled={captureMode !== "idle" || Boolean(deletingClipId)}
+                  onClick={() =>
+                    setPromptIdx((idx) => (idx + 1) % OWNER_VOICE_PROMPTS.length)
+                  }
+                  className="text-[9.5px] text-slate-400 underline-offset-2 hover:text-slate-200 hover:underline disabled:opacity-40"
+                >
+                  Next sentence
+                </button>
+              </div>
+            )
           )}
-          <div className="rounded-lg border border-white/8 bg-black/25 px-2.5 py-1.5 text-[10.5px] leading-snug text-slate-100">
-            &ldquo;{OWNER_VOICE_PROMPTS[promptIdx]}&rdquo;
+          <div
+            className={`rounded-lg border px-2.5 py-1.5 text-[10.5px] leading-snug ${
+              replacingClip
+                ? "border-amber-400/35 bg-amber-500/10 text-amber-50"
+                : "border-white/8 bg-black/25 text-slate-100"
+            }`}
+          >
+            &ldquo;{activePromptText}&rdquo;
           </div>
         </div>
       )}
@@ -466,7 +581,9 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
             idleLabel={
               captureMode === "test"
                 ? `Speak now… playing back in ${testCountdownSecs}s`
-                : "Recording… read sentence"
+                : replacingClip
+                  ? `Replacing sample #${replacingClip.slotNumber}… read sentence`
+                  : "Recording… read sentence"
             }
             activeLabel={
               captureMode === "test"
@@ -487,10 +604,11 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
               className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/50 bg-emerald-500/20 px-2.5 py-1 text-[10.5px] font-semibold text-emerald-100 transition hover:bg-emerald-500/30"
             >
               <Check className="h-3 w-3" />
-              <span>Stop &amp; Save</span>
+              <span>{replacingClip ? "Stop & Replace" : "Stop & Save"}</span>
             </button>
             <button
               type="button"
+              data-testid="owner-voice-cancel"
               onClick={() => void handleCancel()}
               className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2 py-1 text-[10px] text-slate-300 hover:bg-white/10"
             >
@@ -524,7 +642,11 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
               <button
                 type="button"
                 data-testid="owner-voice-record-btn"
-                disabled={captureMode === "saving" || captureMode === "starting"}
+                disabled={
+                  captureMode === "saving" ||
+                  captureMode === "starting" ||
+                  Boolean(deletingClipId)
+                }
                 onClick={() => void handleStartEnroll()}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-[10.5px] font-semibold text-emerald-100 transition hover:bg-emerald-500/25 disabled:opacity-40"
               >
@@ -551,7 +673,11 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
               <button
                 type="button"
                 data-testid="owner-voice-test-btn"
-                disabled={captureMode === "saving" || captureMode === "starting"}
+                disabled={
+                  captureMode === "saving" ||
+                  captureMode === "starting" ||
+                  Boolean(deletingClipId)
+                }
                 onClick={() => void handleStartTest()}
                 className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/[0.05] px-2 py-1 text-[10px] font-medium text-slate-200 transition hover:bg-white/10 disabled:opacity-40"
               >
@@ -643,6 +769,10 @@ export const OwnerVoiceEnrollment = memo(function OwnerVoiceEnrollment({
             preloadedWavs={preloadedClipWavs}
             compact={compact}
             disabled={captureMode !== "idle"}
+            onReplaceClip={handleReplaceClip}
+            onDeleteClip={handleDeleteClip}
+            replacingClipId={replacingClip?.clip.id ?? null}
+            deletingClipId={deletingClipId}
           />
         </div>
       )}

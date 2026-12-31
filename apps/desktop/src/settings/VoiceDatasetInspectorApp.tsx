@@ -15,8 +15,11 @@ import {
   Sparkles,
   Square,
   Trash2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  HelpCircle,
   Volume2,
 } from "lucide-react";
 import { api } from "../lib/ipc";
@@ -154,9 +157,43 @@ const REASON_DESCRIPTIONS: Record<string, string> = {
     "Duplicate of another clip differing only by whitespace.",
 };
 
+const REASON_SHORT_LABELS: Record<string, string> = {
+  leading_audio_truncated: "Cut off at start",
+  trailing_audio_truncated: "Cut off at end",
+  unaligned_ring_buffer: "Long ring clip",
+  exact_cap_truncation: "Hit 30s limit",
+  silent_or_empty_audio: "Silent audio",
+  unreadable_audio: "Unreadable audio",
+  empty_asr_decode: "No speech heard",
+  extra_audio_in_clip: "Extra speech in clip",
+  implausible_speaking_rate_high: "Audio shorter than text",
+  implausible_speaking_rate_low: "Audio longer than text",
+  whitespace_typo_suspect: "Missing space",
+  ellipsis_in_transcript: "Incomplete text",
+  stutter_or_duplicate_fragment: "Repeated word",
+  high_wer_gold_review: "Large edit — double-check",
+  high_wer_pseudo_mismatch: "Text doesn't match audio",
+  cross_source_duplicate_audio: "Duplicate audio",
+  cross_source_duplicate_frames: "Duplicate recording",
+  cross_source_duplicate_text: "Duplicate transcript",
+  cross_source_duplicate_text_compact: "Duplicate transcript",
+};
+
 function describeReason(tag: string): string {
   return REASON_DESCRIPTIONS[tag] ?? tag.replace(/_/g, " ");
 }
+
+function shortReasonLabel(tag: string): string {
+  return REASON_SHORT_LABELS[tag] ?? tag.replace(/_/g, " ");
+}
+
+function micLevelMeta(rms: number): { label: string; className: string } {
+  if (rms < 0.006) return { label: "Quiet", className: "text-amber-300" };
+  if (rms > 0.16) return { label: "Loud", className: "text-amber-300" };
+  return { label: "Good", className: "text-emerald-300" };
+}
+
+const GUIDE_COLLAPSED_STORAGE_KEY = "bugle.voiceInspector.guideCollapsed";
 
 function statusMeta(status: VoiceInspectorClipStatus): {
   label: string;
@@ -166,7 +203,7 @@ function statusMeta(status: VoiceInspectorClipStatus): {
   switch (status) {
     case "quarantined":
       return {
-        label: "Quarantined",
+        label: "Skipped (Mismatch)",
         dotClass: "bg-red-400",
         badgeClass: "bg-red-500/15 text-red-300 border-red-500/30",
       };
@@ -178,7 +215,7 @@ function statusMeta(status: VoiceInspectorClipStatus): {
       };
     case "clean":
       return {
-        label: "Clean",
+        label: "Ready",
         dotClass: "bg-emerald-400",
         badgeClass: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
       };
@@ -196,28 +233,37 @@ function statusMeta(status: VoiceInspectorClipStatus): {
       };
     default:
       return {
-        label: "Unaudited",
+        label: "Not Checked",
         dotClass: "bg-zinc-400",
         badgeClass: "bg-zinc-800 text-zinc-300 border-zinc-700",
       };
   }
 }
 
-function qualityLabel(quality: string): { text: string; className: string } {
+function qualityLabel(quality: string): {
+  text: string;
+  title: string;
+  className: string;
+} {
   if (quality === "gold_user_edit") {
     return {
-      text: "GOLD",
+      text: "YOUR FIX",
+      title:
+        "Corrected or verified by you — weighted 2.5× during training to teach Bugle your accent & jargon.",
       className: "bg-amber-500/20 text-amber-200 border-amber-500/30",
     };
   }
   if (quality === "silver_llm_polish") {
     return {
-      text: "SILVER",
+      text: "POLISHED",
+      title: "Polished automatically — weighted 1.5× during training.",
       className: "bg-indigo-500/20 text-indigo-200 border-indigo-500/30",
     };
   }
   return {
-    text: "AUTO",
+    text: "AUTO-SAVED",
+    title:
+      "Saved automatically from everyday dictation — keeps your normal speaking baseline steady during training.",
     className: "bg-zinc-800 text-zinc-400 border-zinc-700",
   };
 }
@@ -307,9 +353,31 @@ export default function VoiceDatasetInspectorApp({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [loadingAudioKey, setLoadingAudioKey] = useState<string | null>(null);
   const [skipTrailingSilence, setSkipTrailingSilence] = useState<boolean>(true);
+  const [guideOpen, setGuideOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(GUIDE_COLLAPSED_STORAGE_KEY) !== "1";
+    } catch {
+      return true;
+    }
+  });
   const [waveformByPath, setWaveformByPath] = useState<
     Record<string, WavWaveformAnalysis>
   >({});
+
+  const toggleGuide = useCallback(() => {
+    setGuideOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(
+          GUIDE_COLLAPSED_STORAGE_KEY,
+          next ? "0" : "1"
+        );
+      } catch {
+        // Ignore storage errors in restricted contexts.
+      }
+      return next;
+    });
+  }, []);
 
   const wavCacheRef = useRef<Map<string, string>>(new Map());
   const playReqIdRef = useRef(0);
@@ -460,7 +528,7 @@ export default function VoiceDatasetInspectorApp({
       const next = await api.runVoiceDatasetAudit(includeDevRecorder);
       applyLoadedState(next, !initializedTab);
       setNotice(
-        `Audit complete: ${next.counts.ready} ready · ${next.counts.needsReview} need review · ${next.counts.quarantined} quarantined · ${next.counts.duplicates} duplicates`
+        `Alignment check complete: ${next.counts.ready} ready · ${next.counts.needsReview} need review · ${next.counts.quarantined} auto-skipped · ${next.counts.duplicates} duplicates`
       );
     } catch (err) {
       setError(String(err));
@@ -489,8 +557,8 @@ export default function VoiceDatasetInspectorApp({
         applyLoadedState(next, false);
         setNotice(
           wasUnchanged
-            ? "Verified and promoted clip to Gold."
-            : "Saved corrected label as Gold."
+            ? "Marked clip as verified."
+            : "Saved fix — weighted 2.5× in your next personal voice training."
         );
       } catch (err) {
         setError(String(err));
@@ -568,7 +636,7 @@ export default function VoiceDatasetInspectorApp({
     try {
       const next = await api.bulkExcludeQuarantinedClips(includeDevRecorder);
       applyLoadedState(next, false);
-      setNotice("Excluded all quarantined clips from local training.");
+      setNotice("Excluded all mismatched clips from local training.");
     } catch (err) {
       setError(String(err));
     } finally {
@@ -661,18 +729,54 @@ export default function VoiceDatasetInspectorApp({
   }, [selectedClip]);
 
   const counts = state?.counts;
-  const tabDefs: Array<{ id: InspectorFilterTab; label: string; count: number }> = [
-    { id: "needs_review", label: "Needs Review", count: counts?.needsReview ?? 0 },
-    { id: "quarantined", label: "Quarantined", count: counts?.quarantined ?? 0 },
-    { id: "all", label: "All", count: counts?.total ?? 0 },
-    { id: "gold", label: "Gold", count: counts?.gold ?? 0 },
+  const tabDefs: Array<{
+    id: InspectorFilterTab;
+    label: string;
+    title: string;
+    count: number;
+  }> = [
+    {
+      id: "needs_review",
+      label: "Needs Review",
+      title: "Clips with minor typos, stutters, or big edits worth a quick listen",
+      count: counts?.needsReview ?? 0,
+    },
+    {
+      id: "quarantined",
+      label: "Skipped",
+      title: "Auto-skipped during training because audio was cut off, silent, or mismatched",
+      count: counts?.quarantined ?? 0,
+    },
+    {
+      id: "gold",
+      label: "Your Fixes",
+      title: "Clips you corrected or verified (weighted 2.5× during training)",
+      count: counts?.gold ?? 0,
+    },
+    {
+      id: "all",
+      label: "All",
+      title: "All local voice clips",
+      count: counts?.total ?? 0,
+    },
     {
       id: "clean",
-      label: "Clean",
+      label: "Ready",
+      title: "Accurate auto-saved clips used automatically as baseline voice replay",
       count: Math.max(0, (counts?.ready ?? 0) - (counts?.needsReview ?? 0)),
     },
-    { id: "excluded", label: "Excluded", count: counts?.excluded ?? 0 },
-    { id: "duplicate", label: "Duplicates", count: counts?.duplicates ?? 0 },
+    {
+      id: "excluded",
+      label: "Excluded",
+      title: "Clips you manually excluded from training",
+      count: counts?.excluded ?? 0,
+    },
+    {
+      id: "duplicate",
+      label: "Duplicates",
+      title: "Duplicate recordings automatically ignored during training",
+      count: counts?.duplicates ?? 0,
+    },
   ];
 
   const isDirty =
@@ -702,13 +806,28 @@ export default function VoiceDatasetInspectorApp({
             </h1>
             <p className="text-[11px] text-zinc-400 truncate">
               {state?.auditedAt
-                ? `Last audited ${new Date(state.auditedAt).toLocaleString()} · ${state.auditModel ?? "hygiene-only"}`
-                : "Audit local voice clips sample-by-sample before training your personal speech model."}
+                ? `Last checked ${new Date(state.auditedAt).toLocaleString()} · Fix misheard words to teach Bugle your voice & jargon`
+                : "Fix misheard words to teach Bugle your voice & jargon. Accurate auto-saved clips are used automatically."}
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2.5 flex-wrap">
+          <button
+            type="button"
+            onClick={toggleGuide}
+            aria-expanded={guideOpen}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs text-zinc-300 bg-zinc-900/70 border border-zinc-800 hover:bg-zinc-800/80 transition-colors"
+          >
+            <HelpCircle className="w-3.5 h-3.5 text-amber-300" />
+            <span>How training works</span>
+            {guideOpen ? (
+              <ChevronUp className="w-3.5 h-3.5 text-zinc-500" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
+            )}
+          </button>
+
           <label className="flex items-center gap-1.5 text-xs text-zinc-300 cursor-pointer px-2 py-1 rounded-md hover:bg-zinc-800/70">
             <input
               type="checkbox"
@@ -731,7 +850,7 @@ export default function VoiceDatasetInspectorApp({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-red-500/15 text-red-200 border border-red-500/30 hover:bg-red-500/25 disabled:opacity-50 transition-colors"
             >
               <EyeOff className="w-3.5 h-3.5" />
-              Exclude All Quarantined ({counts?.quarantined})
+              Exclude All Skipped ({counts?.quarantined})
             </button>
           )}
 
@@ -741,7 +860,7 @@ export default function VoiceDatasetInspectorApp({
             disabled={auditing || !state?.trainerAvailable}
             title={
               state?.trainerAvailable
-                ? "Run Parakeet alignment & hygiene audit across all local clips"
+                ? "Compare every local clip against stock Parakeet to catch cut-off audio and misheard words"
                 : "Requires tools/voice-lora + uv (or voice-lora on PATH)"
             }
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/20 text-amber-200 border border-amber-500/40 hover:bg-amber-500/30 disabled:opacity-50 transition-colors"
@@ -751,10 +870,52 @@ export default function VoiceDatasetInspectorApp({
             ) : (
               <RefreshCw className="w-3.5 h-3.5" />
             )}
-            {auditing ? "Auditing with Parakeet…" : "Run Parakeet Audit"}
+            {auditing ? "Checking Alignment…" : "Check Alignment"}
           </button>
         </div>
       </header>
+
+      {/* Plain-English Guide for Non-ML Users */}
+      {guideOpen && (
+        <section
+          data-testid="voice-inspector-guide"
+          className="shrink-0 border-b border-zinc-800/80 bg-zinc-900/45 px-5 py-3"
+        >
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-[11.5px] leading-relaxed">
+            <div className="rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2">
+              <div className="font-semibold text-amber-200 mb-0.5">
+                1. Fix wrong words (“Your Fixes”)
+              </div>
+              <p className="text-zinc-300">
+                Biggest impact. Listen and fix clips where Bugle misheard names,
+                jargon, or your accent. Type the exact words spoken —{" "}
+                <span className="text-zinc-100 font-medium">25–50 real fixes</span>{" "}
+                is what moves accuracy.
+              </p>
+            </div>
+            <div className="rounded-lg border border-zinc-800 bg-zinc-950/50 px-3 py-2">
+              <div className="font-semibold text-zinc-200 mb-0.5">
+                2. Skip cut-off or messy audio
+              </div>
+              <p className="text-zinc-400">
+                Clips cut off mid-sentence, silent, or with background voices are
+                auto-skipped (<span className="text-red-300">Skipped</span>). You
+                can also exclude any noisy clip so it never confuses training.
+              </p>
+            </div>
+            <div className="rounded-lg border border-zinc-800 bg-zinc-950/50 px-3 py-2">
+              <div className="font-semibold text-zinc-200 mb-0.5">
+                3. Leave accurate clips alone
+              </div>
+              <p className="text-zinc-400">
+                <span className="text-zinc-200">Auto-Saved</span> clips keep your
+                normal voice steady automatically. No need to verify clips that
+                are already right or nitpick “um” / “uh”.
+              </p>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Banners */}
       {(error || notice) && (
@@ -811,6 +972,7 @@ export default function VoiceDatasetInspectorApp({
                     key={t.id}
                     type="button"
                     role="tab"
+                    title={t.title}
                     aria-selected={active}
                     onClick={() => setActiveTab(t.id)}
                     className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-colors ${
@@ -866,6 +1028,7 @@ export default function VoiceDatasetInspectorApp({
                           />
                         )}
                         <span
+                          title={ql.title}
                           className={`text-[10px] px-1.5 py-0.5 rounded border font-medium ${ql.className}`}
                         >
                           {ql.text}
@@ -875,6 +1038,7 @@ export default function VoiceDatasetInspectorApp({
                         </span>
                         {clip.wer != null && (
                           <span
+                            title={`Word mismatch (WER): ${(clip.wer * 100).toFixed(1)}% vs stock speech model`}
                             className={`text-[10px] tabular-nums px-1.5 py-0.5 rounded ${
                               clip.wer >= 0.25
                                 ? "bg-red-500/15 text-red-300"
@@ -883,7 +1047,7 @@ export default function VoiceDatasetInspectorApp({
                                   : "bg-emerald-500/15 text-emerald-300"
                             }`}
                           >
-                            WER {(clip.wer * 100).toFixed(0)}%
+                            {(clip.wer * 100).toFixed(0)}% diff
                           </span>
                         )}
                       </div>
@@ -912,9 +1076,10 @@ export default function VoiceDatasetInspectorApp({
                         {allTags.slice(0, 3).map((tag) => (
                           <span
                             key={tag}
+                            title={describeReason(tag)}
                             className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800/90 text-zinc-400 border border-zinc-700/70"
                           >
-                            {tag.replace(/_/g, " ")}
+                            {shortReasonLabel(tag)}
                           </span>
                         ))}
                       </div>
@@ -951,6 +1116,7 @@ export default function VoiceDatasetInspectorApp({
                       {statusMeta(selectedClip.status).label}
                     </span>
                     <span
+                      title={qualityLabel(selectedClip.quality).title}
                       className={`text-[11px] px-2 py-0.5 rounded-md border font-medium ${
                         qualityLabel(selectedClip.quality).className
                       }`}
@@ -1102,23 +1268,30 @@ export default function VoiceDatasetInspectorApp({
                                 {selectedClip.hygiene.wordsPerSec.toFixed(1)} w/s
                               </div>
                             </div>
-                            <div>
+                            <div
+                              title={`Speech RMS: ${selectedClip.hygiene.speechRms.toFixed(4)}`}
+                            >
                               <div className="text-[10px] uppercase tracking-wider text-zinc-500">
-                                Speech RMS
+                                Mic Level
                               </div>
-                              <div className="text-zinc-200 font-medium">
-                                {selectedClip.hygiene.speechRms.toFixed(4)}
+                              <div
+                                className={`font-medium ${
+                                  micLevelMeta(selectedClip.hygiene.speechRms)
+                                    .className
+                                }`}
+                              >
+                                {micLevelMeta(selectedClip.hygiene.speechRms).label}
                               </div>
                             </div>
                           </>
                         )}
                         {selectedClip.wer != null && (
-                          <div>
+                          <div title="Word Error Rate (WER) between current transcript and stock Parakeet">
                             <div className="text-[10px] uppercase tracking-wider text-zinc-500">
-                              Base WER
+                              Word Mismatch
                             </div>
                             <div className="text-zinc-200 font-medium">
-                              {(selectedClip.wer * 100).toFixed(1)}%
+                              {(selectedClip.wer * 100).toFixed(0)}%
                             </div>
                           </div>
                         )}
@@ -1287,30 +1460,32 @@ export default function VoiceDatasetInspectorApp({
                       <>
                         <ShieldAlert className="w-4 h-4 text-red-300" />
                         <span className="text-red-200">
-                          Quarantine Diagnosis
+                          Auto-Skipped From Training
                         </span>
                       </>
                     ) : selectedClip.duplicateOf ? (
                       <>
                         <Copy className="w-4 h-4 text-sky-300" />
                         <span className="text-sky-200">
-                          Cross-Source Duplicate of {selectedClip.duplicateOf}
+                          Duplicate of {selectedClip.duplicateOf} (Auto-Ignored)
                         </span>
                       </>
                     ) : (
                       <>
                         <AlertTriangle className="w-4 h-4 text-amber-300" />
-                        <span className="text-amber-200">Review Notes</span>
+                        <span className="text-amber-200">Worth a Quick Check</span>
                       </>
                     )}
                   </div>
+                  {selectedClip.reasons.length > 0 && (
+                    <p className="text-[11px] text-red-200/80">
+                      Bugle automatically skips this clip during training so mismatched audio won&apos;t hurt accuracy. Exclude/delete it, or fix the text if the audio is actually complete.
+                    </p>
+                  )}
                   <ul className="space-y-1 text-xs text-zinc-200 list-disc pl-5">
                     {[...selectedClip.reasons, ...selectedClip.warnings].map(
                       (tag) => (
-                        <li key={tag}>
-                          <span className="font-mono text-[11px] text-zinc-400 mr-1.5">
-                            [{tag}]
-                          </span>
+                        <li key={tag} title={tag}>
                           {describeReason(tag)}
                         </li>
                       )
@@ -1332,17 +1507,17 @@ export default function VoiceDatasetInspectorApp({
                 <section className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 space-y-3 select-text">
                   <div className="flex items-center justify-between gap-2">
                     <h2 className="text-xs font-semibold text-zinc-300">
-                      Word-Level Diff (Training Label vs Base Parakeet)
+                      What Changed vs. Stock Speech Model
                     </h2>
                     <span className="text-[11px] text-zinc-500">
-                      Highlighted words differ between your label and base ASR
+                      Highlighted words are what training will learn from
                     </span>
                   </div>
 
                   <div className="space-y-2.5">
                     <div className="rounded-lg bg-zinc-950/80 border border-zinc-800/90 p-3">
                       <div className="text-[10px] uppercase tracking-wider text-zinc-500 mb-1.5">
-                        Stored Training Label
+                        Current Transcript
                       </div>
                       <p className="text-xs leading-relaxed flex flex-wrap gap-x-1 gap-y-1">
                         {diff.refTokens.map((tok, idx) => (
@@ -1362,7 +1537,7 @@ export default function VoiceDatasetInspectorApp({
 
                     <div className="rounded-lg bg-zinc-950/80 border border-zinc-800/90 p-3">
                       <div className="text-[10px] uppercase tracking-wider text-zinc-500 mb-1.5">
-                        Base Parakeet Heard
+                        Stock Model Heard
                       </div>
                       {diff.hypTokens.length === 0 ? (
                         <p className="text-xs italic text-red-300">
@@ -1396,7 +1571,7 @@ export default function VoiceDatasetInspectorApp({
                     htmlFor="voice-inspector-label-editor"
                     className="text-xs font-semibold text-zinc-200"
                   >
-                    Training Label (edit to fix typos or promote to Gold)
+                    Spoken Transcript (type the exact words heard in the clip)
                   </label>
                   <span className="text-[11px] text-zinc-500">
                     ⌘Enter to save
@@ -1412,6 +1587,13 @@ export default function VoiceDatasetInspectorApp({
                   className="w-full rounded-lg bg-zinc-950 border border-zinc-800 p-3 text-xs text-zinc-100 leading-relaxed focus:outline-none focus:border-amber-500/50 select-text"
                 />
 
+                {!isDirty && !isAlreadyGold && selectedClip.wer === 0 && (
+                  <p className="text-[11px] text-zinc-400">
+                    Stock model already matches this clip — no need to verify
+                    unless you hear a wrong word.
+                  </p>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -1422,19 +1604,23 @@ export default function VoiceDatasetInspectorApp({
                       disabled={saving || !canSaveAsGold}
                       title={
                         isDirty
-                          ? "Save edited transcript and promote to Gold"
+                          ? "Save your correction as a high-priority training example (2.5× weight)"
                           : !isAlreadyGold
-                            ? "Confirm this transcript is accurate and promote to Gold (G)"
-                            : "Already verified as Gold — edit text above to update"
+                            ? "Confirm this transcript matches the audio (G)"
+                            : "Already saved as Your Fix — edit text above to update"
                       }
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/20 text-emerald-200 border border-emerald-500/40 hover:bg-emerald-500/30 disabled:opacity-40 transition-colors"
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium border disabled:opacity-40 transition-colors ${
+                        !isDirty && !isAlreadyGold && selectedClip.wer === 0
+                          ? "bg-zinc-800/80 text-zinc-300 border-zinc-700 hover:bg-zinc-700/80"
+                          : "bg-emerald-500/20 text-emerald-200 border-emerald-500/40 hover:bg-emerald-500/30"
+                      }`}
                     >
                       <Save className="w-3.5 h-3.5" />
                       {isDirty
-                        ? "Save as Gold"
+                        ? "Save Fix (Teaches Model)"
                         : isAlreadyGold
-                          ? "Gold Verified"
-                          : "Verify as Gold"}
+                          ? "Saved as Your Fix"
+                          : "Mark as Verified"}
                     </button>
 
                     {selectedClip.baseHypothesis &&
@@ -1546,7 +1732,7 @@ export default function VoiceDatasetInspectorApp({
             <kbd className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 font-mono text-[10px]">
               G
             </kbd>{" "}
-            Verify as Gold
+            Save / Verify
           </span>
           <span>
             <kbd className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 font-mono text-[10px]">
@@ -1557,7 +1743,7 @@ export default function VoiceDatasetInspectorApp({
         </div>
         <span className="tabular-nums">
           {counts
-            ? `${counts.ready} ready (${counts.gold} gold) · ${counts.quarantined} quarantined · ${counts.excluded} excluded`
+            ? `${counts.ready} ready (${counts.gold} your fixes) · ${counts.quarantined} auto-skipped · ${counts.excluded} excluded`
             : ""}
         </span>
       </footer>
