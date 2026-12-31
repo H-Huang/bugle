@@ -32,8 +32,11 @@ Because the transcript stays anchored in a non-focus-stealing floating drawer, y
 ## 3. Search, Clips &amp; Follow-Up Handoffs
 
 - **Instant Local Search:** Every recorded call is indexed locally so you can search past decisions, dates, or action items across the week in milliseconds.
-- **Retroactive Clips:** Save a timestamped audio + screen clip around a key demo or bug walkthrough with one click.
-- **Feed Directly Into Your Coding Agent:** After a pairing session or design review, ask your coding agent over local MCP to pull the relevant transcript window and draft tickets, docs, or a PR checklist.
+- **Retroactive Clips:** Save a timestamped audio + screen clip around a key demo or bug walkthrough with **`⌥B`** (`Alt+B`) or via MCP `save_clip`.
+- **Feed Directly Into Your Coding Agent:** Stop recording when the call ends (Always-On Voice Type resumes automatically), switch to your coding agent, and dictate a follow-up prompt — e.g.:
+  > *"Pull the last 15 minutes of our call transcript, summarize Alex's retention feedback, and turn it into a PR checklist."*
+
+  Your agent calls `get_transcript_window` over Bugle's local `127.0.0.1` MCP bridge, reads the labeled transcript on-device, and drafts the tickets, docs, or PR checklist right in your repo.
 
 ## 4. Privacy &amp; Consent Guardrails
 

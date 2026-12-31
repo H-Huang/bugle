@@ -1,19 +1,19 @@
 ---
 title: Custom Tools & App Adapters
-description: Extend Bugle without forking using declarative JSON tools, custom app adapters, the local HTTP/WebSocket SDK, or native Rust traits.
+description: Extend Bugle without forking using local MCP, declarative JSON tools and app adapters, or hardened local process and HTTP/WebSocket tools.
 ---
 
 import { Aside } from "@astrojs/starlight/components";
 
-Bugle is designed as an open local platform. You can add custom transcript lenses, slash actions, background automations, or app-specific window adapters across three tiers — from 15 lines of JSON up to native in-process Rust.
+Bugle is designed as an open local platform. Connect coding agents over local MCP, or add custom transcript lenses, slash actions, background automations, and app-specific window adapters using declarative JSON and hardened local helper processes.
 
-## Three Extension Tiers
+## Extension Surfaces
 
-| Tier | Format | Best for | Setup effort |
+| Surface | Format | Best for | Setup effort |
 | --- | --- | --- | --- |
-| **Tier 1 · Declarative JSON** | `tool.json` &amp; `adapter.json` | Custom HUD actions, transcript lenses, prompt templates, and app context/pane routing | Drop a JSON file in your local config folder |
-| **Tier 2 · HTTP + WebSocket SDK** | Local `127.0.0.1` API &amp; `HudEvent` stream | External Node, Python, or Go helper scripts reacting to live context &amp; transcripts | Scoped local bearer token |
-| **Tier 3 · Native Rust** | `crates/hud-sdk` (`HudTool` trait) | Zero-overhead in-process plugins compiled directly into custom builds | Rust crate implementation |
+| **Local MCP** | `bugle-mcp` stdio / `127.0.0.1` HTTP | Connecting coding agents (Cursor, Claude Code, Codex, Antigravity) to live screen, Dashcam memory, and HUD cards | 1-click install from Settings |
+| **Declarative JSON** | `tool.json` &amp; `adapter.json` | Custom HUD actions, transcript lenses, prompt templates, and app context/pane routing | Drop a JSON file in your local config folder |
+| **Hardened Process / HTTP + WebSocket** | Local `127.0.0.1` API &amp; `HudEvent` stream | External Node, Python, or Go helper scripts reacting to live context &amp; transcripts | Scoped local bearer token + manifest approval |
 
 ## Example: Declarative Transcript Action (`tool.json`)
 

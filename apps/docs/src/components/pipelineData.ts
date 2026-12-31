@@ -610,8 +610,8 @@ export const COMPONENT_GROUPS: ComponentGroup[] = [
         summary: "Smart Turn rings, Switch-to-Submit, app safety tiers, and guarded spoken keywords.",
       },
       {
-        title: "Environments & Mic Recipes",
-        tag: "Recipes",
+        title: "Desk & Mic Setup",
+        tag: "Setup",
         href: `${DOCS_BASE}/guides/environments-and-mics/`,
         summary: "Copy-paste presets for quiet desks, open offices, Bluetooth earbuds, and USB/XLR mics.",
       },

@@ -19,6 +19,15 @@ When you finish a prompt, you can send it hands-free in three ways:
 | **Switch-to-Submit** | Finish speaking and immediately click another pane or browser tab — Bugle dispatches Enter to the **previous** pane in the background. | Multitasking across multiple workspaces ("Fire &amp; Walk Away") |
 | **Spoken Keyword** | End with **`"submit"`**, **`"send"`**, or **`"send it"`** — Bugle strips the trailing command and presses Enter while ignoring literal technical phrases like *"click to submit"*. | Explicit control in terminals or chat apps |
 
+### Fire &amp; Walk Away Across Agent Panes
+
+With **Smart Auto-Submit** (`stt.dictationAutoSubmitEnabled`) and **Accelerate on context switch** (`stt.autoSubmitAccelerateOnSwitch`) enabled, switching windows becomes your submit gesture:
+
+1. **Click into Agent Pane A and speak your task** — e.g. *"Add retry backoff to the webhook worker and run the unit tests."*
+2. **Switch immediately to Pane B or your browser** — don't wait for the Smart Turn ring to finish; click Pane B or `⌘Tab` straight away.
+3. **Bugle submits Pane A in the background** — once focus leaves Pane A, Bugle finalizes the transcript and sends Enter strictly to Pane A's cached handle or background window without stealing focus back.
+4. **Jump back only when needed** — when Pane A finishes or hits an approval gate, it surfaces in the **Attention Queue**; click it or hit **Auto-Next** to reply by voice.
+
 ### Built-In App Safety Tiers
 
 Bugle applies per-app safety policies so hands-free submission never misfires where it shouldn't:

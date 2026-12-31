@@ -40,7 +40,7 @@ On macOS, matching blocked background windows are excluded at the compositor lev
 
 Even in local-only mode, Bugle makes two limited infrastructure requests (containing **no user content**):
 1. **On-Device ML Model Downloads (`huggingface.co`):** Downloads pinned, SHA-256-verified local model weights (Parakeet TDT, Whisper, Silero VAD, Smart Turn, CAM++, Qwen3.5 GGUF) directly to your local cache.
-2. **Optional Software Update Checks (`github.com`):** Signed release builds periodically check GitHub Releases for app updates (`autoCheck` can be turned off in **Settings → Updates**).
+2. **Optional Software Update Checks (`github.com`):** Prebuilt releases periodically check GitHub Releases for signed in-app updates (`autoCheck` can be turned off in **Settings → Updates**).
 
 ## 5. Optional User-Configured Cloud & Agent Integrations
 

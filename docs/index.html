@@ -32,16 +32,20 @@
           <span>Bugle</span>
         </a>
         <nav class="nav-links" aria-label="Primary">
+          <a href="#workflow">Walkthrough</a>
           <a href="#features">Features</a>
-          <a href="#sdk">SDK</a>
           <a href="./guide/">Docs</a>
         </nav>
         <div class="nav-actions">
           <a
             class="btn btn-sm btn-ghost"
             href="https://github.com/H-Huang/bugle"
-            >GitHub ↗</a
           >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+            </svg>
+            <span>GitHub</span>
+          </a>
           <a class="btn btn-sm btn-primary" href="#download">Download</a>
         </div>
       </div>
@@ -54,7 +58,7 @@
           <div>
             <div class="eyebrow">
               <span class="eyebrow-dot" aria-hidden="true"></span>
-              <span>Open Source · 100% On-Device</span>
+              <span>Open Source (MIT) · 100% On-Device</span>
             </div>
             <h1>
               <span class="gradient-text">Talk to your computer,</span><br />
@@ -80,7 +84,7 @@
 
             <div class="hero-dl-note">
               <span class="version-pill" id="release-version-pill">Latest Release</span>
-              <span id="hero-download-sub">macOS · Windows · Linux · Free &amp; Open Source</span>
+              <span id="hero-download-sub">macOS 13+ · Windows 10/11 · Linux x64</span>
             </div>
           </div>
 
@@ -180,394 +184,532 @@
         </div>
       </section>
 
-      <!-- Interactive Voice-to-Agent Workflow Showcase -->
+      <!-- Interactive Desktop Walkthrough in a Laptop Frame -->
       <section class="section workflow-section" id="workflow">
         <div class="container">
           <div class="section-head" data-reveal>
-            <div class="section-kicker">Dictation → Action</div>
-            <h2>Say it once. Ship it hands-free.</h2>
+            <div class="section-kicker">Interactive Walkthrough</div>
+            <h2>See Bugle live beside your apps.</h2>
             <p class="section-sub">
-              On-device speech recognition streams into your active agent in real time
-              and presses Enter when you finish speaking.
+              Step section by section through five real desktop workflows—from hands-free
+              voice coding and local MCP context to invisible call coaching.
             </p>
           </div>
 
-          <div class="workflow-shell" data-reveal>
-            <div class="workflow-toolbar">
-              <div class="workflow-scenarios" role="tablist" aria-label="Voice-to-agent workflows">
+          <div class="lw-shell" id="lw-shell" data-accent="sky" tabindex="0" data-reveal>
+            <!-- Section-by-Section Chapter Bar -->
+            <div class="lw-nav-bar">
+              <div class="lw-chapters" role="tablist" aria-label="Interactive desktop walkthrough chapters">
                 <button
                   type="button"
-                  class="wf-scenario-btn active"
+                  class="lw-chapter-btn active"
                   role="tab"
                   aria-selected="true"
-                  data-wf="ui-polish"
+                  data-lw-step="0"
                 >
-                  <span class="wf-num">01</span>
-                  <span>Speak to Ship UI</span>
+                  <span class="lw-ch-num">01</span>
+                  <span class="lw-ch-label">Voice &amp; Auto-Submit</span>
                 </button>
                 <button
                   type="button"
-                  class="wf-scenario-btn"
+                  class="lw-chapter-btn"
                   role="tab"
                   aria-selected="false"
-                  data-wf="dashcam-fix"
+                  data-lw-step="1"
                 >
-                  <span class="wf-num">02</span>
-                  <span>Fix Bug via Dashcam MCP</span>
+                  <span class="lw-ch-num">02</span>
+                  <span class="lw-ch-label">Local MCP Context</span>
                 </button>
                 <button
                   type="button"
-                  class="wf-scenario-btn"
+                  class="lw-chapter-btn"
                   role="tab"
                   aria-selected="false"
-                  data-wf="switch-submit"
+                  data-lw-step="2"
                 >
-                  <span class="wf-num">03</span>
-                  <span>Fire &amp; Walk Away</span>
+                  <span class="lw-ch-num">03</span>
+                  <span class="lw-ch-label">Attention Queue</span>
+                </button>
+                <button
+                  type="button"
+                  class="lw-chapter-btn"
+                  role="tab"
+                  aria-selected="false"
+                  data-lw-step="3"
+                >
+                  <span class="lw-ch-num">04</span>
+                  <span class="lw-ch-label">Highlight-to-Explain</span>
+                </button>
+                <button
+                  type="button"
+                  class="lw-chapter-btn"
+                  role="tab"
+                  aria-selected="false"
+                  data-lw-step="4"
+                >
+                  <span class="lw-ch-num">05</span>
+                  <span class="lw-ch-label">Call Copilot</span>
                 </button>
               </div>
 
-              <div class="workflow-controls">
-                <div class="wf-stepper" aria-live="polite">
-                  <span class="wf-step" data-wf-step="listen">1. Speak</span>
-                  <span class="wf-step-sep" aria-hidden="true">→</span>
-                  <span class="wf-step" data-wf-step="turn">2. Smart Turn</span>
-                  <span class="wf-step-sep" aria-hidden="true">→</span>
-                  <span class="wf-step" data-wf-step="agent">3. Agent</span>
-                  <span class="wf-step-sep" aria-hidden="true">→</span>
-                  <span class="wf-step" data-wf-step="result">4. Live Result</span>
-                </div>
-                <button type="button" class="wf-replay-btn" id="wf-replay-btn" title="Replay workflow">
-                  ↻ Replay
-                </button>
-              </div>
+              <a class="lw-full-guide-link" href="./guide/guides/interactive-demo/">
+                Full 5-min walkthrough →
+              </a>
             </div>
 
-            <div class="workflow-stage">
-              <!-- Left Column: Floating HUD + Agent Pane -->
-              <div class="wf-left-col">
-                <div class="wf-hud-card" id="wf-hud-card">
-                  <div class="wf-hud-head">
-                    <div class="wf-hud-status">
-                      <span class="wf-live-dot" id="wf-live-dot" aria-hidden="true"></span>
-                      <span class="wf-hud-title" id="wf-hud-title">Bugle · Listening</span>
+            <!-- 3D Virtual MacBook Hardware Frame -->
+            <div class="laptop-wrap" id="lw-laptop-wrap">
+              <div class="laptop-glow" aria-hidden="true"></div>
+
+              <div class="laptop-3d-rig" id="lw-laptop-rig">
+                <div class="laptop-lid" id="lw-laptop-lid">
+                  <div class="laptop-notch" aria-hidden="true">
+                    <span class="laptop-cam-lens"></span>
+                    <span class="laptop-cam-led" id="lw-cam-led"></span>
+                  </div>
+
+                  <div class="laptop-screen">
+                    <div class="laptop-glare" aria-hidden="true"></div>
+                    <!-- macOS Menu Bar -->
+                  <div class="laptop-menubar">
+                    <div class="laptop-menu-left">
+                      <span class="laptop-apple" aria-hidden="true"></span>
+                      <span class="laptop-app-name" id="lw-menubar-app">Orca</span>
+                      <span class="laptop-menu-item">File</span>
+                      <span class="laptop-menu-item">Edit</span>
+                      <span class="laptop-menu-item">View</span>
+                      <span class="laptop-menu-item">Window</span>
                     </div>
-                    <div class="wf-hud-badges">
-                      <span class="wf-metric-pill" id="wf-latency-pill">On-Device · Live</span>
-                      <span class="wf-pass-pill" id="wf-pass-pill">Streaming</span>
+                    <div class="laptop-menu-right">
+                      <span class="laptop-hud-pill" id="lw-menubar-status">
+                        <span class="laptop-hud-dot"></span>
+                        <span id="lw-menubar-status-text">Bugle · On-Device</span>
+                      </span>
+                      <span class="laptop-menu-clock">10:15 AM</span>
                     </div>
                   </div>
 
-                  <div class="wf-wave-row" aria-hidden="true">
-                    <div class="wf-eq" id="wf-eq">
-                      <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+                  <!-- Live Split Desktop Stage -->
+                  <div class="laptop-desktop" id="lw-desktop">
+                    <!-- Left: Active App Window -->
+                    <div class="lw-stage-col lw-stage-app">
+                      <div class="lw-stage-label">Your App</div>
+                      <div class="lw-app-window" id="lw-app-window">
+                        <div class="lw-win-bar">
+                          <div class="lw-traffic" aria-hidden="true">
+                            <span class="t-red"></span>
+                            <span class="t-yellow"></span>
+                            <span class="t-green"></span>
+                          </div>
+                          <span class="lw-win-title" id="lw-app-title">Orca · acme-web (Claude Code)</span>
+                          <span class="lw-win-badge" id="lw-app-badge">Active Pane</span>
+                        </div>
+                        <div class="lw-win-body" id="lw-app-body"></div>
+                      </div>
                     </div>
-                    <span class="wf-target-badge" id="wf-target-badge">⌨ Orca · Claude Code</span>
+
+                    <!-- Center Animated Data Beam (visible on MCP / Voice submit) -->
+                    <div class="lw-beam" id="lw-beam" aria-hidden="true">
+                      <span class="lw-beam-line"></span>
+                      <span class="lw-beam-dot"></span>
+                    </div>
+
+                    <!-- Right: Authentic Floating Bugle HUD + Detached Left Tool Rail -->
+                    <div class="lw-stage-col lw-stage-bugle">
+                      <div class="lw-stage-label lw-stage-label--bugle">
+                        <span class="lw-stage-dot" aria-hidden="true"></span>
+                        <span>Bugle · Floating HUD</span>
+                      </div>
+                      <div class="lw-bugle-cluster" id="lw-bugle-cluster">
+                      <div class="lw-rail" aria-label="Bugle floating tool rail">
+                        <button
+                          type="button"
+                          class="lw-rail-btn active"
+                          id="lw-rail-mic"
+                          title="Voice Type"
+                          aria-label="Voice Type"
+                        >
+                          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <rect x="9" y="2" width="6" height="12" rx="3"></rect>
+                            <path d="M5 10a7 7 0 0 0 14 0"></path>
+                            <line x1="12" y1="19" x2="12" y2="22"></line>
+                          </svg>
+                        </button>
+                        <div class="lw-rail-eq" id="lw-rail-eq" aria-hidden="true">
+                          <span></span><span></span><span></span><span></span>
+                        </div>
+                        <span class="lw-rail-sep" aria-hidden="true"></span>
+                        <button
+                          type="button"
+                          class="lw-rail-btn"
+                          id="lw-rail-transcript"
+                          title="Call Copilot / Live Transcript"
+                          aria-label="Call Copilot / Live Transcript"
+                        >
+                          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"></path>
+                          </svg>
+                        </button>
+                        <button
+                          type="button"
+                          class="lw-rail-btn"
+                          id="lw-rail-queue"
+                          title="Attention Queue"
+                          aria-label="Attention Queue"
+                        >
+                          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <polyline points="22 12 16 12 14 15 10 15 8 12 2 12"></polyline>
+                            <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path>
+                          </svg>
+                          <span class="lw-rail-badge" id="lw-rail-badge">2</span>
+                        </button>
+                        <span class="lw-rail-sep" aria-hidden="true"></span>
+                        <button
+                          type="button"
+                          class="lw-rail-btn"
+                          id="lw-rail-ghost"
+                          title="Toggle Ghost Mode"
+                          aria-label="Toggle Ghost Mode"
+                        >
+                          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M17.94 17.94A10.94 10.94 0 0 1 12 20c-7 0-11-8-11-8a21.77 21.77 0 0 1 5.06-5.94"></path>
+                            <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a21.8 21.8 0 0 1-2.16 3.19"></path>
+                            <line x1="1" y1="1" x2="23" y2="23"></line>
+                          </svg>
+                        </button>
+                      </div>
+
+                      <div class="lw-hud" id="lw-hud">
+                        <div class="lw-ghost-banner" id="lw-ghost-banner" aria-hidden="true">
+                          <span>👻 Ghost Mode · Hidden from screen share</span>
+                        </div>
+                        <div class="lw-hud-head">
+                          <div class="lw-hud-status">
+                            <span class="lw-live-dot" id="lw-live-dot" aria-hidden="true"></span>
+                            <span class="lw-hud-title" id="lw-hud-title">Bugle · Listening</span>
+                          </div>
+                          <span class="lw-hud-chip" id="lw-hud-chip">On-Device</span>
+                        </div>
+                        <div class="lw-hud-body" id="lw-hud-body"></div>
+                      </div>
+                    </div>
+                    </div>
                   </div>
 
-                  <div class="wf-transcript-box">
-                    <span class="wf-quote-mark" aria-hidden="true">“</span>
-                    <span id="wf-hud-transcript"></span><span class="stream-cursor" id="wf-hud-cursor"></span>
-                  </div>
-
-                  <div class="wf-turn-footer" id="wf-turn-footer">
-                    <div class="wf-turn-left">
-                      <svg class="wf-ring" viewBox="0 0 24 24" aria-hidden="true">
-                        <circle class="wf-ring-track" cx="12" cy="12" r="9.5"></circle>
-                        <circle class="wf-ring-fill" id="wf-ring-fill" cx="12" cy="12" r="9.5"></circle>
-                      </svg>
-                      <span id="wf-turn-label">Voice gate active · streaming on-device…</span>
+                  <!-- Docked Section-by-Section Caption & Stepper Footer -->
+                  <div class="laptop-story-bar">
+                    <div class="lw-story-copy">
+                      <div class="lw-story-meta">
+                        <span class="lw-step-counter" id="lw-step-counter">01 / 05</span>
+                        <span class="lw-story-kicker" id="lw-story-kicker">Always-On Voice Type</span>
+                      </div>
+                      <p class="lw-story-desc" id="lw-story-desc">
+                        Speak naturally into any coding agent. Bugle streams locally, detects when your thought ends with Smart Turn, and presses Enter automatically.
+                      </p>
                     </div>
-                    <span class="wf-turn-chip" id="wf-turn-chip">Hands-Free</span>
+                    <div class="lw-story-actions">
+                      <button type="button" class="lw-ctrl-btn" id="lw-prev-btn" aria-label="Previous section">
+                        ← Prev
+                      </button>
+                      <button type="button" class="lw-ctrl-btn lw-ctrl-primary" id="lw-next-btn" aria-label="Next section">
+                        Next →
+                      </button>
+                    </div>
+                  </div>
                   </div>
                 </div>
 
-                <div class="wf-agent-pane" id="wf-agent-pane">
-                  <div class="wf-pane-head">
-                    <div class="wf-dots" aria-hidden="true">
-                      <span></span><span></span><span></span>
+                <!-- 3D Hinged Keyboard Deck & Aluminum Base -->
+                <div class="laptop-chassis" id="lw-laptop-chassis" aria-hidden="true">
+                  <div class="laptop-hinge"></div>
+                  <div class="laptop-deck-stage">
+                    <div class="laptop-deck">
+                      <div class="laptop-speaker laptop-speaker-l"></div>
+                      <div class="laptop-deck-center">
+                        <div class="laptop-keys">
+                          <div class="laptop-key-row">
+                            <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+                          </div>
+                          <div class="laptop-key-row">
+                            <span class="k-wide"></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span class="k-wide"></span>
+                          </div>
+                          <div class="laptop-key-row">
+                            <span class="k-wider"></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span class="k-enter" id="lw-key-enter"></span>
+                          </div>
+                          <div class="laptop-key-row">
+                            <span></span><span></span><span class="k-cmd"></span><span class="k-space"></span><span class="k-cmd"></span><span></span><span></span>
+                          </div>
+                        </div>
+                        <div class="laptop-trackpad"></div>
+                      </div>
+                      <div class="laptop-speaker laptop-speaker-r"></div>
                     </div>
-                    <span class="wf-pane-title" id="wf-agent-title">Orca · Claude Code</span>
-                    <span class="wf-pane-state" id="wf-agent-state">Ready</span>
                   </div>
-
-                  <div class="wf-agent-prompt-row">
-                    <span class="wf-prompt-caret" aria-hidden="true">❯</span>
-                    <span class="wf-agent-prompt-text" id="wf-agent-prompt"></span>
-                    <span class="wf-enter-flash" id="wf-enter-flash">↵ Sent</span>
+                  <div class="laptop-front-edge">
+                    <div class="laptop-notch-lip"></div>
                   </div>
-
-                  <div class="wf-agent-log" id="wf-agent-log"></div>
                 </div>
               </div>
-
-              <!-- Right Column: Illustrative Browser Window -->
-              <div class="wf-browser-pane" id="wf-browser-pane">
-                <div class="wf-browser-chrome">
-                  <div class="wf-dots" aria-hidden="true">
-                    <span></span><span></span><span></span>
-                  </div>
-                  <div class="wf-url-bar">
-                    <span class="wf-url-lock" aria-hidden="true">●</span>
-                    <span id="wf-browser-url">localhost:3000/checkout</span>
-                  </div>
-                  <span class="wf-browser-pill" id="wf-browser-pill">Preview</span>
-                </div>
-
-                <div class="wf-browser-viewport" id="wf-browser-viewport"></div>
-
-                <div class="wf-browser-toast" id="wf-browser-toast" aria-hidden="true">
-                  <span class="wf-toast-dot"></span>
-                  <span id="wf-browser-toast-text">Updated live</span>
-                </div>
-              </div>
+              <div class="laptop-shadow" aria-hidden="true"></div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Open Source, Local-First & Privacy-First Pillars -->
+      <!-- Privacy & Local-First Guarantees -->
       <section class="section" id="why">
         <div class="container">
           <div class="section-head" data-reveal>
-            <div class="section-kicker">Privacy &amp; Open Source</div>
-            <h2>Private by default. Open by design.</h2>
+            <div class="section-kicker">Privacy &amp; Architecture</div>
+            <h2>Private by default. Verifiable in code.</h2>
             <p class="section-sub">
-              Zero accounts, zero cloud uploads, and zero telemetry—MIT Rust
-              running entirely on your hardware.
+              Every boundary stays local unless you explicitly opt in.
             </p>
           </div>
           <div class="pitch-grid">
             <article class="card" data-reveal data-spotlight>
-              <div class="card-icon" aria-hidden="true">🔓</div>
-              <h3>Open Source (MIT)</h3>
+              <div class="card-top-row">
+                <div class="card-icon" aria-hidden="true">💻</div>
+                <span class="card-metric">0 bytes uploaded</span>
+              </div>
+              <h3>Zero Cloud Egress</h3>
               <p>
-                Auditable Rust across 12 modular crates. Inspect every boundary,
-                extend with JSON, or fork freely.
+                Speech, OCR, search, and local AI run offline on your machine.
               </p>
             </article>
             <article class="card" data-reveal data-spotlight>
-              <div class="card-icon" aria-hidden="true">💻</div>
-              <h3>Works Offline</h3>
+              <div class="card-top-row">
+                <div class="card-icon" aria-hidden="true">🛡️</div>
+                <span class="card-metric">Privacy Guard</span>
+              </div>
+              <h3>Capture Guardrails</h3>
               <p>
-                Speech recognition, voice gating, turn detection, screen OCR, and
-                local AI all run on your device—with swappable local models and opt-in cloud providers.
+                No meeting bots. Auto-pauses in password managers, Private/Incognito windows, and excluded apps.
               </p>
             </article>
             <article class="card" data-reveal data-spotlight>
-              <div class="card-icon" aria-hidden="true">🛡️</div>
-              <h3>Privacy Guard Built In</h3>
+              <div class="card-top-row">
+                <div class="card-icon" aria-hidden="true">🔒</div>
+                <span class="card-metric">127.0.0.1 · SQLite</span>
+              </div>
+              <h3>Local Storage &amp; Bridge</h3>
               <p>
-                No meeting bots. Auto-pauses on password managers and Incognito,
-                with <strong>Ghost mode</strong> for screen shares.
+                Auto-pruned SQLite history with 1-click wipe, plus a loopback-only MCP server.
               </p>
             </article>
           </div>
 
-          <div class="privacy-proof-strip" data-reveal>
-            <div class="proof-cell">
-              <div class="proof-kicker">User-Content Uploads</div>
-              <div class="proof-val">0 bytes</div>
-              <div class="proof-sub">On-device speech, OCR, memory &amp; AI (verified local models + optional updates)</div>
-            </div>
-            <div class="proof-cell">
-              <div class="proof-kicker">Where Your Data Lives</div>
-              <div class="proof-val">Local SQLite</div>
-              <div class="proof-sub">Auto-pruned ring buffer · 1-click wipe</div>
-            </div>
-            <div class="proof-cell">
-              <div class="proof-kicker">Agent MCP Boundary</div>
-              <div class="proof-val">127.0.0.1 only</div>
-              <div class="proof-sub">Loopback bound · per-install 0600 token</div>
-            </div>
-            <div class="proof-cell">
-              <div class="proof-kicker">License &amp; Telemetry</div>
-              <div class="proof-val">MIT · Zero</div>
-              <div class="proof-sub">No accounts, analytics, or user-data telemetry</div>
-            </div>
+          <div class="section-foot-bar" data-reveal>
+            <span>Auditable Rust across 12 crates—zero accounts or telemetry.</span>
+            <a class="section-foot-link" href="./guide/reference/privacy-and-security/">Privacy &amp; Security →</a>
           </div>
         </div>
       </section>
 
-      <!-- Features Bento -->
+      <!-- Local Context Loop & Capabilities -->
       <section class="section" id="features">
         <div class="container">
           <div class="section-head" data-reveal>
-            <div class="section-kicker">Features</div>
-            <h2>Six tools. One local engine.</h2>
+            <div class="section-kicker">Local Context &amp; MCP</div>
+            <h2>A rolling local memory your agents can query.</h2>
             <p class="section-sub">
-              Shared native capture, audio DSP, and privacy layer keep CPU and battery low.
+              Voice typing is only the surface. As you iterate across code, tabs, and calls, Bugle keeps a bounded ring buffer on your machine and exposes it over local MCP.
             </p>
           </div>
 
-          <div class="bento-grid">
-            <article class="card" data-reveal data-spotlight>
-              <div class="card-icon" aria-hidden="true">🎥</div>
-              <h3>Dashcam Memory</h3>
-              <p>
-                Indexes screen changes and audio into a bounded local SQLite ring buffer. Save retroactive clips in one click.
-              </p>
-              <div class="tag-row">
-                <span class="tag">SQLite FTS5</span>
-                <span class="tag">Auto-pruned</span>
-              </div>
-            </article>
+          <!-- Circular Ring-Buffer & Local MCP Diagram (calm, single-story centerpiece) -->
+          <div class="ring-loop-stage" id="ring-loop-stage" data-active-phase="capture" data-reveal>
+            <!-- Left Column: Continuous Local Capture -->
+            <div class="ring-side ring-side-in">
+              <div class="ring-side-eyebrow">1 · Continuous Capture</div>
 
-            <article class="card" data-reveal data-spotlight>
-              <div class="card-icon" aria-hidden="true">🎙️</div>
-              <h3>Always-On Voice Type</h3>
-              <p>
-                Speak straight into any focused text box with local speech recognition, Smart Auto-Submit, and optional Owner Voice Lock.
-              </p>
-              <div class="tag-row">
-                <span class="tag">Local STT</span>
-                <span class="tag">Smart Turn</span>
-              </div>
-            </article>
-
-            <article class="card" data-reveal data-spotlight>
-              <div class="card-icon" aria-hidden="true">✨</div>
-              <h3>Highlight-to-Explain</h3>
-              <p>
-                Highlight text anywhere for an instant on-device <code>✨ Explain</code> pill powered by a bundled local model.
-              </p>
-              <div class="tag-row">
-                <span class="tag">Local LLM</span>
-                <span class="tag">0 setup</span>
-              </div>
-            </article>
-
-            <article class="card" data-reveal data-spotlight>
-              <div class="card-icon" aria-hidden="true">🎧</div>
-              <h3>Live Call Copilot</h3>
-              <p>
-                Dual-stream mic and system audio with on-device speaker labels and one-click Explain, Critique, or Reply lenses.
-              </p>
-              <div class="tag-row">
-                <span class="tag">No bot</span>
-                <span class="tag">Click-to-act</span>
-              </div>
-            </article>
-
-            <article class="card" data-reveal data-spotlight>
-              <div class="card-icon" aria-hidden="true">⚡</div>
-              <h3>Agent Bridge &amp; MCP</h3>
-              <p>
-                Routes voice prompts into Orca and <code>tmux</code> panes while exposing Dashcam search and OCR over local MCP.
-              </p>
-              <div class="tag-row">
-                <span class="tag">MCP stdio + HTTP</span>
-                <span class="tag">127.0.0.1</span>
-              </div>
-            </article>
-
-            <article class="card" data-reveal data-spotlight>
-              <div class="card-icon" aria-hidden="true">🧬</div>
-              <h3>Local Voice Personalization</h3>
-              <p>
-                Save custom vocabulary, phonetic aliases, and local voice clips—with optional on-device speech adaptation.
-              </p>
-              <div class="tag-row">
-                <span class="tag">Personal Dict</span>
-                <span class="tag">On-Device Tuning</span>
-              </div>
-            </article>
-          </div>
-
-          <div class="stack-strip" data-reveal>
-            <a class="stack-cell" href="./guide/architecture/overview-map/">
-              <div class="label">Voice &amp; Speech</div>
-              <div class="val">Swappable Local STT</div>
-              <div class="sub">Audio cleanup, voice lock &amp; Smart Turn</div>
-            </a>
-            <a class="stack-cell" href="./guide/architecture/overview-map/">
-              <div class="label">Context &amp; Memory</div>
-              <div class="val">Tiered Screen &amp; Calls</div>
-              <div class="sub">OS UI tree, local OCR &amp; bounded timeline</div>
-            </a>
-            <a class="stack-cell" href="./guide/architecture/overview-map/">
-              <div class="label">Local AI &amp; HUD</div>
-              <div class="val">Embedded or BYO LLM</div>
-              <div class="sub">Zero-setup overlays &amp; prompt fencing</div>
-            </a>
-            <a class="stack-cell" href="./guide/architecture/overview-map/">
-              <div class="label">Agent Bridge</div>
-              <div class="val">Local MCP &amp; Tools SDK</div>
-              <div class="sub">Loopback auth, JSON &amp; native extensions</div>
-            </a>
-          </div>
-          <div class="stack-strip-foot" data-reveal>
-            <span>Modular native architecture — speech, OCR, and AI models swap cleanly across platforms.</span>
-            <span class="stack-strip-links">
-              <a href="./guide/guides/interactive-demo/">5-Minute Walkthrough →</a>
-              <span aria-hidden="true">·</span>
-              <a href="./guide/architecture/overview-map/">Architecture Map →</a>
-            </span>
-          </div>
-        </div>
-      </section>
-
-      <!-- Extensible Tools SDK -->
-      <section class="section" id="sdk">
-        <div class="container">
-          <div class="section-head" data-reveal>
-            <div class="section-kicker">Open Platform</div>
-            <h2>Extend with JSON or Rust.</h2>
-            <p class="section-sub">
-              Add custom transcript actions, background tools, or native integrations.
-            </p>
-          </div>
-
-          <div class="split-grid">
-            <div class="tier-list" data-reveal>
-              <div class="tier-item">
-                <strong>Tier 1 · Declarative JSON (<code>tool.json</code>)</strong>
+              <button type="button" class="ring-io-item" data-ring-phase="capture">
+                <div class="ring-io-head">
+                  <span class="ring-io-dot ring-dot-sky" aria-hidden="true"></span>
+                  <h3>Screen &amp; Active Window</h3>
+                </div>
                 <p>
-                  Add custom actions, rail buttons, or hotkeys in 15 lines of JSON using live screen and transcript variables.
+                  Captures changes as you switch panes, hit errors, or review diffs—auto-pausing in password fields and Private windows.
                 </p>
-              </div>
-              <div class="tier-item">
-                <strong>Tier 2 · HTTP + WebSocket SDK</strong>
+              </button>
+
+              <button type="button" class="ring-io-item" data-ring-phase="audio">
+                <div class="ring-io-head">
+                  <span class="ring-io-dot ring-dot-sky" aria-hidden="true"></span>
+                  <h3>Voice &amp; Live Calls</h3>
+                </div>
                 <p>
-                  Run Node, Python, or Go tools with scoped tokens and real-time <code>HudEvent</code> streams.
+                  Streams your mic locally and transcribes live calls with speaker labels—no cloud upload, no meeting bots.
                 </p>
-              </div>
-              <div class="tier-item">
-                <strong>Tier 3 · Native Rust (<code>crates/hud-sdk</code>)</strong>
-                <p>
-                  Implement <code>HudTool</code> in-process for zero-overhead native integrations.
-                </p>
-              </div>
+              </button>
             </div>
 
-            <div class="code-panel" data-reveal>
-              <div class="code-panel-head">
-                <span>examples/tools/action-items/tool.json</span>
-                <button
-                  type="button"
-                  class="copy-btn"
-                  data-copy-target="tool-json-snippet"
-                >
-                  Copy
-                </button>
+            <!-- Left Synced Conduit (fires when a new moment writes into the ring) -->
+            <div class="ring-conduit ring-conduit-in" id="ring-conduit-in" aria-hidden="true">
+              <span class="ring-conduit-track"></span>
+              <span class="ring-conduit-pulse"></span>
+              <span class="ring-conduit-tag">Write →</span>
+            </div>
+
+            <!-- Center: Calm Single-Head Circular Ring Buffer -->
+            <div class="ring-dial-wrap" aria-label="Animated bounded local ring buffer diagram">
+              <span class="ring-caption ring-caption-top">Rolling Window</span>
+
+              <svg class="ring-dial-svg" viewBox="0 0 340 340" width="340" height="340" role="img" aria-labelledby="ring-dial-title">
+                <title id="ring-dial-title">Bugle fixed-size local ring buffer</title>
+                <defs>
+                  <radialGradient id="ringCoreGlow" cx="50%" cy="50%" r="50%">
+                    <stop offset="0%" stop-color="rgba(56, 189, 248, 0.14)" />
+                    <stop offset="70%" stop-color="rgba(56, 189, 248, 0.03)" />
+                    <stop offset="100%" stop-color="rgba(5, 8, 16, 0)" />
+                  </radialGradient>
+                  <filter id="ringDotGlow" x="-80%" y="-80%" width="260%" height="260%">
+                    <feGaussianBlur stdDeviation="3" result="blur" />
+                    <feMerge>
+                      <feMergeNode in="blur" />
+                      <feMergeNode in="SourceGraphic" />
+                    </feMerge>
+                  </filter>
+                </defs>
+
+                <!-- Soft ambient radial aura -->
+                <circle cx="170" cy="170" r="136" fill="url(#ringCoreGlow)" />
+
+                <!-- Quiet outer guide ring -->
+                <circle
+                  cx="170"
+                  cy="170"
+                  r="134"
+                  fill="none"
+                  stroke="rgba(148, 163, 184, 0.14)"
+                  stroke-width="1"
+                />
+
+                <!-- Single smooth clockwise write-head marker synced to active slot -->
+                <g class="ring-head-pointer" id="ring-head-pointer">
+                  <circle cx="170" cy="36" r="4.5" fill="#38bdf8" filter="url(#ringDotGlow)" />
+                </g>
+
+                <!-- Recessed buffer track -->
+                <circle
+                  cx="170"
+                  cy="170"
+                  r="110"
+                  fill="none"
+                  stroke="rgba(148, 163, 184, 0.09)"
+                  stroke-width="12"
+                />
+
+                <!-- 12 fixed-capacity Ring Buffer slots (r=110 -> C=691.15, slice=57.6, seg=44) -->
+                <g class="ring-slots" id="ring-slots">
+                  <circle class="ring-slot" data-ring-slot="0" cx="170" cy="170" r="110" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="44 647.15" transform="rotate(-101.5 170 170)" />
+                  <circle class="ring-slot" data-ring-slot="1" cx="170" cy="170" r="110" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="44 647.15" transform="rotate(-71.5 170 170)" />
+                  <circle class="ring-slot" data-ring-slot="2" cx="170" cy="170" r="110" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="44 647.15" transform="rotate(-41.5 170 170)" />
+                  <circle class="ring-slot" data-ring-slot="3" cx="170" cy="170" r="110" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="44 647.15" transform="rotate(-11.5 170 170)" />
+                  <circle class="ring-slot" data-ring-slot="4" cx="170" cy="170" r="110" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="44 647.15" transform="rotate(18.5 170 170)" />
+                  <circle class="ring-slot" data-ring-slot="5" cx="170" cy="170" r="110" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="44 647.15" transform="rotate(48.5 170 170)" />
+                  <circle class="ring-slot" data-ring-slot="6" cx="170" cy="170" r="110" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="44 647.15" transform="rotate(78.5 170 170)" />
+                  <circle class="ring-slot" data-ring-slot="7" cx="170" cy="170" r="110" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="44 647.15" transform="rotate(108.5 170 170)" />
+                  <circle class="ring-slot" data-ring-slot="8" cx="170" cy="170" r="110" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="44 647.15" transform="rotate(138.5 170 170)" />
+                  <circle class="ring-slot" data-ring-slot="9" cx="170" cy="170" r="110" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="44 647.15" transform="rotate(168.5 170 170)" />
+                  <circle class="ring-slot" data-ring-slot="10" cx="170" cy="170" r="110" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="44 647.15" transform="rotate(198.5 170 170)" />
+                  <circle class="ring-slot" data-ring-slot="11" cx="170" cy="170" r="110" fill="none" stroke-width="12" stroke-linecap="round" stroke-dasharray="44 647.15" transform="rotate(228.5 170 170)" />
+                </g>
+
+                <!-- Inner core face -->
+                <circle
+                  cx="170"
+                  cy="170"
+                  r="86"
+                  fill="rgba(7, 11, 22, 0.88)"
+                  stroke="rgba(255, 255, 255, 0.08)"
+                  stroke-width="1"
+                />
+              </svg>
+
+              <!-- Calm Live Center Readout -->
+              <div class="ring-core-readout">
+                <span class="ring-core-kicker" id="ring-core-kicker">Local Ring Buffer</span>
+                <strong class="ring-core-title" id="ring-core-title">Screen saved</strong>
+                <span class="ring-core-detail" id="ring-core-detail">Chrome · 401 on /api/auth</span>
+                <span class="ring-core-meta" id="ring-core-meta">Slot 1 / 12 · On-Device</span>
               </div>
-              <pre id="tool-json-snippet">{
-  "schemaVersion": 1,
-  "id": "action-items",
-  "name": "Extract Action Items",
-  "version": "0.1.0",
-  "capabilities": ["transcript_read", "llm_stream", "ui_cards"],
-  "slots": [
-    {
-      "type": "transcriptAction",
-      "id": "extract-actions",
-      "label": "Action Items",
-      "hint": "Pull owners &amp; next steps from this excerpt"
-    }
-  ],
-  "runtime": { "type": "declarative" },
-  "prompt": "Extract crisp action items with owner and due date from:\n{{selectedText}}\n\nRecent context:\n{{transcriptWindow}}"
-}</pre>
+
+              <span class="ring-caption ring-caption-bottom">Oldest Slots Auto-Pruned</span>
+            </div>
+
+            <!-- Right Synced Conduit (fires when an agent reads over Local MCP) -->
+            <div class="ring-conduit ring-conduit-out" id="ring-conduit-out" aria-hidden="true">
+              <span class="ring-conduit-track"></span>
+              <span class="ring-conduit-pulse"></span>
+              <span class="ring-conduit-tag ring-conduit-tag-mcp">MCP →</span>
+            </div>
+
+            <!-- Right Column: Local MCP & HUD Consumers -->
+            <div class="ring-side ring-side-out">
+              <div class="ring-side-eyebrow ring-side-eyebrow-mcp">2 · Queried Locally</div>
+
+              <button type="button" class="ring-io-item ring-io-item-mcp" data-ring-phase="mcp">
+                <div class="ring-io-head">
+                  <span class="ring-io-dot ring-dot-emerald" aria-hidden="true"></span>
+                  <h3>Local MCP Server</h3>
+                  <span class="ring-io-pill">127.0.0.1</span>
+                </div>
+                <p>
+                  Claude Code, Cursor, Codex, and custom agents pull live windows, recent errors, timelines, and call notes directly over loopback MCP.
+                </p>
+              </button>
+
+              <button type="button" class="ring-io-item" data-ring-phase="prune">
+                <div class="ring-io-head">
+                  <span class="ring-io-dot ring-dot-slate" aria-hidden="true"></span>
+                  <h3>Fixed Capacity &amp; Recall</h3>
+                </div>
+                <p>
+                  Oldest slices overwrite automatically so storage stays bounded—while Return Recaps, <code>⌥B</code> clips, and Ask HUD keep recent moments instant.
+                </p>
+              </button>
+            </div>
+          </div>
+
+          <!-- Borderless 3-Pillar Feature Ledger (rides on top of the local context loop) -->
+          <div class="feature-ledger" data-reveal>
+            <div class="ledger-item">
+              <div class="ledger-head">
+                <span class="ledger-num">01</span>
+                <h3>Always-On Voice Type</h3>
+              </div>
+              <p>
+                Local streaming dictation into any app with Smart Turn auto-submit, background Switch-to-Submit across panes, and Owner Voice Lock.
+              </p>
+            </div>
+
+            <div class="ledger-item">
+              <div class="ledger-head">
+                <span class="ledger-num">02</span>
+                <h3>Multi-Agent Attention Queue</h3>
+              </div>
+              <p>
+                Triage waiting coding agents from one floating strip and jump straight back to the exact pane when they need approval.
+              </p>
+            </div>
+
+            <div class="ledger-item">
+              <div class="ledger-head">
+                <span class="ledger-num">03</span>
+                <h3>Live Call Copilot</h3>
+              </div>
+              <p>
+                Bot-free call transcription with speaker labels and click-to-act Explain, Critique, or Reply lenses—hidden from screen share in Ghost Mode.
+              </p>
+            </div>
+          </div>
+
+          <div class="docs-pointer-bar" data-reveal>
+            <span>Explore workflows, shortcuts, desk &amp; mic presets, and MCP tools.</span>
+            <div class="docs-pointer-actions">
+              <a class="section-foot-link" href="./guide/integrations/mcp-tools/">MCP Tools →</a>
+              <a class="btn btn-sm btn-ghost" href="./guide/">Read the Docs →</a>
             </div>
           </div>
         </div>
@@ -580,8 +722,7 @@
             <div class="section-kicker">Download</div>
             <h2>Install Bugle in seconds.</h2>
             <p class="section-sub">
-              Prebuilt MIT-licensed installers for macOS, Windows, and Linux—no
-              account, no API key, and no cloud telemetry required.
+              Native installers for macOS, Windows, and Linux—ready out of the box with no account or API key.
             </p>
           </div>
 
@@ -675,7 +816,7 @@
                 <h3 style="margin-top: 14px;">Linux</h3>
                 <p class="dl-desc">
                   Works on X11 and Wayland with native call audio loopback
-                  and hardware-accelerated local inference.
+                  and local speech &amp; AI inference (optional Vulkan/CUDA/ROCm from source).
                 </p>
               </div>
               <div class="dl-actions">
@@ -701,25 +842,25 @@
 
           <div class="dl-footer-bar" data-reveal>
             <span id="release-status-text">
-              Signed release builds are published automatically on GitHub Releases.
+              Prebuilt installers and SHA-256 checksums are published on GitHub Releases.
             </span>
             <span>
               <a href="https://github.com/H-Huang/bugle/releases">All releases &amp; checksums</a>
               &nbsp;·&nbsp;
-              <a href="https://github.com/H-Huang/bugle#quick-start">Build from source →</a>
+              <a href="https://github.com/H-Huang/bugle#install-on-your-computer">Build from source →</a>
             </span>
           </div>
         </div>
       </section>
 
-      <!-- Open Source CTA -->
+      <!-- Final CTA -->
       <section class="section" style="padding-top: 12px;">
         <div class="container">
           <div class="cta-banner" data-reveal>
             <div>
               <h2>Own your context.</h2>
               <p>
-                Free, MIT-licensed, and 100% local-first.
+                Install in seconds on macOS, Windows, or Linux.
               </p>
             </div>
             <div class="hero-ctas" style="margin: 0;">
@@ -727,8 +868,12 @@
               <a
                 class="btn btn-lg btn-ghost"
                 href="https://github.com/H-Huang/bugle"
-                >GitHub ↗</a
               >
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+                </svg>
+                <span>GitHub</span>
+              </a>
             </div>
           </div>
         </div>
@@ -738,19 +883,13 @@
     <footer>
       <div class="container footer-inner">
         <div>
-          <strong>Bugle</strong> · MIT License · Local-first desktop
-          perception &amp; voice platform.
+          <strong>Bugle</strong> · Local-first desktop HUD · MIT License
         </div>
         <div class="footer-links">
-          <a href="https://github.com/H-Huang/bugle">GitHub</a>
-          <a href="https://github.com/H-Huang/bugle/releases">Releases</a>
-          <a href="https://github.com/H-Huang/bugle/blob/main/README.md">README</a>
-          <a href="https://github.com/H-Huang/bugle/blob/main/CONTRIBUTING.md">Contributing</a>
+          <a href="./guide/">Docs</a>
           <a href="./guide/privacy/">Privacy</a>
           <a href="./guide/terms/">Terms</a>
-          <a href="https://github.com/H-Huang/bugle/blob/main/SECURITY.md">Security</a>
-          <a href="https://github.com/H-Huang/bugle/blob/main/THIRD_PARTY_NOTICES.md">Model Notices</a>
-          <a href="https://github.com/H-Huang/bugle/blob/main/LICENSE">MIT License</a>
+          <a href="https://github.com/H-Huang/bugle">GitHub</a>
         </div>
       </div>
     </footer>

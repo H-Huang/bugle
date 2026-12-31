@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
-  Bookmark,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -543,7 +542,7 @@ export default function InteractiveAppShowcase() {
     const margin = 14;
     const bottomSafe = 46;
 
-    // Keep left-side coachmarks clear of Bugle's detached tool rail (Mic/Transcript/Queue/Save)
+    // Keep left-side coachmarks clear of Bugle's detached tool rail (Mic/Transcript/Queue)
     const railEl = targetEl?.closest(".bshow-hud")
       ? root.querySelector<HTMLElement>(".bshow-rail")
       : null;
@@ -689,7 +688,15 @@ export default function InteractiveAppShowcase() {
       {/* Full-bleed desktop canvas */}
       <div className="bshow-desktop">
         {/* LEFT: Target App Window */}
-        <div className="bshow-window">
+        <div className="bshow-pane-col bshow-pane-app">
+          <div className="bshow-pane-tag">
+            <span className="bshow-pane-tag-label">Your App</span>
+            <span className="bshow-pane-tag-sep" aria-hidden="true">·</span>
+            <span className="bshow-pane-tag-sub">
+              {inOrca ? "Orca" : inExplain ? "VS Code" : "Zoom"}
+            </span>
+          </div>
+          <div className="bshow-window">
           <div className="bshow-win-head">
             <div className="bshow-dots" aria-hidden="true">
               <span className="r" />
@@ -1167,13 +1174,22 @@ export default function InteractiveAppShowcase() {
               ))}
             </div>
           )}
+          </div>
         </div>
 
         {/* RIGHT: Exact Floating Bugle HUD (Detached Left Rail + Dark Glass Card) */}
-        <div
-          className="bshow-hud-cluster"
-          data-tour={step.id === "call" ? "hud-call" : undefined}
-        >
+        <div className="bshow-pane-col bshow-pane-bugle">
+          <div className="bshow-pane-tag bshow-pane-tag--bugle">
+            <span className="bshow-pane-tag-dot" aria-hidden="true" />
+            <span className="bshow-pane-tag-label">Bugle</span>
+            <span className="bshow-pane-tag-sep" aria-hidden="true">·</span>
+            <span className="bshow-pane-tag-sub">Floating HUD</span>
+          </div>
+          <div className="bshow-bugle-frame">
+            <div
+              className="bshow-hud-cluster"
+              data-tour={step.id === "call" ? "hud-call" : undefined}
+            >
           {/* Exact Detached Left Vertical Tool Rail (DashcamToolRail) */}
           {!compact && (
             <div className="bshow-rail" aria-label="Bugle tool rail">
@@ -1234,15 +1250,6 @@ export default function InteractiveAppShowcase() {
                 {queueCount > 0 && (
                   <span className="bshow-rail-badge">{queueCount}</span>
                 )}
-              </button>
-
-              <button
-                type="button"
-                className="bshow-rail-util"
-                title="Save Clip"
-              >
-                <Bookmark size={13} />
-                <span>Save</span>
               </button>
             </div>
           )}
@@ -1789,6 +1796,8 @@ export default function InteractiveAppShowcase() {
               </>
             )}
           </aside>
+            </div>
+          </div>
         </div>
       </div>
 

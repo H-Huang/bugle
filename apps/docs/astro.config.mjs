@@ -56,6 +56,9 @@ export default defineConfig({
   },
   redirects: {
     "/guides/quick-start": `${brand.docsBasePath}/`,
+    "/recipes/fire-and-walk-away": `${brand.docsBasePath}/use-cases/coding-and-development/`,
+    "/recipes/call-to-pr-checklist": `${brand.docsBasePath}/use-cases/meeting-transcriber/`,
+    "/recipes/open-office-setup": `${brand.docsBasePath}/guides/environments-and-mics/`,
   },
   integrations: [
     starlight({
@@ -172,29 +175,12 @@ export default defineConfig({
           ],
         },
         {
-          label: "Recipes",
-          items: [
-            {
-              label: "Environments & Mic Recipes",
-              slug: "guides/environments-and-mics",
-            },
-            {
-              label: "Fire & Walk Away Across Agent Panes",
-              slug: "recipes/fire-and-walk-away",
-            },
-            {
-              label: "Turn a Call Into a PR Checklist",
-              slug: "recipes/call-to-pr-checklist",
-            },
-            {
-              label: "Open-Office Privacy & Voice Lock",
-              slug: "recipes/open-office-setup",
-            },
-          ],
-        },
-        {
           label: "Reference & Support",
           items: [
+            {
+              label: "Desk & Mic Setup",
+              slug: "guides/environments-and-mics",
+            },
             {
               label: "Settings & Security Reference",
               slug: "architecture/end-of-turn-and-settings",

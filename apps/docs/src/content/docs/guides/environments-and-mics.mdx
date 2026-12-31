@@ -1,6 +1,6 @@
 ---
-title: Environments & Mic Recipes
-description: Ready-to-use setups for quiet desks, open offices, AirPods, quiet USB mics, and slower speakers.
+title: Desk & Mic Setup
+description: Ready-to-use presets for quiet desks, open offices, AirPods, quiet USB mics, slower speakers, and shared-space privacy.
 ---
 
 import PresetConfigurator from "../../../components/PresetConfigurator";
@@ -20,3 +20,13 @@ import PresetConfigurator from "../../../components/PresetConfigurator";
 | **Coworkers or YouTube** wake Always-On | Turn on **Owner Voice Lock** in Settings → Voice (10-second enrollment so only your voice wakes dictation). |
 | **AirPods audio sounds muffled** | Pin `inputDevice` to your laptop or USB mic while keeping system output on AirPods — or tap `⌥Space` to mute. |
 | **Submits while I’m still thinking** | Switch `dictationAutoSubmitMode` to **`switchOnly`** — zero timers, while keeping Switch-to-Submit and `"submit"`. |
+
+## Open-Office &amp; Shared-Space Checklist
+
+Working in a shared office or café takes a quick five-item pass so nearby voices never wake your mic and private windows stay protected:
+
+1. **Enroll Owner Voice Lock (10 seconds):** Turn on **Owner Voice Lock** under **Settings → Voice**, and keep `ownerVoiceLockStrictManual` **off** so manual `⌥Space` Push-to-Talk always works as a fallback (even with a sore throat).
+2. **Scope Always-On to coding tools (optional):** Set `alwaysOnVoiceScope` to **`aiAndCodingAppsOnly`** so chat apps and browsers stay keyboard-only until you tap `⌥Space`.
+3. **Verify Privacy Guard exclusions:** Add internal HR portals, banking apps, or messaging tools to `privacy.excludedApps` under **Settings → Privacy** (password managers and Private/Incognito windows are excluded automatically).
+4. **Keep Ghost Mode ready for screen shares:** Toggle **Ghost Mode** before sharing your screen on Zoom, Meet, or Slack so floating HUD cards, the Attention Queue, and the Transcript Drawer stay visible only to you.
+5. **Pair Bluetooth headphones with a dedicated desk mic:** Pin `stt.inputDevice` to your laptop or USB microphone while keeping audio output on your earbuds so music and calls stay in full-quality stereo.
