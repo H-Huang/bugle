@@ -45,6 +45,7 @@ extern "C" {
     fn hud_free_string(ptr: *mut c_char);
     fn hud_free_bytes(ptr: *mut u8);
     fn hud_macos_is_secure_input_enabled() -> bool;
+    fn hud_macos_interface_style_is_dark() -> i32;
     fn hud_macos_pid_bundle_id(pid: i32) -> *mut c_char;
     fn hud_configure_macos_window(
         ns_window_ptr: *mut c_void,
@@ -283,6 +284,17 @@ pub fn request_accessibility() -> bool {
 #[cfg(target_os = "macos")]
 pub fn check_microphone() -> bool {
     unsafe { hud_check_microphone_permission() }
+}
+
+/// Fast (<10 µs) in-process macOS global appearance check (`Some(true)` = dark,
+/// `Some(false)` = light, `None` = unavailable).
+#[cfg(target_os = "macos")]
+pub fn macos_interface_style_is_dark() -> Option<bool> {
+    match unsafe { hud_macos_interface_style_is_dark() } {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "macos")]

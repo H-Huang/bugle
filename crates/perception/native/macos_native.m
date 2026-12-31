@@ -42,6 +42,30 @@ bool hud_macos_is_secure_input_enabled(void) {
     return IsSecureEventInputEnabled() ? true : false;
 }
 
+// Fast in-process macOS global appearance check via CoreFoundation preferences
+// (replaces spawning `/usr/bin/defaults read -g AppleInterfaceStyle`).
+// Returns 1 for Dark Mode, 0 for Light Mode, -1 if unavailable.
+int32_t hud_macos_interface_style_is_dark(void) {
+    @autoreleasepool {
+        CFPropertyListRef val = CFPreferencesCopyAppValue(
+            CFSTR("AppleInterfaceStyle"),
+            kCFPreferencesAnyApplication
+        );
+        if (val == NULL) {
+            // Key absent in macOS global preferences means Light appearance.
+            return 0;
+        }
+        int32_t res = 0;
+        if (CFGetTypeID(val) == CFStringGetTypeID()) {
+            if (CFStringCompare((CFStringRef)val, CFSTR("Dark"), kCFCompareCaseInsensitive) == kCFCompareEqualTo) {
+                res = 1;
+            }
+        }
+        CFRelease(val);
+        return res;
+    }
+}
+
 char *hud_macos_pid_bundle_id(int32_t pid) {
     if (pid <= 0) {
         return NULL;

@@ -1657,15 +1657,99 @@ pub fn parse_browser_tabs_tsv(app_name: &str, stdout: &str) -> Vec<shared_types:
     tabs
 }
 
+#[cfg(any(target_os = "macos", test))]
+type BrowserTabsCacheMap =
+    std::collections::HashMap<String, (std::time::Instant, Vec<shared_types::BrowserTabInfo>)>;
+
+#[cfg(target_os = "macos")]
+const BROWSER_TABS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Per-browser cached tab fetcher:
+/// - Reuses fresh per-browser entries across subset/superset queries (e.g. a full
+///   `list_visible_windows` query warms the exact cache entry used by targeted `capture_screen`).
+/// - Fetches multiple cache-missed browsers concurrently via `std::thread::scope` so
+///   multi-browser setups pay 1× AppleScript latency instead of N×.
+/// - Preserves deterministic browser ordering and negative-caches empty results within `ttl`.
+#[cfg(any(target_os = "macos", test))]
+fn fetch_browser_tabs_cached_with<F>(
+    cache: &parking_lot::Mutex<BrowserTabsCacheMap>,
+    browsers: &[String],
+    ttl: std::time::Duration,
+    fetch_one: F,
+) -> Vec<shared_types::BrowserTabInfo>
+where
+    F: Fn(&str) -> Vec<shared_types::BrowserTabInfo> + Sync,
+{
+    if browsers.is_empty() {
+        return Vec::new();
+    }
+
+    let mut per_browser: Vec<Option<Vec<shared_types::BrowserTabInfo>>> =
+        vec![None; browsers.len()];
+    let mut misses: Vec<(usize, &str)> = Vec::new();
+    {
+        let guard = cache.lock();
+        for (idx, app) in browsers.iter().enumerate() {
+            let key = app.to_ascii_lowercase();
+            if let Some((fetched_at, tabs)) = guard.get(&key) {
+                if fetched_at.elapsed() < ttl {
+                    per_browser[idx] = Some(tabs.clone());
+                    continue;
+                }
+            }
+            misses.push((idx, app.as_str()));
+        }
+    }
+
+    if !misses.is_empty() {
+        let fetched: Vec<(usize, String, Vec<shared_types::BrowserTabInfo>)> =
+            if misses.len() == 1 {
+                let (idx, app) = misses[0];
+                vec![(idx, app.to_ascii_lowercase(), fetch_one(app))]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = misses
+                        .iter()
+                        .map(|&(idx, app)| {
+                            let fetch_ref = &fetch_one;
+                            scope.spawn(move || (idx, app.to_ascii_lowercase(), fetch_ref(app)))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect()
+                })
+            };
+
+        let now = std::time::Instant::now();
+        let mut guard = cache.lock();
+        for (idx, key, tabs) in fetched {
+            guard.insert(key, (now, tabs.clone()));
+            per_browser[idx] = Some(tabs);
+        }
+        if guard.len() > 16 {
+            let max_age = std::time::Duration::from_secs(60);
+            guard.retain(|_, (at, _)| at.elapsed() < max_age);
+        }
+    }
+
+    let mut all_tabs = Vec::new();
+    for slot in per_browser.into_iter().flatten() {
+        all_tabs.extend(slot);
+    }
+    all_tabs
+}
+
 /// Lists open, non-incognito browser tabs for any supported browsers present in
 /// `running_app_names` (so closed browsers are NEVER launched by AppleScript).
-/// Results are cached briefly (2s) per browser set.
+/// Results are cached per browser (5s TTL) and cache misses run in parallel.
 pub fn list_open_browser_tabs(running_app_names: &[String]) -> Vec<shared_types::BrowserTabInfo> {
     #[cfg(target_os = "macos")]
     {
         use parking_lot::Mutex;
         use std::sync::OnceLock;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let mut browsers: Vec<String> = Vec::new();
         for name in running_app_names {
@@ -1680,44 +1764,22 @@ pub fn list_open_browser_tabs(running_app_names: &[String]) -> Vec<shared_types:
         }
         browsers.sort_by_key(|b| b.to_ascii_lowercase());
 
-        struct CachedTabs {
-            key: Vec<String>,
-            tabs: Vec<shared_types::BrowserTabInfo>,
-            fetched_at: Instant,
-        }
-        static TABS_CACHE: OnceLock<Mutex<Option<CachedTabs>>> = OnceLock::new();
-        let cache = TABS_CACHE.get_or_init(|| Mutex::new(None));
-        {
-            let guard = cache.lock();
-            if let Some(ref hit) = *guard {
-                if hit.key == browsers && hit.fetched_at.elapsed() < Duration::from_secs(2) {
-                    return hit.tabs.clone();
-                }
-            }
-        }
+        static TABS_CACHE: OnceLock<Mutex<BrowserTabsCacheMap>> = OnceLock::new();
+        let cache = TABS_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
 
-        let mut all_tabs = Vec::new();
-        for app in &browsers {
+        fetch_browser_tabs_cached_with(cache, &browsers, BROWSER_TABS_CACHE_TTL, |app| {
             let Some(script) = macos_browser_tabs_script(app) else {
-                continue;
+                return Vec::new();
             };
-            if let Some(stdout) = run_command_stdout_bounded(
+            run_command_stdout_bounded(
                 "osascript",
                 &["-e", &script],
                 Duration::from_millis(1500),
                 256 * 1024,
-            ) {
-                all_tabs.extend(parse_browser_tabs_tsv(app, &stdout));
-            }
-        }
-
-        let mut guard = cache.lock();
-        *guard = Some(CachedTabs {
-            key: browsers,
-            tabs: all_tabs.clone(),
-            fetched_at: Instant::now(),
-        });
-        all_tabs
+            )
+            .map(|stdout| parse_browser_tabs_tsv(app, &stdout))
+            .unwrap_or_default()
+        })
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1780,7 +1842,8 @@ pub fn enrich_visible_windows_with_browser_urls(
     }
 }
 
-/// Detects the OS-level UI appearance (`"dark"`, `"light"`, or `"unknown"`), cached for 10s.
+/// Detects the OS-level UI appearance (`"dark"`, `"light"`, or `"unknown"`).
+/// Uses an in-process CoreFoundation lookup on macOS (zero subprocess spawns), cached for 2s.
 pub fn detect_system_appearance() -> &'static str {
     #[cfg(target_os = "macos")]
     {
@@ -1793,25 +1856,15 @@ pub fn detect_system_appearance() -> &'static str {
         {
             let guard = cache.lock();
             if let Some((at, val)) = *guard {
-                if at.elapsed() < Duration::from_secs(10) {
+                if at.elapsed() < Duration::from_secs(2) {
                     return val;
                 }
             }
         }
-        let detected = match std::process::Command::new("defaults")
-            .args(["read", "-g", "AppleInterfaceStyle"])
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                let s = String::from_utf8_lossy(&out.stdout);
-                if s.trim().eq_ignore_ascii_case("dark") {
-                    "dark"
-                } else {
-                    "light"
-                }
-            }
-            Ok(_) => "light", // key absent in macOS defaults means Light appearance
-            Err(_) => "unknown",
+        let detected = match crate::macos_ffi::macos_interface_style_is_dark() {
+            Some(true) => "dark",
+            Some(false) => "light",
+            None => "unknown",
         };
         *cache.lock() = Some((Instant::now(), detected));
         detected
@@ -1897,6 +1950,101 @@ mod tests {
             Some("http://127.0.0.1:4173/bugle/guide/architecture/end-of-turn-and-settings/")
         );
         assert_eq!(windows[1].url, None);
+    }
+
+    #[test]
+    fn browser_tabs_cache_shares_per_browser_entries_and_fetches_misses_in_parallel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let cache = parking_lot::Mutex::new(std::collections::HashMap::new());
+        let calls = AtomicUsize::new(0);
+        let in_flight = AtomicUsize::new(0);
+        let max_concurrent = AtomicUsize::new(0);
+
+        let fetch = |app: &str| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            max_concurrent.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            if app.eq_ignore_ascii_case("Safari") {
+                // Empty result should still be negative-cached within TTL.
+                return Vec::new();
+            }
+            vec![shared_types::BrowserTabInfo {
+                app_name: app.to_string(),
+                window_index: 1,
+                tab_index: 1,
+                title: format!("{app} Tab"),
+                url: format!("http://127.0.0.1:4173/{}", app.to_ascii_lowercase()),
+                is_active: true,
+                is_private: false,
+            }]
+        };
+
+        // 1. Multi-browser cold miss runs concurrently and preserves deterministic order.
+        let both = vec!["Arc".to_string(), "Google Chrome".to_string()];
+        let t0 = Instant::now();
+        let res1 = fetch_browser_tabs_cached_with(&cache, &both, Duration::from_secs(5), fetch);
+        let _elapsed = t0.elapsed();
+        assert_eq!(res1.len(), 2);
+        assert_eq!(res1[0].app_name, "Arc");
+        assert_eq!(res1[1].app_name, "Google Chrome");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            max_concurrent.load(Ordering::SeqCst) >= 2,
+            "multiple uncached browsers should be queried concurrently"
+        );
+
+        // 2. Subset query ("Google Chrome" only) must hit the exact per-browser cache entry!
+        let chrome_only = vec!["google chrome".to_string()];
+        let res2 =
+            fetch_browser_tabs_cached_with(&cache, &chrome_only, Duration::from_secs(5), fetch);
+        assert_eq!(res2.len(), 1);
+        assert_eq!(res2[0].app_name, "Google Chrome");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "subset browser query must reuse per-browser cache without re-fetching"
+        );
+
+        // 3. Adding a new browser ("Safari") only fetches Safari, keeping Arc/Chrome cached,
+        //    and negative-caches Safari's empty tab list.
+        let three = vec![
+            "Arc".to_string(),
+            "Google Chrome".to_string(),
+            "Safari".to_string(),
+        ];
+        let res3 = fetch_browser_tabs_cached_with(&cache, &three, Duration::from_secs(5), fetch);
+        assert_eq!(res3.len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let res4 = fetch_browser_tabs_cached_with(&cache, &three, Duration::from_secs(5), fetch);
+        assert_eq!(res4.len(), 2);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "empty browser tab results should be negative-cached within TTL"
+        );
+
+        // 4. Zero TTL expires entries and refreshes.
+        let _ = fetch_browser_tabs_cached_with(&cache, &chrome_only, Duration::ZERO, fetch);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn detect_system_appearance_returns_valid_variant_fast() {
+        let t0 = std::time::Instant::now();
+        let val = detect_system_appearance();
+        let elapsed = t0.elapsed();
+        assert!(matches!(val, "dark" | "light" | "unknown"));
+        #[cfg(target_os = "macos")]
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "in-process macOS appearance check should not spawn a slow subprocess (took {:?})",
+            elapsed
+        );
+        let _ = elapsed;
     }
 
     #[cfg(target_os = "macos")]

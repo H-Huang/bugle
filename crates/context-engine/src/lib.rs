@@ -1203,6 +1203,7 @@ mod tests {
                     image_hash: hash,
                     saved_path: Some(saved.to_string_lossy().to_string()),
                     thumb_base64: None,
+                    appearance: None,
                 })
             }
         }

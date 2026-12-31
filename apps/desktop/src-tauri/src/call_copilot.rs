@@ -2325,6 +2325,21 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
                 st_for_win_cap.store.frames_dir().to_path_buf(),
             )
         });
+        let st_for_win_cap_opts = state.clone();
+        let capture_window_with_opts_cb: agent_bus::CaptureWindowWithOptionsCallback =
+            Arc::new(move |selector, image_opts| {
+                let (privacy, enable_ocr) = {
+                    let s = st_for_win_cap_opts.settings.read();
+                    (s.privacy.clone(), s.enable_ocr)
+                };
+                agent_bus::capture_window_with_privacy_and_options(
+                    &selector,
+                    &privacy,
+                    enable_ocr,
+                    st_for_win_cap_opts.store.frames_dir().to_path_buf(),
+                    &image_opts,
+                )
+            });
         let state_for_dashcam = state.clone();
         let dashcam_status_cb: agent_bus::DashcamStatusCallback =
             Arc::new(move || crate::dashcam::current_dashcam_status(&state_for_dashcam));
@@ -2495,6 +2510,7 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
         .with_shared_token(state.mcp_token.clone())
         .with_active_capture_with_ocr(capture_with_ocr_cb)
         .with_window_capture_callbacks(list_windows_cb, capture_window_cb)
+        .with_window_capture_with_options_callback(capture_window_with_opts_cb)
         .with_browser_tabs_callback({
             let st = state.clone();
             Arc::new(move |running_apps: &[String]| {

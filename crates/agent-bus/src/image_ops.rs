@@ -2,11 +2,11 @@
 //! appearance detection for `capture_screen`, `get_snapshot_frame`, and `get_recent_moments`.
 
 use anyhow::{anyhow, Result};
-use image::codecs::jpeg::JpegEncoder;
-use image::codecs::png::PngEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageEncoder};
+use image::{DynamicImage, GenericImageView, ImageEncoder, RgbImage};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::io::Cursor;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -179,19 +179,172 @@ pub fn detect_image_bytes_appearance(raw_bytes: &[u8]) -> Option<&'static str> {
     Some(detect_dynamic_image_appearance(&img))
 }
 
+fn compute_crop_bounds(w: u32, h: u32, spec: CropSpec) -> (u32, u32, u32, u32) {
+    match spec {
+        CropSpec::Content => {
+            let top = ((h as f32) * 0.09).round() as u32;
+            let bottom = ((h as f32) * 0.05).round() as u32;
+            if h > top + bottom + 48 {
+                (0, top, w, h - top - bottom)
+            } else {
+                (0, 0, w, h)
+            }
+        }
+        CropSpec::Rect {
+            x,
+            y,
+            w: rw,
+            h: rh,
+        } => {
+            let px = ((x.clamp(0.0, 0.99)) * w as f32).floor() as u32;
+            let py = ((y.clamp(0.0, 0.99)) * h as f32).floor() as u32;
+            let max_w = w.saturating_sub(px).max(1);
+            let max_h = h.saturating_sub(py).max(1);
+            let pw = ((rw * w as f32).round() as u32).clamp(16.min(max_w), max_w);
+            let ph = ((rh * h as f32).round() as u32).clamp(16.min(max_h), max_h);
+            (px, py, pw, ph)
+        }
+    }
+}
+
+fn crop_rgb24(rgb: &[u8], w: u32, cx: u32, cy: u32, cw: u32, ch: u32) -> Vec<u8> {
+    let src_stride = w as usize * 3;
+    let dst_stride = cw as usize * 3;
+    let x_off = cx as usize * 3;
+    let mut out = vec![0u8; dst_stride * ch as usize];
+    for row in 0..ch as usize {
+        let src_start = (cy as usize + row) * src_stride + x_off;
+        let dst_start = row * dst_stride;
+        out[dst_start..dst_start + dst_stride]
+            .copy_from_slice(&rgb[src_start..src_start + dst_stride]);
+    }
+    out
+}
+
+fn encode_rgb24(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    target_fmt: ImageFormatOpt,
+    jpeg_quality: u8,
+) -> Result<Vec<u8>> {
+    match target_fmt {
+        ImageFormatOpt::Png => {
+            // Fast zlib + Sub row filter gives 4-6x faster lossless PNG encoding on screenshots
+            // compared to default Adaptive/level-6 compression while remaining 100% lossless.
+            let mut out = Cursor::new(Vec::with_capacity((width as usize * height as usize) / 2));
+            let enc = PngEncoder::new_with_quality(
+                &mut out,
+                CompressionType::Fast,
+                PngFilterType::Sub,
+            );
+            enc.write_image(rgb, width, height, image::ExtendedColorType::Rgb8)
+                .map_err(|e| anyhow!("PNG encode failed: {e}"))?;
+            Ok(out.into_inner())
+        }
+        ImageFormatOpt::Jpeg => perception::encode_rgb_jpeg(rgb, width, height, jpeg_quality)
+            .map_err(|e| anyhow!("JPEG encode failed: {e}")),
+    }
+}
+
+/// Crops, resizes, and encodes unencoded packed RGB24 pixels in a single pass with zero
+/// intermediate JPEG encode/decode round-trip (so `format: "png"` is genuinely lossless).
+pub fn process_rgb_pixels(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    opts: &ImageProcessOptions,
+    jpeg_quality: u8,
+) -> Result<ProcessedImage> {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(3);
+    if width == 0 || height == 0 || rgb.len() < expected {
+        return Err(anyhow!("invalid RGB buffer for image processing"));
+    }
+
+    let mut working: Cow<'_, [u8]> = Cow::Borrowed(&rgb[..expected]);
+    let mut cur_w = width;
+    let mut cur_h = height;
+    let mut cropped = false;
+
+    if let Some(spec) = opts.crop {
+        let (cx, cy, cw, ch) = compute_crop_bounds(cur_w, cur_h, spec);
+        if cw < cur_w || ch < cur_h || cx > 0 || cy > 0 {
+            working = Cow::Owned(crop_rgb24(&working, cur_w, cx, cy, cw, ch));
+            cur_w = cw;
+            cur_h = ch;
+            cropped = true;
+        }
+    }
+
+    if let Some(mw) = opts.max_width {
+        if cur_w > mw && cur_w > 0 {
+            if cur_w >= cur_h {
+                let (resized, rw, rh) =
+                    perception::downsample_pixels_to_rgb(&working, cur_w, cur_h, 3, mw);
+                working = Cow::Owned(resized);
+                cur_w = rw;
+                cur_h = rh;
+            } else {
+                let target_h = ((cur_h as u64 * mw as u64) / cur_w as u64).max(1) as u32;
+                let buf = RgbImage::from_raw(cur_w, cur_h, working.into_owned())
+                    .ok_or_else(|| anyhow!("failed to build RGB buffer for portrait resize"))?;
+                let resized =
+                    image::imageops::resize(&buf, mw, target_h, FilterType::Triangle);
+                cur_w = mw;
+                cur_h = target_h;
+                working = Cow::Owned(resized.into_raw());
+            }
+        }
+    }
+
+    let appearance = perception::detect_rgb_appearance(&working, cur_w, cur_h);
+    let target_fmt = opts.format.unwrap_or(ImageFormatOpt::Jpeg);
+    let bytes = encode_rgb24(&working, cur_w, cur_h, target_fmt, jpeg_quality)?;
+
+    Ok(ProcessedImage {
+        bytes,
+        mime_type: target_fmt.mime_type().to_string(),
+        width: cur_w,
+        height: cur_h,
+        cropped,
+        appearance,
+    })
+}
+
 /// Crops, resizes, and/or re-encodes an image according to `opts`, also computing
 /// its detected visual appearance (`"dark"`, `"light"`, or `"mixed"`).
-pub fn process_image_bytes(
+/// When `!opts.needs_transform(orig_mime)` and both `known_dims` and `known_appearance`
+/// are supplied, skips decoding the encoded bytes completely (zero-copy passthrough).
+pub fn process_image_bytes_with_hint(
     raw_bytes: &[u8],
     orig_mime: &str,
+    known_dims: Option<(u32, u32)>,
+    known_appearance: Option<&'static str>,
     opts: &ImageProcessOptions,
 ) -> Result<ProcessedImage> {
+    if !opts.needs_transform(orig_mime) {
+        if let (Some((w, h)), Some(appearance)) = (known_dims, known_appearance) {
+            if w > 0 && h > 0 {
+                return Ok(ProcessedImage {
+                    bytes: raw_bytes.to_vec(),
+                    mime_type: orig_mime.to_string(),
+                    width: w,
+                    height: h,
+                    cropped: false,
+                    appearance,
+                });
+            }
+        }
+    }
+
     let decoded = image::load_from_memory(raw_bytes)
         .map_err(|e| anyhow!("failed to decode screenshot image: {e}"))?;
     let (orig_w, orig_h) = decoded.dimensions();
-    let appearance = detect_dynamic_image_appearance(&decoded);
 
     if !opts.needs_transform(orig_mime) {
+        let appearance = known_appearance.unwrap_or_else(|| detect_dynamic_image_appearance(&decoded));
         return Ok(ProcessedImage {
             bytes: raw_bytes.to_vec(),
             mime_type: orig_mime.to_string(),
@@ -207,26 +360,7 @@ pub fn process_image_bytes(
 
     if let Some(spec) = opts.crop {
         let (w, h) = working.dimensions();
-        let (cx, cy, cw, ch) = match spec {
-            CropSpec::Content => {
-                let top = ((h as f32) * 0.09).round() as u32;
-                let bottom = ((h as f32) * 0.05).round() as u32;
-                if h > top + bottom + 48 {
-                    (0, top, w, h - top - bottom)
-                } else {
-                    (0, 0, w, h)
-                }
-            }
-            CropSpec::Rect { x, y, w: rw, h: rh } => {
-                let px = ((x.clamp(0.0, 0.99)) * w as f32).floor() as u32;
-                let py = ((y.clamp(0.0, 0.99)) * h as f32).floor() as u32;
-                let max_w = w.saturating_sub(px).max(1);
-                let max_h = h.saturating_sub(py).max(1);
-                let pw = ((rw * w as f32).round() as u32).clamp(16.min(max_w), max_w);
-                let ph = ((rh * h as f32).round() as u32).clamp(16.min(max_h), max_h);
-                (px, py, pw, ph)
-            }
-        };
+        let (cx, cy, cw, ch) = compute_crop_bounds(w, h, spec);
         if cw < w || ch < h || cx > 0 || cy > 0 {
             working = working.crop_imm(cx, cy, cw, ch);
             cropped = true;
@@ -251,33 +385,33 @@ pub fn process_image_bytes(
     });
 
     let rgb = working.to_rgb8();
-    let mut out = Cursor::new(Vec::new());
-    match target_fmt {
-        ImageFormatOpt::Png => {
-            let enc = PngEncoder::new(&mut out);
-            enc.write_image(rgb.as_raw(), out_w, out_h, image::ExtendedColorType::Rgb8)
-                .map_err(|e| anyhow!("PNG encode failed: {e}"))?;
-        }
-        ImageFormatOpt::Jpeg => {
-            let mut enc = JpegEncoder::new_with_quality(&mut out, 85);
-            enc.encode(rgb.as_raw(), out_w, out_h, image::ExtendedColorType::Rgb8)
-                .map_err(|e| anyhow!("JPEG encode failed: {e}"))?;
-        }
-    }
+    let appearance = perception::detect_rgb_appearance(rgb.as_raw(), out_w, out_h);
+    let bytes = encode_rgb24(rgb.as_raw(), out_w, out_h, target_fmt, 85)?;
 
     Ok(ProcessedImage {
-        bytes: out.into_inner(),
+        bytes,
         mime_type: target_fmt.mime_type().to_string(),
         width: out_w,
         height: out_h,
         cropped,
-        appearance: detect_dynamic_image_appearance(&working),
+        appearance,
     })
+}
+
+/// Crops, resizes, and/or re-encodes an image according to `opts`, also computing
+/// its detected visual appearance (`"dark"`, `"light"`, or `"mixed"`).
+pub fn process_image_bytes(
+    raw_bytes: &[u8],
+    orig_mime: &str,
+    opts: &ImageProcessOptions,
+) -> Result<ProcessedImage> {
+    process_image_bytes_with_hint(raw_bytes, orig_mime, None, None, opts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::codecs::jpeg::JpegEncoder;
     use image::{Rgb, RgbImage};
     use serde_json::json;
 
@@ -333,5 +467,69 @@ mod tests {
         // Reject invalid crop rect and invalid format
         assert!(parse_image_process_options(&json!({ "crop": { "x": -0.1, "y": 0.0, "w": 0.5, "h": 0.5 } })).is_err());
         assert!(parse_image_process_options(&json!({ "format": "gif" })).is_err());
+    }
+
+    #[test]
+    fn process_rgb_pixels_produces_true_lossless_png_and_supports_portrait_resize() {
+        // Distinct upper/lower halves so cropping selects an exact color without JPEG bleed.
+        let (w, h) = (400u32, 600u32);
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = (y * w as usize + x) * 3;
+                if y < 300 {
+                    rgb[off] = 17;
+                    rgb[off + 1] = 23;
+                    rgb[off + 2] = 41;
+                } else {
+                    rgb[off] = 241;
+                    rgb[off + 1] = 244;
+                    rgb[off + 2] = 249;
+                }
+            }
+        }
+
+        // Crop exact bottom half and encode as lossless PNG (zero JPEG round-trip).
+        let opts = parse_image_process_options(&json!({
+            "crop": { "x": 0.0, "y": 0.5, "w": 1.0, "h": 0.5 },
+            "format": "png"
+        }))
+        .unwrap();
+        let res = process_rgb_pixels(&rgb, w, h, &opts, 80).unwrap();
+        assert!(res.cropped);
+        assert_eq!(res.mime_type, "image/png");
+        assert_eq!((res.width, res.height), (400, 300));
+        assert_eq!(res.appearance, "light");
+        assert_eq!(&res.bytes[0..4], b"\x89PNG");
+        let decoded = image::load_from_memory(&res.bytes).unwrap().to_rgb8();
+        assert_eq!(decoded.get_pixel(10, 10), &Rgb([241, 244, 249]));
+
+        // Portrait maxWidth bounds width (not height).
+        let portrait_opts = parse_image_process_options(&json!({
+            "maxWidth": 200
+        }))
+        .unwrap();
+        let portrait = process_rgb_pixels(&rgb, w, h, &portrait_opts, 80).unwrap();
+        assert!(!portrait.cropped);
+        assert_eq!(portrait.mime_type, "image/jpeg");
+        assert_eq!((portrait.width, portrait.height), (200, 300));
+    }
+
+    #[test]
+    fn process_image_bytes_with_hint_skips_decode_on_passthrough() {
+        let sentinel = b"not-a-real-jpeg-passthrough";
+        let opts = ImageProcessOptions::default();
+        let res = process_image_bytes_with_hint(
+            sentinel,
+            "image/jpeg",
+            Some((1440, 900)),
+            Some("dark"),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(res.bytes, sentinel);
+        assert_eq!((res.width, res.height), (1440, 900));
+        assert_eq!(res.appearance, "dark");
+        assert!(!res.cropped);
     }
 }

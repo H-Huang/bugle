@@ -17,6 +17,33 @@ pub struct CapturedFrame {
     pub thumb_base64: Option<String>,
     pub image_hash: u64,
     pub saved_path: Option<String>,
+    /// Visual dark/light appearance (`"dark"`, `"light"`, or `"mixed"`) computed directly
+    /// from the raw captured framebuffer (~2µs) so downstream callers never have to decode
+    /// JPEG just to inspect appearance.
+    pub appearance: Option<&'static str>,
+}
+
+/// Unencoded packed RGB24 pixels captured from a window, used to crop/resize/encode
+/// in a single pass without an intermediate JPEG encode → decode round-trip.
+#[derive(Debug, Clone)]
+pub struct RawCapturedRgb {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+    pub image_hash: u64,
+}
+
+/// Outcome of a privacy-guarded raw RGB window capture prior to image encoding.
+#[derive(Debug, Clone)]
+pub enum RawWindowCaptureOutcome {
+    Captured {
+        window: VisibleWindowInfo,
+        pixels: RawCapturedRgb,
+    },
+    Blocked {
+        window: VisibleWindowInfo,
+        reason: String,
+    },
 }
 
 impl CapturedFrame {
@@ -600,6 +627,9 @@ impl DefaultScreenCapturer {
         is_bgra: bool,
         image_hash: u64,
     ) -> Result<CapturedFrame> {
+        let appearance =
+            Some(detect_strided_pixels_appearance(pixels, orig_w, orig_h, 4, row_stride, is_bgra));
+
         #[cfg(target_os = "macos")]
         if self.max_dimension == 0 || (orig_w <= self.max_dimension && orig_h <= self.max_dimension) {
             if let Some(bytes) = crate::macos_ffi::macos_encode_strided_rgba_jpeg(
@@ -629,6 +659,7 @@ impl DefaultScreenCapturer {
                     thumb_base64,
                     image_hash,
                     saved_path,
+                    appearance,
                 });
             }
         }
@@ -654,6 +685,7 @@ impl DefaultScreenCapturer {
             thumb_base64,
             image_hash,
             saved_path,
+            appearance,
         })
     }
 
@@ -719,12 +751,17 @@ impl DefaultScreenCapturer {
             .ok_or_else(|| anyhow!("target window not found for capture"))
     }
 
-    fn save_window_snapshot(&self, bytes: &[u8]) -> Option<String> {
+    pub fn save_window_snapshot_bytes(&self, bytes: &[u8], ext: &str) -> Option<String> {
         if let Err(err) = create_private_dir_all(&self.snapshot_dir) {
             tracing::warn!(%err, "failed to create snapshot directory");
             return None;
         }
-        let filename = format!("win-{}.jpg", chrono::Utc::now().timestamp_millis());
+        let ext = match ext {
+            "png" => "png",
+            _ => "jpg",
+        };
+        let seq = SNAPSHOT_SAVE_COUNT.fetch_add(1, Ordering::Relaxed);
+        let filename = format!("win-{}-{seq}.{ext}", chrono::Utc::now().timestamp_millis());
         let path = self.snapshot_dir.join(filename);
         if let Err(err) = write_private_bytes(&path, bytes) {
             tracing::warn!(%err, "failed to persist targeted window screenshot");
@@ -732,6 +769,10 @@ impl DefaultScreenCapturer {
         }
         prune_old_files_with_prefix(&self.snapshot_dir, "win-", 24);
         Some(path.to_string_lossy().into_owned())
+    }
+
+    fn save_window_snapshot(&self, bytes: &[u8]) -> Option<String> {
+        self.save_window_snapshot_bytes(bytes, "jpg")
     }
 
     #[cfg(target_os = "macos")]
@@ -788,15 +829,16 @@ impl DefaultScreenCapturer {
         best.map(|(_, chosen)| chosen)
     }
 
-    /// Captures a specific visible window across any connected display using `selector`
-    /// (`windowId`, `appName`, and/or `title`), evaluating `privacy_check(&window_info)`
-    /// **before** reading a single pixel. Does not steal keyboard focus or overwrite `latest.jpg`.
-    pub fn capture_window_by_selector_guarded<F>(
+    /// Captures a specific visible window across any connected display as unencoded packed RGB24
+    /// pixels (`RawCapturedRgb`), evaluating `privacy_check(&window_info)` **before** reading a
+    /// single pixel. Callers can crop, resize, and encode once (JPEG or lossless PNG) with zero
+    /// intermediate JPEG encode/decode round-trip.
+    pub fn capture_window_by_selector_pixels_guarded<F>(
         &self,
         selector: &WindowCaptureSelector,
         active_window: Option<&ActiveWindowInfo>,
         privacy_check: F,
-    ) -> Result<WindowCaptureOutcome>
+    ) -> Result<RawWindowCaptureOutcome>
     where
         F: FnOnce(&VisibleWindowInfo) -> Option<String>,
     {
@@ -813,7 +855,7 @@ impl DefaultScreenCapturer {
                 };
                 let window_info = infos[best_idx].clone();
                 if let Some(reason) = privacy_check(&window_info) {
-                    return Ok(WindowCaptureOutcome::Blocked {
+                    return Ok(RawWindowCaptureOutcome::Blocked {
                         window: window_info,
                         reason,
                     });
@@ -836,20 +878,13 @@ impl DefaultScreenCapturer {
                         is_bgra,
                         self.max_dimension,
                     );
-                    let thumb_base64 = encode_thumbnail_base64_from_rgb(&rgb, width, height, 380, 68);
-                    let bytes = encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality)?;
-                    let saved_path = self.save_window_snapshot(&bytes);
-
-                    return Ok(WindowCaptureOutcome::Captured {
+                    return Ok(RawWindowCaptureOutcome::Captured {
                         window: window_info,
-                        frame: CapturedFrame {
+                        pixels: RawCapturedRgb {
                             width,
                             height,
-                            mime_type: "image/jpeg".to_string(),
-                            bytes,
-                            thumb_base64,
+                            rgb,
                             image_hash,
-                            saved_path,
                         },
                     });
                 }
@@ -882,20 +917,13 @@ impl DefaultScreenCapturer {
                     false,
                     self.max_dimension,
                 );
-                let thumb_base64 = encode_thumbnail_base64_from_rgb(&rgb, width, height, 380, 68);
-                let bytes = encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality)?;
-                let saved_path = self.save_window_snapshot(&bytes);
-
-                return Ok(WindowCaptureOutcome::Captured {
+                return Ok(RawWindowCaptureOutcome::Captured {
                     window: window_info,
-                    frame: CapturedFrame {
+                    pixels: RawCapturedRgb {
                         width,
                         height,
-                        mime_type: "image/jpeg".to_string(),
-                        bytes,
-                        thumb_base64,
+                        rgb,
                         image_hash,
-                        saved_path,
                     },
                 });
             }
@@ -923,7 +951,7 @@ impl DefaultScreenCapturer {
 
         let (window_info, chosen) = candidates.swap_remove(best_idx);
         if let Some(reason) = privacy_check(&window_info) {
-            return Ok(WindowCaptureOutcome::Blocked {
+            return Ok(RawWindowCaptureOutcome::Blocked {
                 window: window_info,
                 reason,
             });
@@ -945,22 +973,68 @@ impl DefaultScreenCapturer {
             false,
             self.max_dimension,
         );
-        let thumb_base64 = encode_thumbnail_base64_from_rgb(&rgb, width, height, 380, 68);
-        let bytes = encode_rgb_jpeg(&rgb, width, height, self.jpeg_quality)?;
-        let saved_path = self.save_window_snapshot(&bytes);
-
-        Ok(WindowCaptureOutcome::Captured {
+        Ok(RawWindowCaptureOutcome::Captured {
             window: window_info,
-            frame: CapturedFrame {
+            pixels: RawCapturedRgb {
                 width,
                 height,
-                mime_type: "image/jpeg".to_string(),
-                bytes,
-                thumb_base64,
+                rgb,
                 image_hash,
-                saved_path,
             },
         })
+    }
+
+    /// Captures a specific visible window across any connected display using `selector`
+    /// (`windowId`, `appName`, and/or `title`), evaluating `privacy_check(&window_info)`
+    /// **before** reading a single pixel. Does not steal keyboard focus or overwrite `latest.jpg`.
+    pub fn capture_window_by_selector_guarded<F>(
+        &self,
+        selector: &WindowCaptureSelector,
+        active_window: Option<&ActiveWindowInfo>,
+        privacy_check: F,
+    ) -> Result<WindowCaptureOutcome>
+    where
+        F: FnOnce(&VisibleWindowInfo) -> Option<String>,
+    {
+        match self.capture_window_by_selector_pixels_guarded(selector, active_window, privacy_check)? {
+            RawWindowCaptureOutcome::Blocked { window, reason } => {
+                Ok(WindowCaptureOutcome::Blocked { window, reason })
+            }
+            RawWindowCaptureOutcome::Captured { window, pixels } => {
+                let appearance = Some(detect_rgb_appearance(
+                    &pixels.rgb,
+                    pixels.width,
+                    pixels.height,
+                ));
+                let thumb_base64 = encode_thumbnail_base64_from_rgb(
+                    &pixels.rgb,
+                    pixels.width,
+                    pixels.height,
+                    380,
+                    68,
+                );
+                let bytes = encode_rgb_jpeg(
+                    &pixels.rgb,
+                    pixels.width,
+                    pixels.height,
+                    self.jpeg_quality,
+                )?;
+                let saved_path = self.save_window_snapshot(&bytes);
+                Ok(WindowCaptureOutcome::Captured {
+                    window,
+                    frame: CapturedFrame {
+                        width: pixels.width,
+                        height: pixels.height,
+                        mime_type: "image/jpeg".to_string(),
+                        bytes,
+                        thumb_base64,
+                        image_hash: pixels.image_hash,
+                        saved_path,
+                        appearance,
+                    },
+                })
+            }
+        }
     }
 
     /// Captures a single specific window cropped to its bounds, evaluating
@@ -1389,7 +1463,9 @@ pub fn capture_fast_preview_excluding(
     Ok((thumb_b64, orig_w, orig_h))
 }
 
-fn encode_rgb_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
+/// Encodes packed RGB24 pixels to JPEG using hardware-accelerated Apple ImageIO on macOS
+/// and `image::codecs::jpeg::JpegEncoder` on other platforms.
+pub fn encode_rgb_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
     if w == 0 || h == 0 || rgb.len() < (w as usize) * (h as usize) * 3 {
         return Err(anyhow!("invalid RGB buffer for JPEG encoding"));
     }
@@ -1634,6 +1710,57 @@ pub fn encode_thumbnail_base64(img: &DynamicImage, max_dim: u32, quality: u8) ->
             encode_thumbnail_base64_from_rgb(rgb.as_raw(), w, h, max_dim, quality)
         }
     }
+}
+
+/// Estimates visual dark/light appearance directly from strided RGB/RGBA/BGRA pixels
+/// by sampling an 18×12 uniform grid and taking the median Rec.709 luminance (~2µs).
+pub fn detect_strided_pixels_appearance(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    bpp: usize,
+    row_stride: usize,
+    is_bgra: bool,
+) -> &'static str {
+    if width == 0 || height == 0 || (bpp != 3 && bpp != 4) {
+        return "unknown";
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let min_row = w * bpp;
+    if row_stride < min_row || pixels.len() < (h - 1) * row_stride + min_row {
+        return "unknown";
+    }
+    let (r_off, g_off, b_off) = if is_bgra { (2, 1, 0) } else { (0, 1, 2) };
+    let cols = 18usize.min(w);
+    let rows = 12usize.min(h);
+    let mut lumas = Vec::with_capacity(cols * rows);
+    for r in 0..rows {
+        let y = (r * h / rows).min(h - 1);
+        let row = &pixels[y * row_stride..y * row_stride + min_row];
+        for c in 0..cols {
+            let x = (c * w / cols).min(w - 1) * bpp;
+            let luma = (0.2126 * row[x + r_off] as f32
+                + 0.7152 * row[x + g_off] as f32
+                + 0.0722 * row[x + b_off] as f32)
+                / 255.0;
+            lumas.push(luma);
+        }
+    }
+    lumas.sort_by(|a, b| a.total_cmp(b));
+    let median = lumas[lumas.len() / 2];
+    if median < 0.44 {
+        "dark"
+    } else if median > 0.56 {
+        "light"
+    } else {
+        "mixed"
+    }
+}
+
+/// Estimates visual dark/light appearance directly from packed RGB24 pixels (~2µs).
+pub fn detect_rgb_appearance(rgb: &[u8], width: u32, height: u32) -> &'static str {
+    detect_strided_pixels_appearance(rgb, width, height, 3, width as usize * 3, false)
 }
 
 /// Computes a 64-bit difference hash (dHash) directly from packed RGB (`bpp=3`) or RGBA (`bpp=4`)
@@ -2223,5 +2350,49 @@ mod tests {
             b"frame-two-bytes"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_appearance_handles_rgb_bgra_stride_and_empty_guards() {
+        // Dark RGB
+        let dark_rgb: Vec<u8> = [12u8, 18, 30].repeat(40 * 30);
+        assert_eq!(detect_rgb_appearance(&dark_rgb, 40, 30), "dark");
+
+        // Light RGB
+        let light_rgb: Vec<u8> = [245u8, 248, 252].repeat(40 * 30);
+        assert_eq!(detect_rgb_appearance(&light_rgb, 40, 30), "light");
+
+        // Mid-gray RGB -> mixed
+        let mid_rgb: Vec<u8> = [128u8, 128, 128].repeat(40 * 30);
+        assert_eq!(detect_rgb_appearance(&mid_rgb, 40, 30), "mixed");
+
+        // Padded BGRA buffer: pure blue (B=255, G=0, R=0) has Rec.709 luma ~0.072 -> "dark",
+        // whereas pure green (B=0, G=255, R=0) has Rec.709 luma ~0.715 -> "light".
+        let w = 20u32;
+        let h = 16u32;
+        let stride = (w as usize * 4) + 16;
+        let mut bgra_blue = vec![0u8; stride * h as usize];
+        let mut bgra_green = vec![0u8; stride * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                bgra_blue[off] = 255; // B
+                bgra_blue[off + 3] = 255; // A
+                bgra_green[off + 1] = 255; // G
+                bgra_green[off + 3] = 255; // A
+            }
+        }
+        assert_eq!(
+            detect_strided_pixels_appearance(&bgra_blue, w, h, 4, stride, true),
+            "dark"
+        );
+        assert_eq!(
+            detect_strided_pixels_appearance(&bgra_green, w, h, 4, stride, true),
+            "light"
+        );
+
+        // Guard against invalid/empty buffers
+        assert_eq!(detect_rgb_appearance(&[], 0, 0), "unknown");
+        assert_eq!(detect_rgb_appearance(&[0u8; 3], 10, 10), "unknown");
     }
 }

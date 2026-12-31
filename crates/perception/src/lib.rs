@@ -34,10 +34,11 @@ pub use audio::{
     SystemAudioHandle, SystemAudioStatus, VadWakeSnapshot, DEV_RING_CAPACITY_SAMPLES,
 };
 pub use capture::{
-    capture_fast_preview_excluding, compute_dhash, compute_dhash_pixels, downsample_pixels_to_rgb,
-    hamming_distance, list_visible_windows, mask_excluded_window_rects, select_best_window_index,
-    CaptureProbe, CapturedFrame, DefaultScreenCapturer, ExcludedWindow, ScreenCapturer,
-    WindowCaptureOutcome,
+    capture_fast_preview_excluding, compute_dhash, compute_dhash_pixels, detect_rgb_appearance,
+    detect_strided_pixels_appearance, downsample_pixels_to_rgb, encode_rgb_jpeg, hamming_distance,
+    list_visible_windows, mask_excluded_window_rects, select_best_window_index, CaptureProbe,
+    CapturedFrame, DefaultScreenCapturer, ExcludedWindow, RawCapturedRgb, RawWindowCaptureOutcome,
+    ScreenCapturer, WindowCaptureOutcome,
 };
 
 /// Returns the single process-wide ONNX Runtime [`ort::environment::Environment`].

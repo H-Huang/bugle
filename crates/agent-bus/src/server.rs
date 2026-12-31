@@ -13,7 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
 use perception::{
     list_visible_windows as perception_list_visible_windows, CapturedFrame, DefaultOcrEngine,
-    DefaultScreenCapturer, DefaultWindowInspector, OcrEngine, WindowCaptureOutcome,
+    DefaultScreenCapturer, DefaultWindowInspector, OcrEngine, RawWindowCaptureOutcome,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -256,6 +256,18 @@ pub type CaptureWindowCallback = Arc<
         + Sync,
 >;
 
+/// Single-pass targeted window capture callback that receives MCP `ImageProcessOptions`
+/// directly so raw captured pixels are cropped, resized, and encoded once (no JPEG
+/// encode -> decode -> re-encode round-trip). Returns `(result, frame, cropped)`.
+pub type CaptureWindowWithOptionsCallback = Arc<
+    dyn Fn(
+            WindowCaptureSelector,
+            crate::image_ops::ImageProcessOptions,
+        ) -> Result<(TargetedWindowCaptureResult, Option<CapturedFrame>, bool)>
+        + Send
+        + Sync,
+>;
+
 pub type ListBrowserTabsCallback =
     Arc<dyn Fn(&[String]) -> Vec<shared_types::BrowserTabInfo> + Send + Sync>;
 
@@ -310,26 +322,36 @@ pub fn list_visible_windows_with_privacy(
 }
 
 /// Captures a specific visible window across any display while enforcing `PrivacyGuard`
-/// *before* reading any pixels, plus optional on-device OCR.
-pub fn capture_window_with_privacy(
+/// *before* reading any pixels, applying `image_opts` (crop, maxWidth, JPEG/lossless PNG)
+/// in a single pass directly on raw RGB pixels with zero intermediate JPEG round-trip.
+/// Returns `(result, frame, cropped)`.
+pub fn capture_window_with_privacy_and_options(
     selector: &WindowCaptureSelector,
     privacy: &PrivacyConfig,
     enable_ocr: bool,
     snapshot_dir: std::path::PathBuf,
-) -> Result<(TargetedWindowCaptureResult, Option<CapturedFrame>)> {
+    image_opts: &crate::image_ops::ImageProcessOptions,
+) -> Result<(TargetedWindowCaptureResult, Option<CapturedFrame>, bool)> {
     let active = perception::window::inspect_focused_window_basic();
+    // When cropping a sub-region, capture up to 2880px (or requested maxWidth, min 1440px)
+    // so the cropped output retains Retina clarity before any final resize.
+    let capture_max_dim = if image_opts.crop.is_some() {
+        image_opts.max_width.unwrap_or(2048).clamp(1440, 2880)
+    } else {
+        image_opts.max_width.unwrap_or(1440)
+    };
     let capturer = DefaultScreenCapturer {
-        max_dimension: 1440,
+        max_dimension: capture_max_dim,
         jpeg_quality: 80,
         snapshot_dir,
         max_saved_files: usize::MAX,
     };
-    let outcome = capturer.capture_window_by_selector_guarded(selector, Some(&active), |w| {
+    let outcome = capturer.capture_window_by_selector_pixels_guarded(selector, Some(&active), |w| {
         context_engine::PrivacyGuard::check(&w.to_active_window_info(), privacy)
     })?;
 
     match outcome {
-        WindowCaptureOutcome::Blocked { mut window, reason } => {
+        RawWindowCaptureOutcome::Blocked { mut window, reason } => {
             window.window_title = "[redacted]".to_string();
             window.url = None;
             Ok((
@@ -345,9 +367,24 @@ pub fn capture_window_with_privacy(
                     redaction_reason: Some(reason),
                 },
                 None,
+                false,
             ))
         }
-        WindowCaptureOutcome::Captured { mut window, frame } => {
+        RawWindowCaptureOutcome::Captured { mut window, pixels } => {
+            let processed = crate::image_ops::process_rgb_pixels(
+                &pixels.rgb,
+                pixels.width,
+                pixels.height,
+                image_opts,
+                capturer.jpeg_quality,
+            )?;
+            let ext = if processed.mime_type.eq_ignore_ascii_case("image/png") {
+                "png"
+            } else {
+                "jpg"
+            };
+            let saved_path = capturer.save_window_snapshot_bytes(&processed.bytes, ext);
+
             if window.url.is_none() && !window.is_private {
                 let tabs = list_browser_tabs_with_privacy(privacy, &[window.app_name.clone()]);
                 perception::enrich_visible_windows_with_browser_urls(
@@ -365,7 +402,7 @@ pub fn capture_window_with_privacy(
             let ocr_text = if enable_ocr && selector.run_ocr {
                 let ocr = DefaultOcrEngine;
                 let raw = ocr
-                    .extract_text(&frame.bytes)
+                    .extract_text(&processed.bytes)
                     .ok()
                     .flatten()
                     .unwrap_or_default();
@@ -373,20 +410,48 @@ pub fn capture_window_with_privacy(
             } else {
                 String::new()
             };
+            let frame = CapturedFrame {
+                width: processed.width,
+                height: processed.height,
+                mime_type: processed.mime_type.clone(),
+                bytes: processed.bytes,
+                thumb_base64: None,
+                image_hash: pixels.image_hash,
+                saved_path: saved_path.clone(),
+                appearance: Some(processed.appearance),
+            };
             let result = TargetedWindowCaptureResult {
                 window,
                 timestamp: Utc::now(),
                 ocr_text,
-                screenshot_path: frame.saved_path.clone(),
+                screenshot_path: saved_path,
                 screenshot_mime: Some(frame.mime_type.clone()),
                 screenshot_width: Some(frame.width),
                 screenshot_height: Some(frame.height),
                 redacted: false,
                 redaction_reason: None,
             };
-            Ok((result, Some(frame)))
+            Ok((result, Some(frame), processed.cropped))
         }
     }
+}
+
+/// Captures a specific visible window across any display while enforcing `PrivacyGuard`
+/// *before* reading any pixels, plus optional on-device OCR.
+pub fn capture_window_with_privacy(
+    selector: &WindowCaptureSelector,
+    privacy: &PrivacyConfig,
+    enable_ocr: bool,
+    snapshot_dir: std::path::PathBuf,
+) -> Result<(TargetedWindowCaptureResult, Option<CapturedFrame>)> {
+    let (res, frame, _) = capture_window_with_privacy_and_options(
+        selector,
+        privacy,
+        enable_ocr,
+        snapshot_dir,
+        &crate::image_ops::ImageProcessOptions::default(),
+    )?;
+    Ok((res, frame))
 }
 
 const MAX_CARD_ID_CHARS: usize = 128;
@@ -433,6 +498,7 @@ pub struct BusServerState {
     pub on_runtime_status: Option<RuntimeStatusCallback>,
     pub on_foreground_busy: Option<ForegroundBusyCallback>,
     pub on_capture_window: CaptureWindowCallback,
+    pub on_capture_window_with_opts: Option<CaptureWindowWithOptionsCallback>,
     pub(crate) visible_windows_cache: VisibleWindowsCache,
     pub clips_dir: Arc<RwLock<Option<String>>>,
     pub mcp_usage: Arc<RwLock<McpUsageStats>>,
@@ -489,6 +555,17 @@ impl BusServerState {
                 store_for_win_cap.frames_dir().to_path_buf(),
             )
         });
+        let store_for_win_cap_opts = store.clone();
+        let default_capture_window_with_opts_cb: CaptureWindowWithOptionsCallback =
+            Arc::new(move |selector, image_opts| {
+                capture_window_with_privacy_and_options(
+                    &selector,
+                    &PrivacyConfig::default(),
+                    true,
+                    store_for_win_cap_opts.frames_dir().to_path_buf(),
+                    &image_opts,
+                )
+            });
 
         let default_tools_dir = dirs::config_dir()
             .unwrap_or_else(std::env::temp_dir)
@@ -519,6 +596,7 @@ impl BusServerState {
             on_runtime_status: None,
             on_foreground_busy: None,
             on_capture_window: default_capture_window_cb,
+            on_capture_window_with_opts: Some(default_capture_window_with_opts_cb),
             visible_windows_cache: Arc::new(RwLock::new(None)),
             clips_dir: Arc::new(RwLock::new(None)),
             mcp_usage: Arc::new(RwLock::new(McpUsageStats::default())),
@@ -657,6 +735,17 @@ impl BusServerState {
     ) -> Self {
         self.on_list_windows = on_list_windows;
         self.on_capture_window = on_capture_window;
+        // Clear the default single-pass callback so custom `on_capture_window` callbacks
+        // are honored unless `with_window_capture_with_options_callback` is also wired.
+        self.on_capture_window_with_opts = None;
+        self
+    }
+
+    pub fn with_window_capture_with_options_callback(
+        mut self,
+        on_capture_window_with_opts: CaptureWindowWithOptionsCallback,
+    ) -> Self {
+        self.on_capture_window_with_opts = Some(on_capture_window_with_opts);
         self
     }
 
@@ -2516,13 +2605,21 @@ struct EncodedMcpImage {
     appearance: &'static str,
 }
 
-fn encode_processed_mcp_image(
+fn encode_processed_mcp_image_with_hint(
     raw_bytes: &[u8],
     orig_mime: &str,
+    known_dims: Option<(u32, u32)>,
+    known_appearance: Option<&'static str>,
     opts: &crate::image_ops::ImageProcessOptions,
 ) -> EncodedMcpImage {
     use base64::Engine;
-    match crate::image_ops::process_image_bytes(raw_bytes, orig_mime, opts) {
+    match crate::image_ops::process_image_bytes_with_hint(
+        raw_bytes,
+        orig_mime,
+        known_dims,
+        known_appearance,
+        opts,
+    ) {
         Ok(proc_img) => EncodedMcpImage {
             base64: base64::engine::general_purpose::STANDARD.encode(&proc_img.bytes),
             mime_type: proc_img.mime_type,
@@ -2534,12 +2631,20 @@ fn encode_processed_mcp_image(
         Err(_) => EncodedMcpImage {
             base64: base64::engine::general_purpose::STANDARD.encode(raw_bytes),
             mime_type: orig_mime.to_string(),
-            width: 0,
-            height: 0,
+            width: known_dims.map(|(w, _)| w).unwrap_or(0),
+            height: known_dims.map(|(_, h)| h).unwrap_or(0),
             cropped: false,
-            appearance: perception::detect_system_appearance(),
+            appearance: known_appearance.unwrap_or_else(perception::detect_system_appearance),
         },
     }
+}
+
+fn encode_processed_mcp_image(
+    raw_bytes: &[u8],
+    orig_mime: &str,
+    opts: &crate::image_ops::ImageProcessOptions,
+) -> EncodedMcpImage {
+    encode_processed_mcp_image_with_hint(raw_bytes, orig_mime, None, None, opts)
 }
 
 async fn fetch_visible_windows_cached(
@@ -2595,7 +2700,7 @@ async fn resolve_single_snapshot_frame_for_mcp(
         let summary = moment.to_summary(Utc::now(), None);
         let mut meta = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
         let mut image_block = None;
-        let mut appearance = perception::detect_system_appearance();
+        let mut appearance: Option<&'static str> = None;
         if !moment.image_bytes.is_empty() {
             if include_image {
                 let raw = moment.image_bytes.clone();
@@ -2605,7 +2710,7 @@ async fn resolve_single_snapshot_frame_for_mcp(
                 })
                 .await
                 .map_err(|e| format!("image processing join error: {e}"))?;
-                appearance = encoded.appearance;
+                appearance = Some(encoded.appearance);
                 if let Some(obj) = meta.as_object_mut() {
                     if encoded.width > 0 && encoded.height > 0 {
                         obj.insert("width".into(), json!(encoded.width));
@@ -2623,9 +2728,10 @@ async fn resolve_single_snapshot_frame_for_mcp(
                 }));
             } else if let Some(det) = crate::image_ops::detect_image_bytes_appearance(&moment.image_bytes)
             {
-                appearance = det;
+                appearance = Some(det);
             }
         }
+        let appearance = appearance.unwrap_or_else(perception::detect_system_appearance);
         if let Some(obj) = meta.as_object_mut() {
             obj.insert("appearance".into(), json!(appearance));
         }
@@ -2643,7 +2749,7 @@ async fn resolve_single_snapshot_frame_for_mcp(
     }
     let mut meta = lean_snapshot_json(&snap, DEFAULT_MCP_MAX_TEXT_CHARS);
     let mut image_block = None;
-    let mut appearance = perception::detect_system_appearance();
+    let mut appearance: Option<&'static str> = None;
     if let Some(path) = snap.screenshot_path.clone() {
         let store = state.store.clone();
         let safe_path =
@@ -2663,7 +2769,7 @@ async fn resolve_single_snapshot_frame_for_mcp(
                     })
                     .await
                     .map_err(|e| format!("image processing join error: {e}"))?;
-                    appearance = encoded.appearance;
+                    appearance = Some(encoded.appearance);
                     if let Some(obj) = meta.as_object_mut() {
                         if encoded.width > 0 && encoded.height > 0 {
                             obj.insert("screenshotWidth".into(), json!(encoded.width));
@@ -2680,11 +2786,12 @@ async fn resolve_single_snapshot_frame_for_mcp(
                         "mimeType": encoded.mime_type
                     }));
                 } else if let Some(det) = crate::image_ops::detect_image_bytes_appearance(&bytes) {
-                    appearance = det;
+                    appearance = Some(det);
                 }
             }
         }
     }
+    let appearance = appearance.unwrap_or_else(perception::detect_system_appearance);
     if let Some(obj) = meta.as_object_mut() {
         obj.insert("appearance".into(), json!(appearance));
     }
@@ -2760,7 +2867,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 }
             }
 
-            let mut appearance = perception::detect_system_appearance();
+            let mut appearance: Option<&'static str> = None;
             let mut image_block: Option<Value> = None;
             if include_image {
                 if let Some(ref snap) = latest {
@@ -2778,7 +2885,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                                     if let Some(det) =
                                         crate::image_ops::detect_image_bytes_appearance(&bytes)
                                     {
-                                        appearance = det;
+                                        appearance = Some(det);
                                     }
                                     use base64::Engine;
                                     let b64 =
@@ -2798,6 +2905,7 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                     }
                 }
             }
+            let appearance = appearance.unwrap_or_else(perception::detect_system_appearance);
             payload.insert("appearance".into(), json!(appearance));
 
             let mut content = vec![json!({
@@ -3079,24 +3187,79 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                 .map_err(|e| json!({ "code": -32603, "message": format!("capture semaphore closed: {e}") }))?;
 
             if selector.has_target() {
-                let cb = state.on_capture_window.clone();
-                let (result, frame) = tokio::task::spawn_blocking(move || cb(selector))
-                    .await
-                    .map_err(|e| json!({ "code": -32603, "message": format!("targeted capture join error: {e}") }))?
-                    .map_err(|e| json!({ "code": -32603, "message": format!("targeted capture failed: {e}") }))?;
+                let (result, frame, pre_processed, pre_cropped) =
+                    if let Some(ref cb_opts) = state.on_capture_window_with_opts {
+                        let cb = cb_opts.clone();
+                        let (r, f, cropped) =
+                            tokio::task::spawn_blocking(move || cb(selector, image_opts))
+                                .await
+                                .map_err(|e| {
+                                    json!({ "code": -32603, "message": format!("targeted capture join error: {e}") })
+                                })?
+                                .map_err(|e| {
+                                    json!({ "code": -32603, "message": format!("targeted capture failed: {e}") })
+                                })?;
+                        (r, f, true, cropped)
+                    } else {
+                        let cb = state.on_capture_window.clone();
+                        let (r, f) = tokio::task::spawn_blocking(move || cb(selector))
+                            .await
+                            .map_err(|e| {
+                                json!({ "code": -32603, "message": format!("targeted capture join error: {e}") })
+                            })?
+                            .map_err(|e| {
+                                json!({ "code": -32603, "message": format!("targeted capture failed: {e}") })
+                            })?;
+                        (r, f, false, false)
+                    };
 
                 let mut meta = lean_targeted_capture_json(&result, DEFAULT_MCP_MAX_TEXT_CHARS);
-                let mut appearance = perception::detect_system_appearance();
+                let mut appearance: Option<&'static str> = None;
                 let mut image_block = None;
                 if !result.redacted {
                     if let Some(f) = frame {
-                        if include_image {
+                        if pre_processed {
+                            // Single-pass path: frame was already cropped, resized, and encoded
+                            // once directly from raw RGB pixels (no JPEG decode / re-encode).
+                            appearance = f
+                                .appearance
+                                .or_else(|| crate::image_ops::detect_image_bytes_appearance(&f.bytes));
+                            if let Some(obj) = meta.as_object_mut() {
+                                if f.width > 0 && f.height > 0 {
+                                    obj.insert("screenshotWidth".into(), json!(f.width));
+                                    obj.insert("screenshotHeight".into(), json!(f.height));
+                                }
+                                obj.insert("screenshotMime".into(), json!(f.mime_type));
+                                if pre_cropped {
+                                    obj.insert("cropped".into(), json!(true));
+                                }
+                            }
+                            if include_image {
+                                let mime = f.mime_type.clone();
+                                let b64 = tokio::task::spawn_blocking(move || f.to_base64())
+                                    .await
+                                    .map_err(|e| {
+                                        json!({ "code": -32603, "message": format!("image base64 join error: {e}") })
+                                    })?;
+                                image_block = Some(json!({
+                                    "type": "image",
+                                    "data": b64,
+                                    "mimeType": mime
+                                }));
+                            }
+                        } else if include_image {
                             let encoded = tokio::task::spawn_blocking(move || {
-                                encode_processed_mcp_image(&f.bytes, &f.mime_type, &image_opts)
+                                encode_processed_mcp_image_with_hint(
+                                    &f.bytes,
+                                    &f.mime_type,
+                                    Some((f.width, f.height)),
+                                    f.appearance,
+                                    &image_opts,
+                                )
                             })
                             .await
                             .map_err(|e| json!({ "code": -32603, "message": format!("image processing join error: {e}") }))?;
-                            appearance = encoded.appearance;
+                            appearance = Some(encoded.appearance);
                             if let Some(obj) = meta.as_object_mut() {
                                 if encoded.width > 0 && encoded.height > 0 {
                                     obj.insert("screenshotWidth".into(), json!(encoded.width));
@@ -3112,13 +3275,14 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                                 "data": encoded.base64,
                                 "mimeType": encoded.mime_type
                             }));
-                        } else if let Some(det) =
-                            crate::image_ops::detect_image_bytes_appearance(&f.bytes)
-                        {
-                            appearance = det;
+                        } else {
+                            appearance = f
+                                .appearance
+                                .or_else(|| crate::image_ops::detect_image_bytes_appearance(&f.bytes));
                         }
                     }
                 }
+                let appearance = appearance.unwrap_or_else(perception::detect_system_appearance);
                 if let Some(obj) = meta.as_object_mut() {
                     obj.insert("appearance".into(), json!(appearance));
                 }
@@ -3148,17 +3312,23 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
 
             let (snapshot, frame) = capture_res;
             let mut meta = lean_snapshot_json(&snapshot, DEFAULT_MCP_MAX_TEXT_CHARS);
-            let mut appearance = perception::detect_system_appearance();
+            let mut appearance: Option<&'static str> = None;
             let mut image_block = None;
             if !snapshot.redacted {
                 if let Some(f) = frame {
                     if include_image {
                         let encoded = tokio::task::spawn_blocking(move || {
-                            encode_processed_mcp_image(&f.bytes, &f.mime_type, &image_opts)
+                            encode_processed_mcp_image_with_hint(
+                                &f.bytes,
+                                &f.mime_type,
+                                Some((f.width, f.height)),
+                                f.appearance,
+                                &image_opts,
+                            )
                         })
                         .await
                         .map_err(|e| json!({ "code": -32603, "message": format!("image processing join error: {e}") }))?;
-                        appearance = encoded.appearance;
+                        appearance = Some(encoded.appearance);
                         if let Some(obj) = meta.as_object_mut() {
                             if encoded.width > 0 && encoded.height > 0 {
                                 obj.insert("screenshotWidth".into(), json!(encoded.width));
@@ -3174,13 +3344,14 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                             "data": encoded.base64,
                             "mimeType": encoded.mime_type
                         }));
-                    } else if let Some(det) =
-                        crate::image_ops::detect_image_bytes_appearance(&f.bytes)
-                    {
-                        appearance = det;
+                    } else {
+                        appearance = f
+                            .appearance
+                            .or_else(|| crate::image_ops::detect_image_bytes_appearance(&f.bytes));
                     }
                 }
             }
+            let appearance = appearance.unwrap_or_else(perception::detect_system_appearance);
             if let Some(obj) = meta.as_object_mut() {
                 obj.insert("appearance".into(), json!(appearance));
             }
@@ -3673,21 +3844,45 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                         };
                         let mut top_imgs: Vec<(String, EncodedMcpImage)> = Vec::new();
                         if include_top_images > 0 {
-                            for m in selected.iter().rev() {
-                                if m.image_bytes.is_empty() {
-                                    continue;
+                            let candidates: Vec<_> = selected
+                                .iter()
+                                .rev()
+                                .filter(|m| !m.image_bytes.is_empty())
+                                .take(include_top_images)
+                                .collect();
+                            if candidates.len() <= 1 {
+                                for m in candidates.into_iter().rev() {
+                                    let enc = encode_processed_mcp_image(
+                                        &m.image_bytes,
+                                        &m.image_mime,
+                                        &image_opts,
+                                    );
+                                    top_imgs.push((m.id.clone(), enc));
                                 }
-                                let enc = encode_processed_mcp_image(
-                                    &m.image_bytes,
-                                    &m.image_mime,
-                                    &image_opts,
-                                );
-                                top_imgs.push((m.id.clone(), enc));
-                                if top_imgs.len() >= include_top_images {
-                                    break;
-                                }
+                            } else {
+                                top_imgs = std::thread::scope(|scope| {
+                                    let handles: Vec<_> = candidates
+                                        .into_iter()
+                                        .rev()
+                                        .map(|m| {
+                                            scope.spawn(move || {
+                                                (
+                                                    m.id.clone(),
+                                                    encode_processed_mcp_image(
+                                                        &m.image_bytes,
+                                                        &m.image_mime,
+                                                        &image_opts,
+                                                    ),
+                                                )
+                                            })
+                                        })
+                                        .collect();
+                                    handles
+                                        .into_iter()
+                                        .filter_map(|h| h.join().ok())
+                                        .collect()
+                                });
                             }
-                            top_imgs.reverse();
                         }
                         return (summaries, sheet, top_imgs, "hot_ram_ring");
                     }
@@ -4119,13 +4314,18 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
                         "message": "snapshotIds/momentIds must contain between 1 and 4 non-empty IDs"
                     }));
                 }
+                let results = futures_util::future::join_all(ids.iter().map(|id| async move {
+                    let res =
+                        resolve_single_snapshot_frame_for_mcp(state, id, include_image, image_opts)
+                            .await;
+                    (id.clone(), res)
+                }))
+                .await;
                 let mut frames = Vec::with_capacity(ids.len());
                 let mut missing = Vec::new();
                 let mut image_blocks = Vec::new();
-                for id in ids {
-                    match resolve_single_snapshot_frame_for_mcp(state, &id, include_image, image_opts)
-                        .await
-                    {
+                for (id, res) in results {
+                    match res {
                         Ok((meta, img)) => {
                             frames.push(meta);
                             if let Some(block) = img {
@@ -5197,6 +5397,7 @@ mod tests {
                 thumb_base64: None,
                 image_hash: 42,
                 saved_path: Some("/tmp/win-test.jpg".into()),
+                appearance: None,
             };
             Ok((
                 TargetedWindowCaptureResult {
@@ -6563,6 +6764,7 @@ mod tests {
                         thumb_base64: None,
                         image_hash: 42,
                         saved_path: None,
+                        appearance: None,
                     }),
                 ))
             })),
@@ -6856,6 +7058,109 @@ mod tests {
         assert_eq!(cap_body["appearance"], "dark");
         assert_eq!(cap_body["cropped"], true);
         assert_eq!(cap_body["screenshotWidth"], 400);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_targeted_capture_uses_single_pass_options_callback_without_redecode() {
+        let store = Arc::new(ContextStore::default());
+        let cards = Arc::new(RwLock::new(Vec::new()));
+        let (tx, _) = broadcast::channel(16);
+
+        let sentinel_png = b"\x89PNG-single-pass-sentinel".to_vec();
+        let sentinel_clone = sentinel_png.clone();
+        let received_opts = Arc::new(RwLock::new(None));
+        let received_opts_cb = received_opts.clone();
+
+        let state = BusServerState::new("secret-token".into(), store, cards, tx, None)
+            .with_window_capture_with_options_callback(Arc::new(move |selector, opts| {
+                *received_opts_cb.write() = Some(opts);
+                let frame = CapturedFrame {
+                    width: 640,
+                    height: 360,
+                    mime_type: "image/png".into(),
+                    bytes: sentinel_clone.clone(),
+                    thumb_base64: None,
+                    image_hash: 7,
+                    saved_path: None,
+                    appearance: Some("light"),
+                };
+                Ok((
+                    TargetedWindowCaptureResult {
+                        window: VisibleWindowInfo {
+                            window_id: 91,
+                            app_name: selector.app_name.unwrap_or_else(|| "Google Chrome".into()),
+                            window_title: "Docs".into(),
+                            ..Default::default()
+                        },
+                        timestamp: Utc::now(),
+                        ocr_text: String::new(),
+                        screenshot_path: None,
+                        screenshot_mime: Some("image/png".into()),
+                        screenshot_width: Some(640),
+                        screenshot_height: Some(360),
+                        redacted: false,
+                        redaction_reason: None,
+                    },
+                    Some(frame),
+                    opts.crop.is_some(),
+                ))
+            }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state);
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let resp: serde_json::Value = client
+            .post(format!("http://{addr}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "capture_screen",
+                    "arguments": {
+                        "appName": "Google Chrome",
+                        "crop": "content",
+                        "maxWidth": 640,
+                        "format": "png"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let opts = received_opts.read().expect("single-pass callback must be invoked");
+        assert_eq!(opts.crop, Some(crate::image_ops::CropSpec::Content));
+        assert_eq!(opts.max_width, Some(640));
+        assert_eq!(opts.format, Some(crate::image_ops::ImageFormatOpt::Png));
+
+        let content = resp["result"]["content"].as_array().unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["appearance"], "light");
+        assert_eq!(meta["cropped"], true);
+        assert_eq!(meta["screenshotWidth"], 640);
+        assert_eq!(meta["screenshotMime"], "image/png");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        use base64::Engine;
+        let returned = base64::engine::general_purpose::STANDARD
+            .decode(content[1]["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            returned, sentinel_png,
+            "single-pass frame bytes must be passed through without re-encoding"
+        );
 
         handle.abort();
     }
