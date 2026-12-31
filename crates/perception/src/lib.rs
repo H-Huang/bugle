@@ -18,7 +18,6 @@ pub mod voice_dataset;
 pub mod voice_prompt;
 pub mod whisper;
 pub mod window;
-pub mod zoom_speaker;
 
 pub use audio::{
     check_always_on_raw_near_field, check_always_on_wake_rms, compute_rms, dedup_overlap_prefix,
@@ -164,15 +163,4 @@ pub use window::{
     start_interaction_monitor, truncate_context_label, AxFocusedContext, ClickedElementInfo,
     ContextEnricher, DefaultWindowInspector, InteractionEvent, InteractionKind, SelectedTextInfo,
     SelectionGesture, WindowContext, WindowInspector,
-};
-pub use zoom_speaker::{
-    classify_meeting_window, clean_speaker_name, crop_name_pill_rgb, detect_local_os_user_full_name,
-    detect_meeting_highlight_tiles_strided, detect_zoom_green_speaker_tiles,
-    extract_active_speaker_from_ax, extract_local_user_name_from_ax,
-    extract_meeting_snapshot_from_ax, extract_speaker_from_visual_frame, is_generic_speaker_label,
-    is_likely_conference_room_name, is_zoom_floating_window_title, is_zoom_meeting_window_title,
-    probe_meeting_ui_snapshot, probe_zoom_active_speaker, select_meeting_windows,
-    ActiveSpeakerSource, AxWindowTexts, DetectedActiveSpeaker, HighlightPalette, MeetingAppKind,
-    MeetingSpeakerAutoLabeler, MeetingSpeakerTimeline, MeetingUiSnapshot, SpeakerLabelUpdate,
-    TileRect, ZoomWindowInfo,
 };

@@ -154,7 +154,6 @@ pub(crate) fn shutdown_cleanup(state: &AppState) {
     state.call_mic_active.store(false, Ordering::SeqCst);
     state.meeting_auto_mic_active.store(false, Ordering::SeqCst);
     state.meeting_mic_user_muted.store(false, Ordering::SeqCst);
-    state.meeting_speaker_timeline.lock().clear();
     state.call_mic_draining_until_epoch.store(0, Ordering::SeqCst);
     state.call_interim_abort.store(true, Ordering::SeqCst);
     state.audio.set_external_sys_rms(0.0);
@@ -833,8 +832,6 @@ pub(crate) fn spawn_focused_window_poller(state: AppState) {
                                             .call_diarizer
                                             .lock()
                                             .set_source_scope(Some(media_scope.key.clone()));
-                                        state.call_speaker_labeler.lock().reset();
-                                        state.meeting_speaker_timeline.lock().clear();
                                         tracing::info!(
                                             media_scope = %media_scope.key,
                                             media_label = media_scope.label.as_deref().unwrap_or(""),

@@ -2083,10 +2083,16 @@ fn audio_thread_loop(
                     mic_level_tracker.observe_standby_frame(rms);
                 }
                 let adaptive_base = mic_level_tracker.adaptive_vad_threshold(base_vad_threshold);
-                // Dynamically duck mic VAD onset slightly when speakers are playing system audio.
-                let ext_sys_rms = f32::from_bits(external_sys_rms_bits.load(Ordering::Relaxed));
-                let ducked_threshold = effective_mic_vad_threshold(adaptive_base, ext_sys_rms);
-                vad_chunker.set_threshold(ducked_threshold);
+                // Apply speaker-bleed onset ducking ONLY while idle (`!was_capturing`). Once the
+                // user is already speaking, keep the unducked `adaptive_base` threshold so remote
+                // speech starting mid-sentence never cuts off the user's ongoing turn.
+                let active_threshold = if was_capturing {
+                    adaptive_base
+                } else {
+                    let ext_sys_rms = f32::from_bits(external_sys_rms_bits.load(Ordering::Relaxed));
+                    effective_mic_vad_threshold(adaptive_base, ext_sys_rms)
+                };
+                vad_chunker.set_threshold(active_threshold);
                 let emitted = vad_chunker.push(&vad_chunk_16k, rms, TARGET_SAMPLE_RATE, 1);
                 let now_capturing = vad_chunker.is_capturing();
                 if should_advance_vad_epoch_after_push(

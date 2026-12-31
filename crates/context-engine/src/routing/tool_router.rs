@@ -152,6 +152,9 @@ const MEETING_URL_KEYWORDS: &[&str] = &[
     "teams.live.com",
     "webex.com",
     "whereby.com",
+    "messenger.com/groupcall",
+    "messenger.com/call",
+    "facebook.com/groupcall",
     "huddle",
 ];
 
@@ -196,7 +199,11 @@ pub fn is_meeting_window(win: &ActiveWindowInfo) -> bool {
     if MEETING_URL_KEYWORDS.iter().any(|k| url.contains(k)) {
         return true;
     }
-    if title.contains("huddle") || title.contains("google meet") || title.contains("zoom meeting") {
+    if title.contains("huddle")
+        || title.contains("google meet")
+        || title.contains("zoom meeting")
+        || title.contains("messenger call")
+    {
         return true;
     }
     false
@@ -222,6 +229,7 @@ pub fn is_visible_meeting_window(win: &VisibleWindowSummary) -> bool {
         || title.contains("meet - ")
         || title.contains("zoom meeting")
         || title.contains("microsoft teams")
+        || title.contains("messenger call")
     {
         return true;
     }
@@ -261,15 +269,41 @@ pub fn detect_active_meeting_from_activity(snapshot: &ComputerActivitySnapshot) 
         return Some(mic_app.app_name.clone());
     }
 
-    let visible_meeting = snapshot
+    let visible_meetings: Vec<&VisibleWindowSummary> = snapshot
         .visible_windows
         .iter()
-        .find(|w| is_visible_meeting_window(w));
+        .filter(|w| is_visible_meeting_window(w))
+        .collect();
+
+    let window_playing_audio = |mw: &VisibleWindowSummary| -> bool {
+        let mw_app_low = mw.app_name.to_ascii_lowercase();
+        snapshot.active_audio_apps.iter().any(|a| {
+            if !a.is_running_output || is_system_audio_helper(&a.app_name, a.bundle_id.as_deref()) {
+                return false;
+            }
+            if let (Some(wpid), apid) = (mw.pid, a.pid) {
+                if wpid == apid {
+                    return true;
+                }
+            }
+            let a_low = a.app_name.to_ascii_lowercase();
+            !a_low.is_empty()
+                && (a_low == mw_app_low
+                    || a_low.contains(&mw_app_low)
+                    || mw_app_low.contains(&a_low))
+        })
+    };
+
+    let visible_meeting_with_audio = visible_meetings
+        .iter()
+        .copied()
+        .find(|mw| window_playing_audio(mw));
 
     // 2. Camera active while a meeting window is visible on any display (e.g. muted on Zoom/Meet
-    //    on monitor #2 with video on).
+    //    on monitor #2 with video on). Prefer the visible meeting window that is actively playing
+    //    audio so an idle background Zoom launcher never shadows an active browser call.
     if snapshot.camera_in_use {
-        if let Some(mw) = visible_meeting {
+        if let Some(mw) = visible_meeting_with_audio.or_else(|| visible_meetings.first().copied()) {
             return Some(mw.app_name.clone());
         }
         // Camera on + a browser/comm app actively playing audio (e.g. Meet/Teams in background tab).
@@ -283,26 +317,11 @@ pub fn detect_active_meeting_from_activity(snapshot: &ComputerActivitySnapshot) 
         }
     }
 
-    // 3. Visible meeting window on ANY display while that exact meeting app is actively playing
-    //    audio output (catches muted + camera-off Zoom/Meet/Teams/FaceTime on monitor #2, while
-    //    leaving an idle leftover Zoom window with no audio completely unblocked!).
-    if let Some(mw) = visible_meeting {
-        let mw_app_low = mw.app_name.to_ascii_lowercase();
-        let mw_playing_audio = snapshot.active_audio_apps.iter().any(|a| {
-            if !a.is_running_output || is_system_audio_helper(&a.app_name, a.bundle_id.as_deref()) {
-                return false;
-            }
-            if let (Some(wpid), apid) = (mw.pid, a.pid) {
-                if wpid == apid {
-                    return true;
-                }
-            }
-            let a_low = a.app_name.to_ascii_lowercase();
-            !a_low.is_empty() && (a_low == mw_app_low || a_low.contains(&mw_app_low) || mw_app_low.contains(&a_low))
-        });
-        if mw_playing_audio {
-            return Some(mw.app_name.clone());
-        }
+    // 3. Any visible meeting window on ANY display while that meeting app is actively playing
+    //    audio output (catches muted + camera-off Zoom/Meet/Messenger/Teams/FaceTime on monitor #2
+    //    even if an idle leftover Zoom window appears earlier in the window list!).
+    if let Some(mw) = visible_meeting_with_audio {
+        return Some(mw.app_name.clone());
     }
 
     // 4. Dedicated meeting/call app (Zoom, FaceTime, Teams, Webex, Tuple, etc. — never a general
@@ -1073,6 +1092,65 @@ mod tests {
         assert!(
             !disabled_state.dictate_ready,
             "speech-disabled adapter must stay non-dictating during active call"
+        );
+    }
+
+    #[test]
+    fn messenger_call_detected_even_when_idle_zoom_window_appears_first() {
+        use shared_types::ActiveAudioApp;
+
+        let messenger_win = win(
+            "Google Chrome",
+            "Messenger call - Google Chrome - Alex",
+            Some("https://www.messenger.com/groupcall/ROOM:123456/"),
+        );
+        assert!(is_meeting_window(&messenger_win));
+
+        let messenger_chat = win(
+            "Google Chrome",
+            "Messenger - Google Chrome",
+            Some("https://www.messenger.com/t/987654321"),
+        );
+        assert!(!is_meeting_window(&messenger_chat));
+
+        // Idle Zoom launcher sits BEFORE the active Chrome Messenger call in z-order.
+        // Audio is playing only from Google Chrome — detection MUST pick Google Chrome.
+        let snap = ComputerActivitySnapshot {
+            visible_windows: vec![
+                VisibleWindowSummary {
+                    app_name: "zoom.us".into(),
+                    bundle_id: Some("us.zoom.xos".into()),
+                    window_title: "Zoom Workplace".into(),
+                    pid: Some(100),
+                },
+                VisibleWindowSummary {
+                    app_name: "Google Chrome".into(),
+                    bundle_id: Some("com.google.Chrome".into()),
+                    window_title: "Messenger call - Google Chrome - Alex".into(),
+                    pid: Some(200),
+                },
+            ],
+            active_audio_apps: vec![ActiveAudioApp {
+                pid: 200,
+                app_name: "Google Chrome".into(),
+                bundle_id: Some("com.google.Chrome".into()),
+                is_running_input: false,
+                is_running_output: true,
+            }],
+            camera_in_use: false,
+            external_mic_in_use: false,
+        };
+        assert_eq!(
+            detect_active_meeting_from_activity(&snap).as_deref(),
+            Some("Google Chrome")
+        );
+
+        // Even with camera active, prefer the audio-playing Messenger call over idle Zoom.
+        let mut cam_snap = snap.clone();
+        cam_snap.camera_in_use = true;
+        assert_eq!(
+            detect_active_meeting_from_activity(&cam_snap).as_deref(),
+            Some("Google Chrome")
         );
     }
 }

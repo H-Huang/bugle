@@ -675,10 +675,6 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             };
-            // Snapshot arrival timestamp immediately (before dictation-priority yield or Whisper
-            // inference) so each diarized turn `[start_ms, end_ms]` aligns tightly with the
-            // background `MeetingSpeakerTimeline` ring.
-            let chunk_received_ms = state.app_boot_instant.elapsed().as_millis() as u64;
             let Some(seg_session_id) = state.call_session.lock().active_or_draining_id() else {
                 state
                     .last_finalized_sys_epoch
@@ -770,9 +766,7 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
             let pcm_for_turns = pcm_16k.clone();
             let embedder = state.call_embedder.clone();
             // Run full-chunk speaker embedding in parallel with Whisper so single-turn chunks
-            // pay ~0ms diarization latency. Meeting active-speaker UI attribution is sampled
-            // asynchronously by `spawn_computer_activity_watcher` into `meeting_speaker_timeline`
-            // (0ms added to the audio consumer path and covers all turns within multi-turn chunks).
+            // pay ~0ms diarization latency.
             let emb_task = tokio::task::spawn_blocking(move || embedder.embed(&emb_pcm));
 
             let progress_tx = state.events_tx.clone();
@@ -829,15 +823,11 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                     let prev_line_owned = prev_line.clone();
                     let chunk_media_scope_for_turns = chunk_media_scope.clone();
                     let now_ms = state.app_boot_instant.elapsed().as_millis() as u64;
-                    let chunk_dur_ms = ((pcm_for_turns.len() as u64) * 1000) / 16_000;
-                    let chunk_start_ms = chunk_received_ms.saturating_sub(chunk_dur_ms);
                     let turns = tokio::task::spawn_blocking(move || {
                         sync_diarizer_backend(&state_for_turns);
                         let mut diarizer = state_for_turns.call_diarizer.lock();
-                        if chunk_media_scope_for_turns.is_some()
-                            && diarizer.set_source_scope(chunk_media_scope_for_turns.clone())
-                        {
-                            state_for_turns.call_speaker_labeler.lock().reset();
+                        if chunk_media_scope_for_turns.is_some() {
+                            diarizer.set_source_scope(chunk_media_scope_for_turns.clone());
                         }
                         let fallback_last_speaker = if diarizer.active_source_scope().is_some() {
                             diarizer.last_speaker_in_active_scope()
@@ -862,7 +852,7 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                                     )
                                 })
                         };
-                        let mut turns = diarize_timed_turns(
+                        let turns = diarize_timed_turns(
                             state_for_turns.call_embedder.as_ref(),
                             &mut diarizer,
                             &pcm_for_turns,
@@ -874,72 +864,6 @@ pub(crate) fn spawn_call_audio_consumer(state: AppState) {
                         );
                         if turns.is_empty() {
                             return turns;
-                        }
-
-                        // Auto-label anonymous meeting speakers ("Speaker 1", "Speaker 2", ...)
-                        // strictly for the active session (never persisting remote voiceprints) by
-                        // correlating each diarized turn's exact `[start_ms, end_ms]` window
-                        // against the background `MeetingSpeakerTimeline` ring (<5us in-memory).
-                        let mut pending_updates: Vec<(perception::SpeakerLabelUpdate, perception::ActiveSpeakerSource)> =
-                            Vec::new();
-                        for turn in &turns {
-                            let turn_start_ms = chunk_start_ms.saturating_add(turn.start_ms as u64);
-                            let turn_end_ms = chunk_start_ms.saturating_add(turn.end_ms as u64);
-                            let detected_opt = state_for_turns
-                                .meeting_speaker_timeline
-                                .lock()
-                                .dominant_speaker_for_window(turn_start_ms, turn_end_ms);
-                            if let Some(detected) = detected_opt {
-                                if let (Some(spk_id), Some(cur_label)) =
-                                    (turn.speaker_id.as_deref(), turn.speaker_label.as_deref())
-                                {
-                                    let other_labels: Vec<String> = diarizer
-                                        .clusters()
-                                        .iter()
-                                        .filter(|c| c.id != spk_id)
-                                        .map(|c| c.label.clone())
-                                        .collect();
-                                    let updates = state_for_turns
-                                        .call_speaker_labeler
-                                        .lock()
-                                        .observe_updates(
-                                            spk_id,
-                                            cur_label,
-                                            &other_labels,
-                                            &detected,
-                                            turn.dur_secs,
-                                        );
-                                    for upd in updates {
-                                        diarizer.rename_speaker_session_only(
-                                            &upd.speaker_id,
-                                            &upd.label,
-                                        );
-                                        state_for_turns
-                                            .store
-                                            .rename_transcript_speaker(&upd.speaker_id, &upd.label);
-                                        let _ = state_for_turns.events_tx.send(
-                                            HudEvent::SpeakerRenamed {
-                                                speaker_id: upd.speaker_id.clone(),
-                                                label: upd.label.clone(),
-                                            },
-                                        );
-                                        tracing::info!(
-                                            speaker_id = %upd.speaker_id,
-                                            label = %upd.label,
-                                            source = ?detected.source,
-                                            "auto-labeled meeting active speaker (session-only)"
-                                        );
-                                        pending_updates.push((upd, detected.source));
-                                    }
-                                }
-                            }
-                        }
-                        for (upd, _) in &pending_updates {
-                            for turn in &mut turns {
-                                if turn.speaker_id.as_deref() == Some(upd.speaker_id.as_str()) {
-                                    turn.speaker_label = Some(upd.label.clone());
-                                }
-                            }
                         }
 
                         let backend_id = state_for_turns.call_embedder.backend_id();
@@ -1862,8 +1786,6 @@ pub(crate) async fn prepare_system_audio_transcription(state: &AppState, stt_cfg
         // so resumed speech never collides with earlier `spk-1` transcripts or breaks merge/rename.
         if state_for_diarizer.store.recent_transcripts(1).is_empty() {
             diarizer.reset_session();
-            state_for_diarizer.call_speaker_labeler.lock().reset();
-            state_for_diarizer.meeting_speaker_timeline.lock().clear();
         }
     })
     .await;
@@ -2713,18 +2635,6 @@ pub(crate) async fn toggle_call_mic_internal(state: &AppState) -> Result<bool, S
     );
     crate::always_on_voice::emit_always_on_voice_status(state);
     Ok(next)
-}
-
-/// Returns `true` when at least one remote diarizer cluster is still unnamed (or no remote
-/// clusters have been observed yet). Used by the background meeting-speaker sampler so Tier-2
-/// visual border/OCR capture is completely skipped once every remote speaker has a real name.
-pub(crate) fn has_unlabeled_remote_speakers(state: &AppState) -> bool {
-    let diarizer = state.call_diarizer.lock();
-    let clusters = diarizer.clusters();
-    clusters.is_empty()
-        || clusters
-            .iter()
-            .any(|c| perception::is_generic_speaker_label(&c.label))
 }
 
 #[allow(clippy::too_many_arguments)]

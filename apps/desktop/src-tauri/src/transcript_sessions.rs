@@ -310,25 +310,24 @@ fn normalized_scope_label(label: Option<&str>) -> Option<String> {
     )
 }
 
-/// Checks visible audio-playing windows when the focused window isn't a media app (e.g. you're
-/// coding in VS Code while YouTube autoplays to the next video on another display).
-/// Preserves URL-backed `youtube:<vid>` keys whenever the video title hasn't changed.
-pub(crate) fn maybe_detect_background_media_scope(
-    state: &AppState,
+/// Selects a background media/meeting scope from visible windows.
+///
+/// When OS per-app audio output telemetry reports at least one actively playing app, restricts
+/// attribution strictly to windows belonging to an audio-playing app — preventing silent idle
+/// windows (e.g. a background `Zoom Workplace` launcher or paused YouTube tab) from hijacking an
+/// active call or recording session. Falls back to visible-window scanning only when no active
+/// audio-output app telemetry is available.
+pub(crate) fn select_background_media_scope(
     snap: &ComputerActivitySnapshot,
-) {
-    if !state.call_mode_active.load(Ordering::Relaxed) && !state.sys_audio.is_active() {
-        return;
-    }
+) -> Option<MediaSourceScope> {
+    let has_active_audio_output = snap.active_audio_apps.iter().any(|a| a.is_running_output);
+    let passes: &[bool] = if has_active_audio_output {
+        &[true]
+    } else {
+        &[false]
+    };
 
-    if let Some(focused) = state.focused_window.read().as_ref() {
-        if extract_media_source_scope(focused).is_some() {
-            return;
-        }
-    }
-
-    let mut candidate: Option<MediaSourceScope> = None;
-    for pass_audio_only in [true, false] {
+    for &pass_audio_only in passes {
         for win in &snap.visible_windows {
             if win.window_title.trim().is_empty() {
                 continue;
@@ -348,16 +347,32 @@ pub(crate) fn maybe_detect_background_media_scope(
                 ..ActiveWindowInfo::default()
             };
             if let Some(scope) = extract_media_source_scope(&fake_win) {
-                candidate = Some(scope);
-                break;
+                return Some(scope);
             }
-        }
-        if candidate.is_some() {
-            break;
         }
     }
 
-    let Some(next_scope) = candidate else {
+    None
+}
+
+/// Checks visible audio-playing windows when the focused window isn't a media app (e.g. you're
+/// coding in VS Code while YouTube autoplays to the next video on another display).
+/// Preserves URL-backed `youtube:<vid>` keys whenever the video title hasn't changed.
+pub(crate) fn maybe_detect_background_media_scope(
+    state: &AppState,
+    snap: &ComputerActivitySnapshot,
+) {
+    if !state.call_mode_active.load(Ordering::Relaxed) && !state.sys_audio.is_active() {
+        return;
+    }
+
+    if let Some(focused) = state.focused_window.read().as_ref() {
+        if extract_media_source_scope(focused).is_some() {
+            return;
+        }
+    }
+
+    let Some(next_scope) = select_background_media_scope(snap) else {
         return;
     };
 
@@ -387,8 +402,6 @@ pub(crate) fn maybe_detect_background_media_scope(
             .call_diarizer
             .lock()
             .set_source_scope(Some(next_scope.key.clone()));
-        state.call_speaker_labeler.lock().reset();
-        state.meeting_speaker_timeline.lock().clear();
         tracing::info!(
             media_scope = %next_scope.key,
             media_label = next_scope.label.as_deref().unwrap_or(""),
@@ -429,8 +442,6 @@ pub(crate) fn tick_session_lifecycle(
                         *scope = None;
                     }
                 }
-                state.call_speaker_labeler.lock().reset();
-                state.meeting_speaker_timeline.lock().clear();
                 if let Some(active) = state.store.active_transcript_session() {
                     let idle_ms = (Utc::now().timestamp_millis() - active.summary.ended_at_ms).max(0);
                     if active.summary.source_kind == TranscriptSessionSourceKind::Meeting
@@ -448,5 +459,76 @@ pub(crate) fn tick_session_lifecycle(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared_types::{ActiveAudioApp, VisibleWindowSummary};
+
+    #[test]
+    fn select_background_media_scope_never_lets_idle_zoom_hijack_active_browser_audio() {
+        // Case 1: Idle Zoom Workplace is visible while Chrome is playing unrecognized audio.
+        // Because OS audio telemetry knows Chrome is playing output, idle Zoom MUST NOT hijack.
+        let snap_unrecognized = ComputerActivitySnapshot {
+            visible_windows: vec![
+                VisibleWindowSummary {
+                    app_name: "zoom.us".into(),
+                    bundle_id: Some("us.zoom.xos".into()),
+                    window_title: "Zoom Workplace".into(),
+                    pid: Some(100),
+                },
+                VisibleWindowSummary {
+                    app_name: "Google Chrome".into(),
+                    bundle_id: Some("com.google.Chrome".into()),
+                    window_title: "Podcast Player - Google Chrome".into(),
+                    pid: Some(200),
+                },
+            ],
+            active_audio_apps: vec![ActiveAudioApp {
+                pid: 200,
+                app_name: "Google Chrome".into(),
+                bundle_id: Some("com.google.Chrome".into()),
+                is_running_input: false,
+                is_running_output: true,
+            }],
+            ..Default::default()
+        };
+        assert!(
+            select_background_media_scope(&snap_unrecognized).is_none(),
+            "silent idle Zoom window must not hijack when Chrome is the active audio app"
+        );
+
+        // Case 2: Idle Zoom Workplace sits ahead of an active Chrome Messenger call.
+        // Scope MUST resolve to the Messenger call (not Zoom).
+        let snap_messenger = ComputerActivitySnapshot {
+            visible_windows: vec![
+                VisibleWindowSummary {
+                    app_name: "zoom.us".into(),
+                    bundle_id: Some("us.zoom.xos".into()),
+                    window_title: "Zoom Workplace".into(),
+                    pid: Some(100),
+                },
+                VisibleWindowSummary {
+                    app_name: "Google Chrome".into(),
+                    bundle_id: Some("com.google.Chrome".into()),
+                    window_title: "Messenger call - Google Chrome - Alex".into(),
+                    pid: Some(200),
+                },
+            ],
+            active_audio_apps: vec![ActiveAudioApp {
+                pid: 200,
+                app_name: "Google Chrome".into(),
+                bundle_id: Some("com.google.Chrome".into()),
+                is_running_input: false,
+                is_running_output: true,
+            }],
+            ..Default::default()
+        };
+        let scope = select_background_media_scope(&snap_messenger)
+            .expect("audio-playing Messenger call should be selected");
+        assert_eq!(scope.key, "meeting:messenger:messenger-call");
+        assert_eq!(scope.label.as_deref(), Some("Messenger call"));
     }
 }

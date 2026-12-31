@@ -767,6 +767,16 @@ fn strip_browser_title_suffix(title: &str) -> &str {
             t = stripped.trim();
             break;
         }
+        // Also handle multi-profile Chromium titles like `"Messenger call - Google Chrome - Work"`.
+        if let Some(idx) = t.rfind(suffix) {
+            let after = &t[idx + suffix.len()..];
+            if let Some(profile) = after.strip_prefix(" - ") {
+                if !profile.is_empty() && !profile.contains(" - ") && idx > 0 {
+                    t = t[..idx].trim();
+                    break;
+                }
+            }
+        }
     }
     t
 }
@@ -896,6 +906,8 @@ pub fn extract_media_source_scope(win: &ActiveWindowInfo) -> Option<MediaSourceS
                 || host == "teams.microsoft.com"
                 || host == "whereby.com"
                 || host.ends_with(".webex.com")
+                || ((host == "messenger.com" || host == "facebook.com")
+                    && (path.starts_with("groupcall/") || path.starts_with("call/")))
                 || (host == "discord.com" && path.starts_with("channels/"))
             {
                 let norm_path = normalize_scope_token(path);
@@ -1005,6 +1017,20 @@ pub fn extract_media_source_scope(win: &ActiveWindowInfo) -> Option<MediaSourceS
                         label: Some(trimmed.to_string()),
                     });
                 }
+            }
+        }
+        let title_low = clean_title.to_ascii_lowercase();
+        if title_low == "messenger call"
+            || title_low.ends_with(" - messenger call")
+            || title_low.ends_with(" | messenger call")
+            || title_low.starts_with("messenger call ")
+        {
+            let norm = normalize_scope_token(clean_title);
+            if !norm.is_empty() {
+                return Some(MediaSourceScope {
+                    key: format!("meeting:messenger:{norm}"),
+                    label: Some(clean_title.to_string()),
+                });
             }
         }
         return None;
@@ -1519,6 +1545,47 @@ mod tests {
         assert_eq!(
             replace_excerpt_in_text("İstanbul is great", "i\u{307}stanbul", "Ankara"),
             "Ankara is great"
+        );
+    }
+
+    #[test]
+    fn extract_media_source_scope_recognizes_messenger_calls_and_multi_profile_chrome_without_matching_text_chat() {
+        let messenger_url = ActiveWindowInfo {
+            app_name: "Google Chrome".into(),
+            window_title: "Messenger call - Google Chrome - Alex".into(),
+            url: Some("https://www.messenger.com/groupcall/ROOM:123456/".into()),
+            ..Default::default()
+        };
+        let messenger_title_only = ActiveWindowInfo {
+            app_name: "Google Chrome".into(),
+            window_title: "Messenger call - Google Chrome - Alex".into(),
+            url: None,
+            ..Default::default()
+        };
+        let messenger_chat = ActiveWindowInfo {
+            app_name: "Google Chrome".into(),
+            window_title: "Messenger - Google Chrome - Alex".into(),
+            url: Some("https://www.messenger.com/t/987654321".into()),
+            ..Default::default()
+        };
+
+        let url_scope = extract_media_source_scope(&messenger_url)
+            .expect("Messenger groupcall URL must produce meeting scope");
+        assert!(
+            url_scope.key.starts_with("meeting:messenger.com:groupcall-"),
+            "unexpected key: {}",
+            url_scope.key
+        );
+        assert_eq!(url_scope.label.as_deref(), Some("Messenger call"));
+
+        let title_scope = extract_media_source_scope(&messenger_title_only)
+            .expect("Messenger call title fallback must produce meeting scope");
+        assert_eq!(title_scope.key, "meeting:messenger:messenger-call");
+        assert_eq!(title_scope.label.as_deref(), Some("Messenger call"));
+
+        assert!(
+            extract_media_source_scope(&messenger_chat).is_none(),
+            "regular Messenger text chat must NOT be treated as a call"
         );
     }
 }

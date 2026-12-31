@@ -1064,15 +1064,12 @@ pub async fn toggle_always_on_voice_mute(
 pub fn spawn_computer_activity_watcher(state: AppState) {
     tauri::async_runtime::spawn(async move {
         let mut last_meeting: Option<String> = None;
-        let mut last_visual_probe_at: Option<std::time::Instant> = None;
         let mut session_tracker = crate::transcript_sessions::SessionLifecycleTracker::default();
         loop {
-            let mut active_meeting_with_audio = false;
             if let Ok(snap) = tokio::task::spawn_blocking(perception::inspect_computer_activity).await
             {
                 let detected = context_engine::detect_active_meeting_from_activity(&snap);
                 let meeting_active = detected.is_some();
-                let left_meeting = last_meeting.is_some() && !meeting_active;
                 if detected != last_meeting {
                     tracing::debug!(
                         active_meeting = ?detected,
@@ -1094,76 +1091,12 @@ pub fn spawn_computer_activity_watcher(state: AppState) {
                 // Automatically capture the user's own mic ("You") during detected meetings while
                 // system audio is recording, and cleanly disarm once the meeting ends.
                 crate::sync_meeting_auto_mic(&state, detected.as_deref()).await;
-
-                if let Some(ref meeting_app) = detected {
-                    let sys_audio_active = state.is_any_system_audio_session_active();
-                    active_meeting_with_audio = sys_audio_active;
-                    if sys_audio_active
-                        && state.focused_window_redaction.read().is_none()
-                        && !crate::dashcam::should_skip_system_audio_transcription(&state)
-                    {
-                        // AX-first (~1-3ms, zero GPU). Only allow the Tier-2 visual border+OCR
-                        // fallback while at least one remote speaker is still generic ("Speaker N")
-                        // and at most once every 2.5s so steady-state meetings pay ~0% GPU/CPU.
-                        let allow_visual = crate::has_unlabeled_remote_speakers(&state)
-                            && last_visual_probe_at
-                                .map(|t| t.elapsed() >= std::time::Duration::from_millis(2500))
-                                .unwrap_or(true);
-                        let app_hint = meeting_app.clone();
-                        let cached_self = state
-                            .meeting_speaker_timeline
-                            .lock()
-                            .cached_self_name()
-                            .map(str::to_string);
-                        if let Ok(ui_snap_opt) = tokio::task::spawn_blocking(move || {
-                            perception::probe_meeting_ui_snapshot(
-                                Some(&app_hint),
-                                cached_self.as_deref(),
-                                allow_visual,
-                            )
-                        })
-                        .await
-                        {
-                            if let Some(ui_snap) = ui_snap_opt {
-                                if allow_visual
-                                    && matches!(
-                                        ui_snap.active_speaker.as_ref().map(|s| s.source),
-                                        Some(
-                                            perception::ActiveSpeakerSource::MeetingVisualBorderOcr
-                                                | perception::ActiveSpeakerSource::ZoomVisualBorderOcr
-                                        ) | None
-                                    )
-                                {
-                                    last_visual_probe_at = Some(std::time::Instant::now());
-                                }
-                                let now_ms = state.app_boot_instant.elapsed().as_millis() as u64;
-                                state
-                                    .meeting_speaker_timeline
-                                    .lock()
-                                    .record(now_ms, ui_snap);
-                            } else if allow_visual {
-                                last_visual_probe_at = Some(std::time::Instant::now());
-                            }
-                        }
-                    }
-                } else if left_meeting {
-                    state.meeting_speaker_timeline.lock().clear();
-                    last_visual_probe_at = None;
-                }
             }
-            // Keep crisp ~1.2s speaker-timeline resolution ONLY while in an active meeting with
-            // system audio capture; otherwise 1.5s when voice is armed, or 5s when idle.
             let voice_active = (state.settings.read().stt.always_on_voice_type
                 && !state.always_on_voice_muted.load(Ordering::Relaxed))
                 || state.audio.is_recording()
                 || state.call_mode_active.load(Ordering::Relaxed);
-            let sleep_ms = if active_meeting_with_audio {
-                1200
-            } else if voice_active {
-                1500
-            } else {
-                5000
-            };
+            let sleep_ms = if voice_active { 1500 } else { 5000 };
             tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
         }
     });

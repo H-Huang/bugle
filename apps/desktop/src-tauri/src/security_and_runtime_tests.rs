@@ -107,8 +107,6 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         call_echo_dedup: Arc::new(Mutex::new(call_core::EchoDeduplicator::new(6_000, 24))),
         call_embedder,
         call_diarizer: Arc::new(Mutex::new(initial_diarizer)),
-        call_speaker_labeler: Arc::new(Mutex::new(perception::MeetingSpeakerAutoLabeler::new())),
-        meeting_speaker_timeline: Arc::new(Mutex::new(perception::MeetingSpeakerTimeline::new())),
         voiceprints,
         owner_voiceprint: Arc::new(RwLock::new(None)),
         room_conversation_cooldown: Arc::new(Mutex::new(None)),

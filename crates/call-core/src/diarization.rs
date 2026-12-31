@@ -237,57 +237,51 @@ impl SpeakerClusterer {
             }
         }
 
+        // Minimum active speech duration before an anonymous utterance may spawn a brand-new
+        // speaker cluster once at least one speaker already exists in this scope. Short VoIP
+        // fragments, backchannels, laughter, and crosstalk (<1.8s) routinely dip well below
+        // neural speaker-encoder thresholds and otherwise mint phantom `Speaker 4..10` clusters.
+        const MIN_NEW_SPEAKER_SECS: f32 = 1.8;
+        const SUSTAINED_NEW_SPEAKER_SECS: f32 = 2.5;
+
+        let mut defer_short_or_borderline_to_existing: Option<(usize, f32, bool)> = None;
         if let Some((idx, sim)) = best_cluster {
-            // Short utterances (<1.8s of active speech, e.g. interjections or clipped Whisper
-            // clauses) naturally exhibit ~0.10-0.15 higher embedding variance on neural speaker
-            // encoders (CAM++ / ECAPA-TDNN). Require a wider margin before spawning a brand-new
-            // speaker from a short turn, while only updating the cluster centroid when similarity
-            // clears the full threshold so noisy snippets never drift the voiceprint.
-            // Also protect cold-start clusters seeded by a single short phrase (<2.0s) so an intro
+            // Protect cold-start clusters seeded by a single short phrase (<2.0s) so an intro
             // like "Hey guys!" does not immediately spawn a duplicate speaker on the next sentence.
             let is_weak_seed = self.clusters[idx].sample_count == 1
                 && self.clusters[idx].speech_secs < 2.0
                 && dur >= 2.0;
-            let effective_threshold = if dur > 0.0 && dur < 1.8 {
-                (self.threshold - 0.10).max(0.28)
-            } else if is_weak_seed {
+            let effective_threshold = if is_weak_seed {
                 (self.threshold - 0.08).max(0.28)
             } else {
                 self.threshold
             };
-            if sim >= effective_threshold || same_scope_count >= self.max_speakers {
-                let seq = self.assign_seq;
-                self.assign_seq = self.assign_seq.saturating_add(1);
-                let cluster = &mut self.clusters[idx];
-                // Only blend into the cluster centroid when the match actually meets full threshold
-                // (or when a strong longer utterance upgrades a single short cold-start seed AND
-                // still clears the relaxed weak-seed threshold — never on max_speakers overflow).
-                if sim >= self.threshold || (is_weak_seed && sim >= effective_threshold) {
-                    // Weighted running average capped at weight 12 so the centroid stays adaptable.
-                    let weight = if is_weak_seed {
-                        0.4
-                    } else {
-                        (cluster.sample_count.min(12)) as f32
-                    };
-                    for (c, &e) in cluster.centroid.iter_mut().zip(norm_emb.iter()) {
-                        *c = (*c * weight + e) / (weight + 1.0);
-                    }
-                    l2_normalize(&mut cluster.centroid);
-                    cluster.sample_count = cluster.sample_count.saturating_add(1);
-                }
-                cluster.speech_secs += dur;
-                cluster.last_assigned_seq = seq;
-                return SpeakerAssignment {
-                    speaker_id: cluster.id.clone(),
-                    label: cluster.label.clone(),
-                    color_idx: cluster.color_idx,
-                    similarity: sim,
-                    is_new: false,
-                };
+            let matches_existing = sim >= effective_threshold || same_scope_count >= self.max_speakers;
+            let spawn_margin_threshold = (self.threshold - 0.08).max(0.24);
+            let can_spawn_anonymous = dur >= SUSTAINED_NEW_SPEAKER_SECS
+                || (dur >= MIN_NEW_SPEAKER_SECS && sim < spawn_margin_threshold);
+
+            if matches_existing {
+                let allow_centroid_update =
+                    sim >= self.threshold || (is_weak_seed && sim >= effective_threshold);
+                return self.assign_to_existing_cluster(
+                    idx,
+                    sim,
+                    &norm_emb,
+                    dur,
+                    allow_centroid_update,
+                    is_weak_seed,
+                );
+            } else if !can_spawn_anonymous {
+                // Remember best existing cluster as fallback if no saved cross-call voiceprint
+                // matches strongly below.
+                defer_short_or_borderline_to_existing = Some((idx, sim, is_weak_seed));
             }
         }
 
         // 2. Check saved cross-call voiceprints (skip profiles already instantiated in this scope).
+        //    Known saved voiceprints matching >= full threshold are recognized immediately even on
+        //    shorter turns.
         let mut best_saved: Option<(usize, f32)> = None;
         for (idx, prof) in self.saved_profiles.iter().enumerate() {
             if self.clusters.iter().any(|c| {
@@ -302,15 +296,15 @@ impl SpeakerClusterer {
             }
         }
 
-        let num = self.next_speaker_num;
-        self.next_speaker_num = self.next_speaker_num.saturating_add(1);
-        let color_idx = ((num.saturating_sub(1)) % 6) as u8;
-        let id = format!("spk-{num}");
-        let seq = self.assign_seq;
-        self.assign_seq = self.assign_seq.saturating_add(1);
-
         if let Some((p_idx, sim)) = best_saved {
             if sim >= self.threshold {
+                let num = self.next_speaker_num;
+                self.next_speaker_num = self.next_speaker_num.saturating_add(1);
+                let color_idx = ((num.saturating_sub(1)) % 6) as u8;
+                let id = format!("spk-{num}");
+                let seq = self.assign_seq;
+                self.assign_seq = self.assign_seq.saturating_add(1);
+
                 let prof = &self.saved_profiles[p_idx];
                 let mut centroid = prof.embedding.clone();
                 // Blend saved centroid gently with today's mic/call conditions (0.8 / 0.2).
@@ -342,7 +336,20 @@ impl SpeakerClusterer {
             }
         }
 
+        // If this utterance was too short (<1.8s) or borderline-moderate (1.8-2.5s within the
+        // spawn margin) and didn't match a saved voiceprint, route it to the closest existing
+        // speaker in scope WITHOUT updating that cluster's centroid.
+        if let Some((idx, sim, is_weak_seed)) = defer_short_or_borderline_to_existing {
+            return self.assign_to_existing_cluster(idx, sim, &norm_emb, dur, false, is_weak_seed);
+        }
+
         // 3. Spawn a fresh anonymous speaker cluster ("Speaker 1", "Speaker 2", ...).
+        let num = self.next_speaker_num;
+        self.next_speaker_num = self.next_speaker_num.saturating_add(1);
+        let color_idx = ((num.saturating_sub(1)) % 6) as u8;
+        let id = format!("spk-{num}");
+        let seq = self.assign_seq;
+        self.assign_seq = self.assign_seq.saturating_add(1);
         let label = format!("Speaker {num}");
         self.clusters.push(SpeakerCluster {
             id: id.clone(),
@@ -362,6 +369,42 @@ impl SpeakerClusterer {
             color_idx,
             similarity: best_cluster.map(|(_, s)| s).unwrap_or(0.0),
             is_new: true,
+        }
+    }
+
+    fn assign_to_existing_cluster(
+        &mut self,
+        idx: usize,
+        sim: f32,
+        norm_emb: &[f32],
+        dur: f32,
+        allow_centroid_update: bool,
+        is_weak_seed: bool,
+    ) -> SpeakerAssignment {
+        let seq = self.assign_seq;
+        self.assign_seq = self.assign_seq.saturating_add(1);
+        let cluster = &mut self.clusters[idx];
+        if allow_centroid_update {
+            // Weighted running average capped at weight 12 so the centroid stays adaptable.
+            let weight = if is_weak_seed {
+                0.4
+            } else {
+                (cluster.sample_count.min(12)) as f32
+            };
+            for (c, &e) in cluster.centroid.iter_mut().zip(norm_emb.iter()) {
+                *c = (*c * weight + e) / (weight + 1.0);
+            }
+            l2_normalize(&mut cluster.centroid);
+            cluster.sample_count = cluster.sample_count.saturating_add(1);
+        }
+        cluster.speech_secs += dur;
+        cluster.last_assigned_seq = seq;
+        SpeakerAssignment {
+            speaker_id: cluster.id.clone(),
+            label: cluster.label.clone(),
+            color_idx: cluster.color_idx,
+            similarity: sim,
+            is_new: false,
         }
     }
 
@@ -907,7 +950,7 @@ mod tests {
         // Merge test: suppose a noisy speaker spawns a second cluster and user merges it
         let mut merge_clusterer = SpeakerClusterer::new("coreml-wespeaker-v1", 0.96, 6);
         let s1 = merge_clusterer.assign(&alex_emb, 3.0);
-        let s2 = merge_clusterer.assign(&alex_variant, 2.0);
+        let s2 = merge_clusterer.assign(&alex_variant, 2.5);
         assert_ne!(s1.speaker_id, s2.speaker_id);
         merge_clusterer.rename_speaker(&s1.speaker_id, "Alex");
         let (merged_label, _) = merge_clusterer
@@ -915,7 +958,7 @@ mod tests {
             .expect("merge succeeds");
         assert_eq!(merged_label, "Alex");
         assert_eq!(merge_clusterer.clusters().len(), 1);
-        assert!((merge_clusterer.clusters()[0].speech_secs - 5.0).abs() < 1e-4);
+        assert!((merge_clusterer.clusters()[0].speech_secs - 5.5).abs() < 1e-4);
     }
 
     #[test]
@@ -1033,8 +1076,7 @@ mod tests {
         let a1 = clusterer.assign(&spk1, 3.0);
         assert_eq!(a1.speaker_id, "spk-1");
 
-        // Short 0.8s interjection from same speaker with noisy similarity ~0.39 (below 0.45,
-        // above short-turn floor 0.35): must stay on spk-1 without spawning spk-2 or drifting centroid.
+        // Short 0.8s interjection with noisy similarity ~0.39: stays on spk-1 without drifting centroid.
         let mut noisy_same = vec![0.39, 0.92, 0.0];
         l2_normalize(&mut noisy_same);
         let a_short = clusterer.assign(&noisy_same, 0.8);
@@ -1047,11 +1089,44 @@ mod tests {
             "sub-threshold short turn should not pollute centroid"
         );
 
-        // Short 0.9s turn from a genuinely different speaker (sim ~0.0, well below 0.35) MUST split.
+        // Even an orthogonal (<1.8s) VoIP crosstalk/laughter burst MUST NOT mint a phantom speaker
+        // cluster or drift spk-1's centroid.
+        let short_crosstalk = vec![0.0, 0.0, 1.0];
+        let a_crosstalk = clusterer.assign(&short_crosstalk, 1.1);
+        assert_eq!(a_crosstalk.speaker_id, "spk-1");
+        assert!(!a_crosstalk.is_new);
+        assert_eq!(clusterer.clusters().len(), 1);
+        assert_eq!(clusterer.clusters()[0].sample_count, 1);
+
+        // Borderline moderate (2.0s) turn just below threshold (sim ~0.40 >= 0.45 - 0.08) also
+        // stays on spk-1 without spawning a phantom cluster or drifting centroid.
+        let mut mod_borderline = vec![0.40, 0.916, 0.0];
+        l2_normalize(&mut mod_borderline);
+        let a_mod = clusterer.assign(&mod_borderline, 2.0);
+        assert_eq!(a_mod.speaker_id, "spk-1");
+        assert!(!a_mod.is_new);
+        assert_eq!(clusterer.clusters().len(), 1);
+        assert_eq!(clusterer.clusters()[0].sample_count, 1);
+
+        // Positive guard: a genuine distinct speaker with >=1.8s clean speech clearly below the
+        // spawn margin MUST split into spk-2 immediately.
         let clearly_diff = vec![0.0, 0.0, 1.0];
-        let a_diff = clusterer.assign(&clearly_diff, 0.9);
+        let a_diff = clusterer.assign(&clearly_diff, 1.9);
         assert_eq!(a_diff.speaker_id, "spk-2");
         assert!(a_diff.is_new);
+
+        // Positive guard: a known saved cross-call voiceprint MUST still be recognized even on a
+        // short (<1.8s) turn.
+        clusterer.load_saved_voiceprints(vec![SavedVoiceprint {
+            id: "vp-bob-12345678".into(),
+            name: "Bob Smith".into(),
+            backend_id: "coreml-campplus-v1".into(),
+            embedding: vec![0.0, 1.0, 0.0],
+            sample_count: 4,
+        }]);
+        let a_saved_short = clusterer.assign(&[0.0, 1.0, 0.0], 1.1);
+        assert_eq!(a_saved_short.label, "Bob Smith");
+        assert!(a_saved_short.is_new);
     }
 
     #[test]
@@ -1059,7 +1134,7 @@ mod tests {
         let mut clusterer = SpeakerClusterer::new("coreml-campplus-v1", 0.50, 2);
         // Seed spk-1 and spk-2 with short (<2.0s) phrases so is_weak_seed is true for >=2.0s turns.
         let a1 = clusterer.assign(&[1.0, 0.0, 0.0], 1.0);
-        let a2 = clusterer.assign(&[0.0, 1.0, 0.0], 1.0);
+        let a2 = clusterer.assign(&[0.0, 1.0, 0.0], 1.85);
         assert_eq!(a1.speaker_id, "spk-1");
         assert_eq!(a2.speaker_id, "spk-2");
         assert_eq!(clusterer.clusters()[0].sample_count, 1);

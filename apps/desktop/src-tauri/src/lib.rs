@@ -200,8 +200,6 @@ pub struct AppState {
     call_echo_dedup: Arc<Mutex<EchoDeduplicator>>,
     call_embedder: Arc<HybridSpeakerEmbedder>,
     call_diarizer: Arc<Mutex<SpeakerClusterer>>,
-    call_speaker_labeler: Arc<Mutex<perception::MeetingSpeakerAutoLabeler>>,
-    pub meeting_speaker_timeline: Arc<Mutex<perception::MeetingSpeakerTimeline>>,
     voiceprints: Arc<VoiceprintStore>,
     /// In-RAM cached owner voiceprint for the active speaker backend (zero disk I/O in hot voice loops).
     owner_voiceprint: Arc<RwLock<Option<dictation_core::SavedVoiceprint>>>,
@@ -1209,8 +1207,6 @@ pub fn run() {
         call_echo_dedup: Arc::new(Mutex::new(EchoDeduplicator::new(6_000, 24))),
         call_embedder,
         call_diarizer: Arc::new(Mutex::new(initial_diarizer)),
-        call_speaker_labeler: Arc::new(Mutex::new(perception::MeetingSpeakerAutoLabeler::new())),
-        meeting_speaker_timeline: Arc::new(Mutex::new(perception::MeetingSpeakerTimeline::new())),
         voiceprints,
         owner_voiceprint: Arc::new(RwLock::new(initial_owner_voiceprint)),
         room_conversation_cooldown: Arc::new(Mutex::new(None)),

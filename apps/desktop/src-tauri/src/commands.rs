@@ -558,8 +558,6 @@ pub(crate) async fn start_new_transcript_session(
         );
         st.call_echo_dedup.lock().clear();
         st.call_diarizer.lock().reset_session();
-        st.call_speaker_labeler.lock().reset();
-        st.meeting_speaker_timeline.lock().clear();
         st.call_words_since_ai.store(0, Ordering::Relaxed);
         *st.last_call_ai_at.lock() = None;
         let inspect_ids: Vec<String> = st
@@ -759,8 +757,6 @@ pub(crate) fn clear_transcripts(state: State<'_, AppState>) {
     state.store.clear_transcripts();
     state.call_echo_dedup.lock().clear();
     state.call_diarizer.lock().reset_session();
-    state.call_speaker_labeler.lock().reset();
-    state.meeting_speaker_timeline.lock().clear();
     state.call_words_since_ai.store(0, Ordering::Relaxed);
     *state.last_call_ai_at.lock() = None;
     let inspect_ids: Vec<String> = state
@@ -797,7 +793,6 @@ pub(crate) fn rename_call_speaker(
     let clean: String = clean.chars().take(64).collect();
     {
         let mut diarizer = state.call_diarizer.lock();
-        state.call_speaker_labeler.lock().mark_locked(&speaker_id);
         // Session-only rename: updates the active meeting/transcript without persisting a
         // cross-session remote voiceprint.
         let _ = diarizer.rename_speaker_session_only(&speaker_id, &clean);
@@ -824,10 +819,6 @@ pub(crate) fn merge_call_speakers(
         let Some((label, _)) = diarizer.merge_speakers(&source_id, &target_id) else {
             return Err("Could not find both speakers to merge".to_string());
         };
-        state
-            .call_speaker_labeler
-            .lock()
-            .on_speaker_merged(&source_id, &target_id);
         let color = diarizer
             .clusters()
             .iter()

@@ -399,8 +399,9 @@ pub fn normalize_record_tokens(text: &str) -> Vec<String> {
 }
 
 /// Dynamic acoustic ducking for Record Mode mic VAD: when laptop/monitor speakers are playing
-/// remote call audio (`sys_rms`), gently raises the mic VAD onset threshold so quiet speaker
-/// bleed doesn't trigger false `You` turns while close-mic user speech still passes easily.
+/// remote call audio (`sys_rms`), gently raises the mic VAD onset threshold proportionally to
+/// `base_threshold` so faint speaker bleed near the noise floor doesn't trigger false `You` turns,
+/// while keeping low-gain mics (`0.001–0.004` speech RMS) fully responsive during overlapping speech.
 pub fn effective_mic_vad_threshold(base_threshold: f32, sys_rms: f32) -> f32 {
     let base = if base_threshold.is_finite() {
         base_threshold
@@ -418,8 +419,12 @@ pub fn effective_mic_vad_threshold(base_threshold: f32, sys_rms: f32) -> f32 {
     if sys <= 0.012 {
         return base;
     }
-    let ducked = base + (sys - 0.012) * 0.40;
-    let cap = (base * 2.5).min(0.12).max(base);
+    // Scale proportionally to `base` rather than adding a full-scale absolute offset:
+    // acoustic bleed scales with the mic's own gain, and an absolute `+0.40 * sys` immediately
+    // slammed low-gain mics (`base ~ 0.002`) into a 2.5x ceiling above the user's normal voice.
+    let sys_excess = ((sys - 0.012) / 0.15).clamp(0.0, 1.0);
+    let ducked = base * (1.0 + 0.45 * sys_excess);
+    let cap = (base * 1.45).min(0.12).max(base);
     ducked.min(cap)
 }
 
@@ -1348,9 +1353,19 @@ mod tests {
         assert!((effective_mic_vad_threshold(0.0006, 0.010) - 0.0006).abs() < 1e-6);
         // Ultra-tiny/zero inputs stay safely floored at 0.0005.
         assert!((effective_mic_vad_threshold(0.0001, 0.0) - 0.0005).abs() < 1e-6);
-        // Active speaker playback (> 0.012) still ducks upward cleanly, capped at 2.5x.
-        let ducked = effective_mic_vad_threshold(0.0010, 0.05);
-        assert!(ducked > 0.0010 && (ducked - 0.0025).abs() < 1e-6);
+        // Active speaker playback (> 0.012) scales proportionally to `base` and stays capped at
+        // 1.45x so low-gain user speech (~0.0034 RMS over a 0.0020 adaptive floor) still triggers
+        // reliably during overlapping remote speech instead of slamming into a 2.5x wall.
+        let low_gain_mid = effective_mic_vad_threshold(0.0020, 0.05);
+        assert!(
+            low_gain_mid > 0.0020 && low_gain_mid < 0.0026,
+            "expected gentle proportional ducking for low-gain mic, got {low_gain_mid}"
+        );
+        let low_gain_loud = effective_mic_vad_threshold(0.0020, 0.20);
+        assert!(
+            (low_gain_loud - 0.0029).abs() < 1e-5 && low_gain_loud < 0.0034,
+            "loud remote speech must remain below typical low-gain user speech (0.0034), got {low_gain_loud}"
+        );
     }
 
     #[test]
