@@ -1695,7 +1695,9 @@ fn anchor_departed_surface(state: &AppState, departed: DepartedWindowInfo) {
     };
 
     let st = state.clone();
-    tokio::task::spawn_blocking(move || {
+    // Use `tauri::async_runtime::spawn_blocking` (not `tokio::task::spawn_blocking`):
+    // synchronous helpers may be called from threads without an entered Tokio runtime.
+    tauri::async_runtime::spawn_blocking(move || {
         let _ = upsert_universal_surface_card(
             &st,
             &departed.key,
@@ -1779,7 +1781,9 @@ pub(crate) fn record_user_prompt_activity(
 
     let Some(win) = cached_win.cloned() else {
         let store = state.store.clone();
-        tokio::task::spawn_blocking(move || {
+        // Called from synchronous `AppState::finish_card_with_details` — must not assume
+        // an ambient Tokio runtime context on the calling thread.
+        tauri::async_runtime::spawn_blocking(move || {
             let _ = store.record_thread_user_prompt_by_context_key(&sk, &snippet);
         });
         return;
@@ -1812,7 +1816,7 @@ pub(crate) fn record_user_prompt_activity(
     };
 
     let st = state.clone();
-    tokio::task::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let _ = st.store.record_thread_user_prompt_by_context_key(&sk, &snippet);
         let _ = upsert_universal_surface_card(
             &st,
