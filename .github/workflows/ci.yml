@@ -25,6 +25,9 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
       python: ${{ steps.filter.outputs.python }}
       rust: ${{ steps.filter.outputs.rust }}
+      llm_worker: ${{ steps.filter.outputs.llm_worker }}
+      deps_rust: ${{ steps.filter.outputs.deps_rust }}
+      deps_js: ${{ steps.filter.outputs.deps_js }}
       linux_image: ${{ steps.linux_image.outputs.image }}
     steps:
       - uses: actions/checkout@v4
@@ -64,6 +67,19 @@ jobs:
               - 'docker/linux-test.Dockerfile'
               - 'brand.json'
               - '.github/workflows/ci.yml'
+            llm_worker:
+              - 'crates/hud-llm-worker/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            deps_rust:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/**/Cargo.toml'
+              - 'apps/desktop/src-tauri/Cargo.toml'
+            deps_js:
+              - 'package.json'
+              - 'pnpm-lock.yaml'
+              - 'apps/**/package.json'
       - name: Check pre-baked Linux CI image in GHCR
         id: linux_image
         if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.rust == 'true'
@@ -198,8 +214,13 @@ jobs:
           if ! find "${HOME}/Library/Caches/ort.pyke.io" -name '*onnxruntime*' -print -quit 2>/dev/null | grep -q .; then
             find target -maxdepth 5 \( -name '*ort-sys*' -o -name '*ort_sys*' \) -exec rm -rf {} + 2>/dev/null || true
           fi
-      - name: Workspace Clippy (-D warnings)
-        run: cargo cl-all
+      # Match `cargo t` (`--lib --tests`) so Clippy and Test share the exact artifact graph
+      # without compiling `hud-llm-worker` (`llama-cpp-sys-2` CMake) unless it actually changed.
+      - name: Workspace Clippy (--lib --tests, -D warnings)
+        run: cargo clippy --workspace --exclude hud-dev-dylib --lib --tests -- -D warnings
+      - name: Sidecar Worker Clippy (only when hud-llm-worker or Cargo.lock changed)
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.llm_worker == 'true'
+        run: cargo clippy -p hud-llm-worker --all-targets -- -D warnings
       - name: Workspace Unit, E2E & IPC Contract Tests
         run: cargo t
 
@@ -297,6 +318,7 @@ jobs:
 
   security:
     name: Security (Secret Scan + Rust & npm Dependency Audits)
+    needs: [changes]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -310,17 +332,21 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Rust Dependency Audit (RustSec)
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.deps_rust == 'true'
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
       - uses: pnpm/action-setup@v4
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.deps_js == 'true'
         with:
           version: 10
       - uses: actions/setup-node@v4
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.deps_js == 'true'
         with:
           node-version: 22
           cache: pnpm
       - name: Frontend Production Dependency Audit
+        if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.deps_js == 'true'
         run: pnpm audit --prod --audit-level=high
 
   mark-lkg:

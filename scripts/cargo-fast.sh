@@ -97,7 +97,7 @@ case "$cmd" in
   light)
     target_dir="${CARGO_TARGET_DIR:-target-core}"
     ensure_no_spotlight_index "$target_dir"
-    exec env CARGO_TARGET_DIR="$target_dir" cargo test -p dictation-core -p call-core -p desktop-core -p shared-types -p hud-sdk --lib "$@"
+    exec env CARGO_TARGET_DIR="$target_dir" cargo test -p dictation-core -p call-core -p desktop-core -p hardware-tier -p shared-types -p hud-sdk --lib "$@"
     ;;
   desktop)
     target_dir="$(pick_heavy_target_dir)"
