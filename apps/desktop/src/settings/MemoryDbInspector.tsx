@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../lib/ipc";
+import { formatDateTime, formatFullDateTime } from "../lib/hooks";
 import type {
   MemoryDbTableCounts,
   MyDataDbTableName,
@@ -80,17 +81,7 @@ const CRASH_STATUS_FILTERS = [
 const WINDOW_OPTIONS = [7, 30, 90] as const;
 
 function formatRowTime(tsMs: number): string {
-  if (!Number.isFinite(tsMs) || tsMs <= 0) return "";
-  try {
-    return new Date(tsMs).toLocaleString(undefined, {
-      month: "short",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    });
-  } catch {
-    return String(tsMs);
-  }
+  return formatDateTime(tsMs);
 }
 
 function formatRate(rate: number): string {
@@ -645,7 +636,10 @@ export function MemoryDbInspector({
                             {sig.signature}
                           </span>
                         </div>
-                        <span className="shrink-0 font-mono text-[9px] text-slate-400">
+                        <span
+                          title={formatFullDateTime(sig.lastSeenMs)}
+                          className="shrink-0 font-mono text-[9px] text-slate-400 tabular-nums"
+                        >
                           {sig.count}× · {formatRowTime(sig.lastSeenMs)}
                         </span>
                       </button>
@@ -809,7 +803,10 @@ export function MemoryDbInspector({
                             </span>
                           )}
                         </div>
-                        <span className="shrink-0 font-mono text-[9px] text-slate-500">
+                        <span
+                          title={formatFullDateTime(row.tsMs)}
+                          className="shrink-0 font-mono text-[9px] text-slate-500 tabular-nums"
+                        >
                           {formatRowTime(row.tsMs)}
                         </span>
                       </div>
@@ -950,6 +947,11 @@ export function MemoryDbInspector({
                           </button>
                         </div>
 
+                        {row.tsMs > 0 && (
+                          <div className="font-mono text-[9px] text-slate-400 tabular-nums select-text">
+                            Recorded {formatFullDateTime(row.tsMs)}
+                          </div>
+                        )}
                         <pre className="max-h-[180px] overflow-auto rounded-md border border-white/[0.06] bg-slate-950/90 p-2 font-mono text-[9.5px] leading-relaxed text-slate-300 select-text">
                           {JSON.stringify(row.rawJson ?? row, null, 2)}
                         </pre>

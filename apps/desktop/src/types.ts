@@ -1691,6 +1691,7 @@ export interface DataStoreSummary {
   path: string;
   usedForLocalTraining: boolean;
   retentionNote: string;
+  lastUpdatedAt?: string | null;
 }
 
 export interface LearnedCorrectionSummary {

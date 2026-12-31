@@ -129,6 +129,7 @@ const SAMPLE_OVERVIEW: MyDataOverview = {
       path: "/Users/test/Library/Application Support/computer-hud/voice-dataset",
       usedForLocalTraining: true,
       retentionNote: "Capped at 500 MB",
+      lastUpdatedAt: "2026-12-26T01:05:00Z",
     },
     {
       id: "dashcam",
@@ -487,10 +488,16 @@ describe("MyDataTab", () => {
     expect(screen.getByText("Silero")).toBeInTheDocument();
     expect(screen.getByText("sierra vad")).toBeInTheDocument();
     expect(screen.getByText("Silero VAD")).toBeInTheDocument();
+    expect(screen.getByTestId("mydata-correction-time")).toHaveTextContent(
+      /Dec 2[56]/i
+    );
 
     const voiceStore = screen.getByTestId("mydata-store-voiceDataset");
     expect(within(voiceStore).getByText("Local Training")).toBeInTheDocument();
     expect(within(voiceStore).getByText("12.0 MB")).toBeInTheDocument();
+    expect(
+      within(voiceStore).getByTestId("mydata-store-updated-voiceDataset")
+    ).toHaveTextContent(/Updated .*Dec 2[56]/i);
 
     expect(
       screen.getByText("Fix the Whisper first-start race condition")

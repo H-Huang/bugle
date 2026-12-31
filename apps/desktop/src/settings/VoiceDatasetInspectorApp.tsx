@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
   Copy,
   EyeOff,
   Loader2,
@@ -19,6 +20,7 @@ import {
   Volume2,
 } from "lucide-react";
 import { api } from "../lib/ipc";
+import { formatDateTime, formatFullDateTime } from "../lib/hooks";
 import {
   analyzeWavWaveform,
   useWavPlayback,
@@ -252,6 +254,8 @@ export function filterInspectorClips(
       clip.referenceText.toLowerCase().includes(q) ||
       (clip.baseHypothesis ?? "").toLowerCase().includes(q) ||
       clip.clipId.toLowerCase().includes(q) ||
+      (clip.timestamp ?? "").toLowerCase().includes(q) ||
+      formatDateTime(clip.timestamp).toLowerCase().includes(q) ||
       clip.reasons.some((r) => r.toLowerCase().includes(q)) ||
       clip.warnings.some((w) => w.toLowerCase().includes(q))
     );
@@ -892,6 +896,17 @@ export default function VoiceDatasetInspectorApp({
                       {clip.referenceText}
                     </p>
 
+                    {clip.timestamp && (
+                      <div
+                        data-testid="voice-clip-row-time"
+                        title={formatFullDateTime(clip.timestamp)}
+                        className="mt-1 flex items-center gap-1 text-[10px] font-mono text-zinc-500 tabular-nums"
+                      >
+                        <Clock className="w-2.5 h-2.5 shrink-0" />
+                        <span>{formatDateTime(clip.timestamp)}</span>
+                      </div>
+                    )}
+
                     {allTags.length > 0 && (
                       <div className="flex flex-wrap gap-1 mt-1.5">
                         {allTags.slice(0, 3).map((tag) => (
@@ -951,9 +966,21 @@ export default function VoiceDatasetInspectorApp({
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] text-zinc-500 font-mono truncate select-text">
-                    {selectedClip.clipId}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-zinc-500">
+                    {selectedClip.timestamp && (
+                      <span
+                        data-testid="voice-clip-added-at"
+                        title={selectedClip.timestamp}
+                        className="inline-flex items-center gap-1 text-zinc-400 tabular-nums select-text"
+                      >
+                        <Clock className="w-3 h-3 text-zinc-500 shrink-0" />
+                        Added {formatFullDateTime(selectedClip.timestamp)}
+                      </span>
+                    )}
+                    <p className="font-mono truncate select-text">
+                      {selectedClip.clipId}
+                    </p>
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">

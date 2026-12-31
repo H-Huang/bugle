@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { Loader2, Square, Volume2 } from "lucide-react";
 import type { WavPlaybackControls } from "../lib/audioPlayback";
+import { formatDateTime, formatFullDateTime } from "../lib/hooks";
 import { api } from "../lib/ipc";
 import type { OwnerVoiceEnrollmentClip } from "../types";
 
@@ -136,6 +137,15 @@ export const EnrolledVoiceClipsList = memo(function EnrolledVoiceClipsList({
                 <span className="shrink-0 font-mono text-[9.5px] text-slate-500">
                   {clip.durationSecs.toFixed(1)}s
                 </span>
+                {clip.createdAt && (
+                  <span
+                    data-testid="enrolled-clip-time"
+                    title={formatFullDateTime(clip.createdAt)}
+                    className="shrink-0 font-mono text-[9px] text-slate-500 tabular-nums"
+                  >
+                    · {formatDateTime(clip.createdAt)}
+                  </span>
+                )}
               </div>
 
               <button

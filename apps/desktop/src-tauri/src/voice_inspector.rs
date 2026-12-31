@@ -176,10 +176,47 @@ fn dev_recorder_sidecar_path(audio_path: &Path, source: &str) -> Option<PathBuf>
     }
 }
 
+#[derive(Debug, Default)]
+struct DevRecorderSidecarState {
+    text: Option<String>,
+    has_user_correction: bool,
+    excluded: bool,
+    reason: Option<String>,
+    timestamp: Option<String>,
+}
+
+fn parse_sidecar_timestamp(val: &serde_json::Value) -> Option<String> {
+    let field = val
+        .get("timestamp")
+        .or_else(|| val.get("ts"))
+        .or_else(|| val.get("createdAt"))
+        .or_else(|| val.get("created_at"))?;
+    if let Some(s) = field.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return chrono::DateTime::parse_from_rfc3339(trimmed)
+            .ok()
+            .map(|dt| dt.with_timezone(&chrono::Utc).to_rfc3339())
+            .or_else(|| Some(trimmed.to_string()));
+    }
+    if let Some(ms) = field.as_i64() {
+        return chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+            .map(|dt| dt.to_rfc3339());
+    }
+    None
+}
+
+fn file_mtime_rfc3339(path: &Path) -> Option<String> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    Some(chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339())
+}
+
 fn read_dev_recorder_sidecar_state(
     audio_path: &Path,
     source: &str,
-) -> Option<(Option<String>, bool, bool, Option<String>)> {
+) -> Option<DevRecorderSidecarState> {
     let sidecar = dev_recorder_sidecar_path(audio_path, source)?;
     let raw = fs::read_to_string(sidecar).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -206,7 +243,14 @@ fn read_dev_recorder_sidecar_state(
         .get("exclusionReason")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    Some((text, has_user_correction, excluded, reason))
+    let timestamp = parse_sidecar_timestamp(&val);
+    Some(DevRecorderSidecarState {
+        text,
+        has_user_correction,
+        excluded,
+        reason,
+        timestamp,
+    })
 }
 
 fn effective_record_text(rec: &VoiceClipRecord) -> String {
@@ -331,11 +375,10 @@ pub fn build_inspector_state_from_roots(
             if validate_inside_root(&abs_audio, dev_recorder_root).is_err() {
                 continue;
             }
-            let (live_text, has_user_correction, live_excluded, live_reason) =
-                read_dev_recorder_sidecar_state(&abs_audio, &ae.source)
-                    .unwrap_or((None, false, false, None));
-            let reference_text = live_text.unwrap_or_else(|| ae.reference_text.clone());
-            let quality = if has_user_correction {
+            let sidecar = read_dev_recorder_sidecar_state(&abs_audio, &ae.source)
+                .unwrap_or_default();
+            let reference_text = sidecar.text.unwrap_or_else(|| ae.reference_text.clone());
+            let quality = if sidecar.has_user_correction {
                 "gold_user_edit".to_string()
             } else {
                 ae.quality
@@ -345,11 +388,14 @@ pub fn build_inspector_state_from_roots(
                 .as_ref()
                 .map(|h| h.raw_duration_secs)
                 .unwrap_or(0.0);
-            let status = if live_excluded {
+            let status = if sidecar.excluded {
                 "excluded".to_string()
             } else {
                 ae.status.clone()
             };
+            let timestamp = sidecar
+                .timestamp
+                .or_else(|| file_mtime_rfc3339(&abs_audio));
             clips.push(VoiceInspectorClip {
                 clip_id: ae.clip_id,
                 source: ae.source,
@@ -357,7 +403,7 @@ pub fn build_inspector_state_from_roots(
                 quality,
                 status,
                 duplicate_of: ae.duplicate_of,
-                timestamp: None,
+                timestamp,
                 app_category: None,
                 duration_secs,
                 raw_text: None,
@@ -365,9 +411,9 @@ pub fn build_inspector_state_from_roots(
                 base_hypothesis: ae.base_hypothesis,
                 wer: ae.wer,
                 cer: ae.cer,
-                excluded_from_training: live_excluded,
+                excluded_from_training: sidecar.excluded,
                 excluded_from_pseudo: false,
-                exclusion_reason: live_reason,
+                exclusion_reason: sidecar.reason,
                 reasons: ae.reasons,
                 warnings: ae.warnings,
                 hygiene: ae.hygiene,
@@ -897,7 +943,7 @@ mod tests {
         fs::write(&wav, b"RIFF").unwrap();
         fs::write(
             &manifest,
-            r#"{"id":"flag-1","correctedText":"Old text","note":"keep me"}"#,
+            r#"{"id":"flag-1","timestamp":"2026-12-30T18:15:00Z","correctedText":"Old text","note":"keep me"}"#,
         )
         .unwrap();
 
@@ -917,12 +963,100 @@ mod tests {
         assert_eq!(parsed["excludedFromTraining"], true);
         assert_eq!(parsed["note"], "keep me");
 
-        let (text, has_user_correction, excluded, reason) =
-            read_dev_recorder_sidecar_state(&wav, "dev_recorder_flag").unwrap();
-        assert_eq!(text.as_deref(), Some("New clean text"));
-        assert!(has_user_correction);
-        assert!(excluded);
-        assert_eq!(reason.as_deref(), Some("truncated"));
+        let sidecar = read_dev_recorder_sidecar_state(&wav, "dev_recorder_flag").unwrap();
+        assert_eq!(sidecar.text.as_deref(), Some("New clean text"));
+        assert!(sidecar.has_user_correction);
+        assert!(sidecar.excluded);
+        assert_eq!(sidecar.reason.as_deref(), Some("truncated"));
+        assert_eq!(
+            sidecar.timestamp.as_deref(),
+            Some("2026-12-30T18:15:00+00:00")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dev_recorder_clips_populate_timestamp_from_sidecar_or_mtime_fallback() {
+        let (base, store, dev_dir) = temp_roots();
+        let clip_dir = dev_dir.join("clips").join("clip-with-ts");
+        let fallback_dir = dev_dir.join("flags").join("flag-no-ts");
+        fs::create_dir_all(&clip_dir).unwrap();
+        fs::create_dir_all(&fallback_dir).unwrap();
+
+        let clip_wav = clip_dir.join("processed.wav");
+        let flag_wav = fallback_dir.join("processed.wav");
+        fs::write(&clip_wav, b"RIFF").unwrap();
+        fs::write(&flag_wav, b"RIFF").unwrap();
+        fs::write(
+            clip_dir.join("meta.json"),
+            r#"{"ts":"2026-12-28T14:22:10Z","finalText":"Check clip timestamp."}"#,
+        )
+        .unwrap();
+        fs::write(
+            fallback_dir.join("manifest.json"),
+            r#"{"id":"flag-no-ts","typedText":"Fallback mtime timestamp."}"#,
+        )
+        .unwrap();
+
+        let cache_json = serde_json::json!({
+            "auditedAt": "2026-12-31T10:00:00Z",
+            "model": "parakeet-tdt-0.6b-v2",
+            "samples": [
+                {
+                    "clipId": "clip-with-ts",
+                    "audioPath": clip_wav.to_string_lossy(),
+                    "source": "dev_recorder_clip",
+                    "quality": "pseudo_large_model",
+                    "status": "clean",
+                    "duplicateOf": null,
+                    "referenceText": "Check clip timestamp.",
+                    "baseHypothesis": "Check clip timestamp.",
+                    "wer": 0.0,
+                    "cer": 0.0,
+                    "reasons": [],
+                    "warnings": []
+                },
+                {
+                    "clipId": "flag-no-ts",
+                    "audioPath": flag_wav.to_string_lossy(),
+                    "source": "dev_recorder_flag",
+                    "quality": "gold_user_edit",
+                    "status": "clean",
+                    "duplicateOf": null,
+                    "referenceText": "Fallback mtime timestamp.",
+                    "baseHypothesis": "Fallback mtime timestamp.",
+                    "wer": 0.0,
+                    "cer": 0.0,
+                    "reasons": [],
+                    "warnings": []
+                }
+            ]
+        });
+        fs::write(
+            audit_cache_path(store.root_dir()),
+            serde_json::to_string_pretty(&cache_json).unwrap(),
+        )
+        .unwrap();
+
+        let st = build_inspector_state_from_roots(&store, &dev_dir, true, true);
+        let by_id: HashMap<&str, &VoiceInspectorClip> = st
+            .clips
+            .iter()
+            .map(|c| (c.clip_id.as_str(), c))
+            .collect();
+        assert_eq!(
+            by_id["clip-with-ts"].timestamp.as_deref(),
+            Some("2026-12-28T14:22:10+00:00")
+        );
+        assert!(
+            by_id["flag-no-ts"]
+                .timestamp
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .is_some(),
+            "expected valid RFC3339 mtime fallback when sidecar lacks timestamp"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

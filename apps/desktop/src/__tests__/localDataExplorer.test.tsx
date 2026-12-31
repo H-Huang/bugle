@@ -49,6 +49,7 @@ const SAMPLE_OVERVIEW: MyDataOverview = {
       path: "/Users/test/Library/Application Support/bugle/voice-dataset",
       usedForLocalTraining: true,
       retentionNote: "Capped at 500 MB",
+      lastUpdatedAt: "2026-12-29T18:05:00Z",
     },
     {
       id: "dashcam",
@@ -234,6 +235,9 @@ describe("LocalDataExplorerApp", () => {
         screen.getByText("Voice Training Dataset & Personal Vocabulary")
       ).toBeInTheDocument();
     });
+    expect(
+      screen.getByTestId("explorer-store-updated-voiceDataset")
+    ).toHaveTextContent(/Updated .*Dec 29/i);
 
     // Secondary Reveal Raw Folder in sidebar calls openMyDataPath with root dir.
     await user.click(screen.getByRole("button", { name: /Reveal Raw Folder/i }));
@@ -246,6 +250,7 @@ describe("LocalDataExplorerApp", () => {
     await waitFor(() => {
       expect(mockApi.getVoiceDatasetInspectorState).toHaveBeenCalled();
       expect(screen.getByText("clip-qwen-1")).toBeInTheDocument();
+      expect(screen.getByTestId("voice-clip-added-at")).toHaveTextContent(/Added .*Dec 29/i);
     });
   });
 

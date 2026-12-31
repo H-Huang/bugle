@@ -147,6 +147,8 @@ describe("OwnerVoiceEnrollment", () => {
       <EnrolledVoiceClipsList clips={clips} playback={playback} disabled={false} />
     );
 
+    expect(screen.getByTestId("enrolled-clip-time")).toHaveTextContent(/Apr 20/i);
+
     fireEvent.click(screen.getByTestId("enrolled-clip-play-clip-1"));
     expect(mocks.getOwnerVoiceEnrollmentClipWav).toHaveBeenCalledWith("clip-1");
 

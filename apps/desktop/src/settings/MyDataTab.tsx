@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { api } from "../lib/ipc";
 import { BRAND } from "../lib/brand";
+import { formatDateTime, formatFullDateTime } from "../lib/hooks";
 import {
   storeIdToExplorerSection,
   type DataExplorerSection,
@@ -114,19 +115,7 @@ export function formatBytes(bytes: number): string {
 }
 
 function formatTimelineTime(iso: string): string {
-  if (!iso) return "";
-  const parsed = Date.parse(iso);
-  if (Number.isNaN(parsed)) return iso;
-  try {
-    return new Date(parsed).toLocaleString(undefined, {
-      month: "short",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    });
-  } catch {
-    return iso;
-  }
+  return formatDateTime(iso) || iso;
 }
 
 interface MyDataTabProps {
@@ -618,7 +607,9 @@ export function MyDataTab({
                 {adaptiveProfile.analyzedFlags.toLocaleString()} flags
               </span>
               {adaptiveProfile.generatedAt && (
-                <span>Updated {formatTimelineTime(adaptiveProfile.generatedAt)}</span>
+                <span title={formatFullDateTime(adaptiveProfile.generatedAt)}>
+                  Updated {formatTimelineTime(adaptiveProfile.generatedAt)}
+                </span>
               )}
             </div>
 
@@ -981,15 +972,26 @@ export function MyDataTab({
                 {personalization.recentCorrections.slice(0, 5).map((pair, idx) => (
                   <div
                     key={`${pair.timestamp}-${idx}`}
-                    className="flex items-center gap-1.5 rounded-md border border-white/[0.06] bg-slate-950/50 px-2 py-1 text-[10px]"
+                    className="flex items-center justify-between gap-2 rounded-md border border-white/[0.06] bg-slate-950/50 px-2 py-1 text-[10px]"
                   >
-                    <span className="truncate text-slate-400 line-through">
-                      {pair.heard}
-                    </span>
-                    <ArrowRight className="h-3 w-3 shrink-0 text-emerald-400" />
-                    <span className="truncate font-medium text-emerald-200">
-                      {pair.intended}
-                    </span>
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate text-slate-400 line-through">
+                        {pair.heard}
+                      </span>
+                      <ArrowRight className="h-3 w-3 shrink-0 text-emerald-400" />
+                      <span className="truncate font-medium text-emerald-200">
+                        {pair.intended}
+                      </span>
+                    </div>
+                    {pair.timestamp && (
+                      <span
+                        data-testid="mydata-correction-time"
+                        title={formatFullDateTime(pair.timestamp)}
+                        className="shrink-0 font-mono text-[9px] text-slate-500 tabular-nums"
+                      >
+                        {formatTimelineTime(pair.timestamp)}
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1053,6 +1055,18 @@ export function MyDataTab({
                         {store.itemCount.toLocaleString()}{" "}
                         {store.itemCount === 1 ? "item" : "items"}
                       </span>
+                      {store.lastUpdatedAt && (
+                        <>
+                          <span>·</span>
+                          <span
+                            data-testid={`mydata-store-updated-${store.id}`}
+                            title={formatFullDateTime(store.lastUpdatedAt)}
+                            className="font-mono text-slate-400 tabular-nums"
+                          >
+                            Updated {formatTimelineTime(store.lastUpdatedAt)}
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
@@ -1228,7 +1242,10 @@ export function MyDataTab({
                           </span>
                         )}
                       </div>
-                      <span className="shrink-0 font-mono text-[9px] text-slate-500">
+                      <span
+                        title={formatFullDateTime(item.timestamp)}
+                        className="shrink-0 font-mono text-[9px] text-slate-500 tabular-nums"
+                      >
                         {formatTimelineTime(item.timestamp)}
                       </span>
                     </div>

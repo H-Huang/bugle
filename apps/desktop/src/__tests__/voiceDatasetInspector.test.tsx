@@ -76,6 +76,7 @@ function makeSampleState(): VoiceInspectorState {
         audioPath: "/tmp/voice-dataset/clips/clip-review.wav",
         quality: "gold_user_edit",
         status: "needs_review",
+        timestamp: "2026-12-29T18:15:00Z",
         durationSecs: 4.5,
         referenceText: "Let's commitand push the changes.",
         baseHypothesis: "Let's commit and push the changes.",
@@ -103,6 +104,7 @@ function makeSampleState(): VoiceInspectorState {
         audioPath: "/tmp/dev-recorder/flags/f1/processed.wav",
         quality: "gold_user_edit",
         status: "quarantined",
+        timestamp: "2026-12-28T09:30:00Z",
         durationSecs: 60.0,
         referenceText: "Can we improve upon our local text model? Talking about Qwen.",
         baseHypothesis: "Text model? Talking about Quinn.",
@@ -186,6 +188,8 @@ describe("VoiceDatasetInspectorApp", () => {
     await waitFor(() => {
       expect(screen.getByText("clip-review")).toBeInTheDocument();
     });
+    expect(screen.getByTestId("voice-clip-row-time")).toHaveTextContent(/Dec 29/i);
+    expect(screen.getByTestId("voice-clip-added-at")).toHaveTextContent(/Added .*Dec 29/i);
     expect(
       screen.getByText(/Possible missing-space typo in the label/i)
     ).toBeInTheDocument();

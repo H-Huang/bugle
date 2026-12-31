@@ -2,6 +2,7 @@
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use shared_types::MyDataTimelineItem;
 
@@ -11,31 +12,47 @@ pub fn hud_data_root_dir() -> PathBuf {
         .join(shared_types::brand::APP_SLUG)
 }
 
-pub fn dir_size_bytes(path: &Path) -> u64 {
+pub fn dir_size_and_latest_mtime(path: &Path) -> (u64, Option<SystemTime>) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return 0;
+        return (0, None);
     };
     if meta.is_file() {
-        return meta.len();
+        return (meta.len(), meta.modified().ok());
     }
     if !meta.is_dir() {
-        return 0;
+        return (0, None);
     }
     let mut total = 0u64;
+    let mut latest = meta.modified().ok();
     let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
+        return (0, latest);
     };
     for entry in entries.flatten() {
         let p = entry.path();
         if let Ok(m) = entry.metadata() {
             if m.is_file() {
                 total = total.saturating_add(m.len());
+                if let Ok(mt) = m.modified() {
+                    latest = Some(latest.map_or(mt, |cur| cur.max(mt)));
+                }
             } else if m.is_dir() {
-                total = total.saturating_add(dir_size_bytes(&p));
+                let (sub_bytes, sub_latest) = dir_size_and_latest_mtime(&p);
+                total = total.saturating_add(sub_bytes);
+                if let Some(mt) = sub_latest {
+                    latest = Some(latest.map_or(mt, |cur| cur.max(mt)));
+                }
             }
         }
     }
-    total
+    (total, latest)
+}
+
+pub fn system_time_to_rfc3339(ts: Option<SystemTime>) -> Option<String> {
+    ts.map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+}
+
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    dir_size_and_latest_mtime(path).0
 }
 
 pub fn count_dir_entries(path: &Path) -> usize {
@@ -408,6 +425,26 @@ mod tests {
         assert_eq!(tail[0].id, "row-499");
         // Must have read far fewer than all 500 rows because of the 2 KiB cap.
         assert!(tail.len() < 40, "expected tail-bounded rows, got {}", tail.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_size_and_latest_mtime_tracks_nested_files_and_formats_rfc3339() {
+        let dir = std::env::temp_dir().join(format!("hud-mydata-mtime-{}", uuid::Uuid::new_v4()));
+        let nested = dir.join("clips");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("a.wav"), b"123456").unwrap();
+        std::fs::write(dir.join("manifest.jsonl"), b"abcd").unwrap();
+
+        let (bytes, latest) = dir_size_and_latest_mtime(&dir);
+        assert_eq!(bytes, 10);
+        let iso = system_time_to_rfc3339(latest).expect("expected latest mtime");
+        assert!(chrono::DateTime::parse_from_rfc3339(&iso).is_ok());
+
+        let (missing_bytes, missing_mtime) = dir_size_and_latest_mtime(&dir.join("does-not-exist"));
+        assert_eq!(missing_bytes, 0);
+        assert!(missing_mtime.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

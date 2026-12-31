@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../lib/ipc";
+import { formatDateTime, formatFullDateTime } from "../lib/hooks";
 import type {
   WorkEpisodeDetail,
   WorkEpisodeRow,
@@ -35,17 +36,7 @@ const SHARE_FILTERS: Array<{ id: "all" | WorkEpisodeShareState; label: string }>
   ];
 
 function formatTime(tsMs: number): string {
-  if (!Number.isFinite(tsMs) || tsMs <= 0) return "";
-  try {
-    return new Date(tsMs).toLocaleString(undefined, {
-      month: "short",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    });
-  } catch {
-    return String(tsMs);
-  }
+  return formatDateTime(tsMs);
 }
 
 function formatStepTime(tsMs: number): string {
@@ -392,7 +383,10 @@ export function WorkTracesViewer({
                             </span>
                           )}
                         </div>
-                        <span className="shrink-0 font-mono text-[9px] text-slate-500">
+                        <span
+                          title={`${formatFullDateTime(ep.startedAtMs)} → ${formatFullDateTime(ep.endedAtMs)}`}
+                          className="shrink-0 font-mono text-[9px] text-slate-500 tabular-nums"
+                        >
                           {formatTime(ep.endedAtMs)} ·{" "}
                           {formatDuration(ep.startedAtMs, ep.endedAtMs)}
                         </span>
@@ -498,6 +492,10 @@ export function WorkTracesViewer({
                           </button>
                         </div>
 
+                        <div className="font-mono text-[9px] text-slate-400 tabular-nums select-text">
+                          {formatFullDateTime(ep.startedAtMs)} →{" "}
+                          {formatFullDateTime(ep.endedAtMs)}
+                        </div>
                         {/* Ordered step-by-step trace */}
                         {isLoadingDetail ? (
                           <div className="flex items-center gap-1.5 py-2 text-[10px] text-slate-400">
@@ -547,7 +545,10 @@ export function WorkTracesViewer({
                                       </span>
                                     )}
                                   </div>
-                                  <span className="shrink-0 font-mono text-[8.5px] text-slate-500">
+                                  <span
+                                    title={formatFullDateTime(ev.tsMs)}
+                                    className="shrink-0 font-mono text-[8.5px] text-slate-500 tabular-nums"
+                                  >
                                     {formatStepTime(ev.tsMs)}
                                   </span>
                                 </div>

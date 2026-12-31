@@ -20,6 +20,7 @@ import {
   Volume2,
 } from "lucide-react";
 import { api } from "../lib/ipc";
+import { formatDateTime, formatFullDateTime } from "../lib/hooks";
 import type { MyDataOverview, MyDataTimelineItem } from "../types";
 import { MemoryDbInspector } from "./MemoryDbInspector";
 import VoiceDatasetInspectorApp from "./VoiceDatasetInspectorApp";
@@ -464,7 +465,7 @@ export default function LocalDataExplorerApp({
                           <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
                             {store.description}
                           </p>
-                          <div className="flex items-center gap-2 text-[11px] text-zinc-500 mt-1.5 font-mono">
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 mt-1.5 font-mono">
                             <span className="text-zinc-300">
                               {formatBytes(store.sizeBytes)}
                             </span>
@@ -473,6 +474,18 @@ export default function LocalDataExplorerApp({
                               {store.itemCount.toLocaleString()}{" "}
                               {store.itemCount === 1 ? "item" : "items"}
                             </span>
+                            {store.lastUpdatedAt && (
+                              <>
+                                <span>·</span>
+                                <span
+                                  data-testid={`explorer-store-updated-${store.id}`}
+                                  title={formatFullDateTime(store.lastUpdatedAt)}
+                                  className="text-zinc-400"
+                                >
+                                  Updated {formatDateTime(store.lastUpdatedAt)}
+                                </span>
+                              </>
+                            )}
                           </div>
                         </div>
 
@@ -621,8 +634,11 @@ export default function LocalDataExplorerApp({
                         <p className="text-xs text-zinc-200 line-clamp-2 leading-relaxed">
                           {item.text}
                         </p>
-                        <div className="text-[10px] text-zinc-500 mt-1">
-                          {new Date(item.timestamp).toLocaleString()}
+                        <div
+                          title={formatFullDateTime(item.timestamp)}
+                          className="text-[10px] font-mono text-zinc-500 mt-1 tabular-nums"
+                        >
+                          {formatDateTime(item.timestamp) || new Date(item.timestamp).toLocaleString()}
                         </div>
                       </button>
                     );
@@ -664,8 +680,13 @@ export default function LocalDataExplorerApp({
                           {selectedTimelineItem.subtitle}
                         </p>
                       )}
-                      <p className="text-[11px] text-zinc-500">
-                        {new Date(selectedTimelineItem.timestamp).toLocaleString()} · source:{" "}
+                      <p
+                        title={selectedTimelineItem.timestamp}
+                        className="text-[11px] text-zinc-500 tabular-nums"
+                      >
+                        {formatFullDateTime(selectedTimelineItem.timestamp) ||
+                          new Date(selectedTimelineItem.timestamp).toLocaleString()}{" "}
+                        · source:{" "}
                         <span className="font-mono">{selectedTimelineItem.source}</span>
                       </p>
                     </div>

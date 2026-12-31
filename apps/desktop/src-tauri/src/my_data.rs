@@ -9,8 +9,9 @@
 //! - Dev Flight Recorder (`dev-recorder/`)
 
 use desktop_core::my_data::{
-    count_dir_entries, count_non_empty_lines, dir_size_bytes, filter_timeline_items,
-    hud_data_root_dir, read_activity_log_tail, validate_path_inside_hud_roots,
+    count_dir_entries, count_non_empty_lines, dir_size_and_latest_mtime, filter_timeline_items,
+    hud_data_root_dir, read_activity_log_tail, system_time_to_rfc3339,
+    validate_path_inside_hud_roots,
 };
 use shared_types::{
     AdaptiveUserProfile, DataStoreSummary, LearnedCorrectionSummary, MyDataOverview,
@@ -62,31 +63,38 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
         })
         .collect();
 
-    let dashcam_bytes = dir_size_bytes(&dashcam_dir);
+    let (dashcam_bytes, dashcam_mtime) = dir_size_and_latest_mtime(&dashcam_dir);
     let (transcript_session_count, transcript_session_bytes) = state.store.transcript_sessions_stats();
     let memory_db_path = dashcam_dir.join("memory.db");
-    let activity_bytes = dir_size_bytes(&activity_path) + dir_size_bytes(&activity_rotated_path);
+    let (_, memory_db_mtime) = dir_size_and_latest_mtime(&memory_db_path);
+    let (activity_cur_bytes, activity_cur_mtime) = dir_size_and_latest_mtime(&activity_path);
+    let (activity_rot_bytes, activity_rot_mtime) = dir_size_and_latest_mtime(&activity_rotated_path);
+    let activity_bytes = activity_cur_bytes.saturating_add(activity_rot_bytes);
+    let activity_mtime = activity_cur_mtime.max(activity_rot_mtime);
     let activity_count =
         count_non_empty_lines(&activity_path) + count_non_empty_lines(&activity_rotated_path);
-    let voice_bytes = dir_size_bytes(&voice_dir);
-    let repros_bytes = dir_size_bytes(&repros_dir);
+    let (voice_bytes, voice_mtime) = dir_size_and_latest_mtime(&voice_dir);
+    let (repros_bytes, repros_mtime) = dir_size_and_latest_mtime(&repros_dir);
     let repros_count = count_dir_entries(&repros_dir);
-    let traces_bytes = dir_size_bytes(&traces_path) + dir_size_bytes(&traces_rotated_path);
+    let (traces_cur_bytes, traces_cur_mtime) = dir_size_and_latest_mtime(&traces_path);
+    let (traces_rot_bytes, traces_rot_mtime) = dir_size_and_latest_mtime(&traces_rotated_path);
+    let traces_bytes = traces_cur_bytes.saturating_add(traces_rot_bytes);
+    let traces_mtime = traces_cur_mtime.max(traces_rot_mtime);
     let traces_count =
         count_non_empty_lines(&traces_path) + count_non_empty_lines(&traces_rotated_path);
-    let dev_rec_bytes = dir_size_bytes(&dev_rec_dir);
+    let (dev_rec_bytes, dev_rec_mtime) = dir_size_and_latest_mtime(&dev_rec_dir);
     let dev_rec_clips = count_dir_entries(&dev_rec_dir.join("clips"));
     let dev_rec_signals = count_dir_entries(&dev_rec_dir.join("signals"));
     let dev_rec_flags = count_dir_entries(&dev_rec_dir.join("flags"));
     let dev_rec_crashes = count_dir_entries(&dev_rec_dir.join("crashes"));
     let voiceprints_path = root.join("voiceprints.json");
-    let voiceprints_bytes = dir_size_bytes(&voiceprints_path);
+    let (voiceprints_bytes, voiceprints_mtime) = dir_size_and_latest_mtime(&voiceprints_path);
     let voiceprints_count = usize::from(state.owner_voiceprint.read().is_some());
     let user_profile_path = state.user_profile.profile_path();
-    let user_profile_bytes = dir_size_bytes(&user_profile_path);
+    let (user_profile_bytes, user_profile_mtime) = dir_size_and_latest_mtime(&user_profile_path);
     let user_profile_count = usize::from(user_profile_path.exists());
     let personal_lora_dir = desktop_core::personal_lora::default_work_dir();
-    let personal_lora_bytes = dir_size_bytes(&personal_lora_dir);
+    let (personal_lora_bytes, personal_lora_mtime) = dir_size_and_latest_mtime(&personal_lora_dir);
     let personal_lora_count = count_dir_entries(&personal_lora_dir);
 
     let stores = vec![
@@ -99,6 +107,7 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
             path: voice_dir.to_string_lossy().to_string(),
             used_for_local_training: true,
             retention_note: format!("Capped at {} MB", stt_cfg.data_collection.max_storage_mb),
+            last_updated_at: system_time_to_rfc3339(voice_mtime),
         },
         DataStoreSummary {
             id: "dashcam".to_string(),
@@ -114,6 +123,7 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
                 dashcam_cfg.text_retention_days,
                 dashcam_cfg.max_disk_mb
             ),
+            last_updated_at: system_time_to_rfc3339(dashcam_mtime),
         },
         DataStoreSummary {
             id: "transcriptSessions".to_string(),
@@ -129,6 +139,7 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
                 context_engine::DEFAULT_TRANSCRIPT_SESSIONS_MAX_COUNT,
                 context_engine::DEFAULT_TRANSCRIPT_SESSIONS_MAX_BYTES / (1024 * 1024)
             ),
+            last_updated_at: system_time_to_rfc3339(memory_db_mtime),
         },
         DataStoreSummary {
             id: "activityLog".to_string(),
@@ -139,6 +150,7 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
             path: activity_path.to_string_lossy().to_string(),
             used_for_local_training: true,
             retention_note: "Local history (20 MB cap)".to_string(),
+            last_updated_at: system_time_to_rfc3339(activity_mtime),
         },
         DataStoreSummary {
             id: "dictationRepros".to_string(),
@@ -149,6 +161,7 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
             path: repros_dir.to_string_lossy().to_string(),
             used_for_local_training: true,
             retention_note: "Saved until cleared".to_string(),
+            last_updated_at: system_time_to_rfc3339(repros_mtime),
         },
         DataStoreSummary {
             id: "dictationTraces".to_string(),
@@ -159,6 +172,7 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
             path: traces_path.to_string_lossy().to_string(),
             used_for_local_training: false,
             retention_note: "Local log".to_string(),
+            last_updated_at: system_time_to_rfc3339(traces_mtime),
         },
         DataStoreSummary {
             id: "devRecorder".to_string(),
@@ -172,6 +186,7 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
                 "Clips {}m · Signals 7d · Flags & Crashes permanent",
                 dev_rec_cfg.clip_retention_mins
             ),
+            last_updated_at: system_time_to_rfc3339(dev_rec_mtime),
         },
         DataStoreSummary {
             id: "voiceprints".to_string(),
@@ -182,6 +197,7 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
             path: voiceprints_path.to_string_lossy().to_string(),
             used_for_local_training: false,
             retention_note: "Opt-in · kept until cleared".to_string(),
+            last_updated_at: system_time_to_rfc3339(voiceprints_mtime),
         },
         DataStoreSummary {
             id: "userProfile".to_string(),
@@ -192,6 +208,7 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
             path: user_profile_path.to_string_lossy().to_string(),
             used_for_local_training: true,
             retention_note: "Local JSON · regenerates on demand".to_string(),
+            last_updated_at: system_time_to_rfc3339(user_profile_mtime),
         },
         DataStoreSummary {
             id: "personalLora".to_string(),
@@ -202,6 +219,7 @@ pub fn build_my_data_overview(state: &AppState) -> MyDataOverview {
             path: personal_lora_dir.to_string_lossy().to_string(),
             used_for_local_training: true,
             retention_note: "Opt-in local cache".to_string(),
+            last_updated_at: system_time_to_rfc3339(personal_lora_mtime),
         },
     ];
 
