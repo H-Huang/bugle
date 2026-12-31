@@ -48,6 +48,8 @@
     "test:voice-submit:accents": "cargo test -p hud-devtools --test voice_submit_real_audio_e2e macos_local_extended_accent_sweep_live -- --ignored --nocapture",
     "test:mcp": "./scripts/cargo-fast.sh test -p bugle-mcp --test mcp_stdio_e2e && ./scripts/cargo-fast.sh test -p agent-bus --test mcp_integration_and_perf -- --nocapture",
     "test:mcp:live": "./scripts/cargo-fast.sh test -p agent-bus --test mcp_integration_and_perf -- --ignored --nocapture",
+    "bench:mcp": "node ./scripts/bench-mcp.mjs",
+    "bench:mcp:live": "node ./scripts/bench-mcp.mjs --live",
     "test:mcp-providers": "cargo test -p bugle-mcp --test mcp_stdio_e2e && cargo test -p agent-bus --test mcp_stdio_and_providers_e2e",
     "test:macos:ax": "cargo test -p perception --features e2e-macos-ax --test macos_ax_editable_e2e -- --ignored --nocapture",
     "test:macos:e2e": "pnpm test:macos:ax && pnpm test:voice-submit:live && pnpm test:record",

@@ -443,6 +443,22 @@ async fn mcp_http_end_to_end_discovery_capture_memory_and_telemetry() {
             "tools/list missing registered tool {expected}"
         );
     }
+    for dev_only in [
+        "get_runtime_status",
+        "get_recent_voice_events",
+        "inspect_voice_bundle",
+        "get_recent_runtime_logs",
+    ] {
+        assert!(
+            !listed_names.contains(&dev_only.to_string()),
+            "default tools/list should hide dev-only tool {dev_only}"
+        );
+    }
+    let tools_payload_bytes = serde_json::to_vec(&tools_resp).unwrap().len();
+    assert!(
+        tools_payload_bytes < 17_000,
+        "default tools/list schema payload regressed above compactness budget: {tools_payload_bytes} bytes"
+    );
     let list_win_desc = tools
         .iter()
         .find(|t| t["name"] == "list_visible_windows")

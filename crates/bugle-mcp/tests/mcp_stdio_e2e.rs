@@ -204,3 +204,114 @@ async fn mcp_stdio_binary_surfaces_auth_and_offline_errors_as_jsonrpc() {
     drop(stdin2);
     let _ = offline_child.wait().await;
 }
+
+#[tokio::test]
+async fn mcp_stdio_binary_supports_toolsets_flag_env_help_and_rejects_invalid() {
+    let store = Arc::new(ContextStore::default());
+    let cards = Arc::new(RwLock::new(Vec::new()));
+    let (tx, _rx) = broadcast::channel(16);
+    let token = "stdio-toolsets-secret-token";
+    let state = BusServerState::new(token.to_string(), store, cards, tx, None);
+    let (addr, server_handle) = start_local_server(0, state).await.expect("start server");
+
+    // 1. `--toolsets=screen,hud` overrides env and narrows initialize.toolCount + tools/list to 10 tools.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bugle-mcp"))
+        .arg("--toolsets=screen,hud")
+        .env("BUGLE_MCP_TOOLSETS", "memory")
+        .env("BUGLE_PORT", addr.port().to_string())
+        .env("BUGLE_MCP_TOKEN", token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn bugle-mcp with --toolsets");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    stdin
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n\
+              {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+        )
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+
+    let init = read_json_line(&mut reader).await;
+    assert_eq!(init.pointer("/result/serverInfo/toolCount"), Some(&json!(10)));
+
+    let list = read_json_line(&mut reader).await;
+    let names: Vec<&str> = list
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .expect("tools array")
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(names.len(), 10);
+    assert!(names.contains(&"capture_screen"));
+    assert!(names.contains(&"push_hud_card"));
+    assert!(!names.contains(&"search_memory"));
+    assert!(!names.contains(&"push_attention_item"));
+    assert!(!names.contains(&"get_runtime_status"));
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("exit timeout")
+        .expect("wait");
+    assert!(status.success());
+
+    // 2. `BUGLE_MCP_TOOLSETS=screen` works via env var (6 screen tools).
+    let mut env_child = Command::new(env!("CARGO_BIN_EXE_bugle-mcp"))
+        .env("BUGLE_MCP_TOOLSETS", "screen")
+        .env("BUGLE_PORT", addr.port().to_string())
+        .env("BUGLE_MCP_TOKEN", token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn bugle-mcp with env toolsets");
+    let mut env_stdin = env_child.stdin.take().unwrap();
+    let mut env_reader = BufReader::new(env_child.stdout.take().unwrap());
+    env_stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+        .await
+        .unwrap();
+    env_stdin.flush().await.unwrap();
+    let env_list = read_json_line(&mut env_reader).await;
+    assert_eq!(
+        env_list
+            .pointer("/result/tools")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(6)
+    );
+    drop(env_stdin);
+    let _ = env_child.wait().await;
+
+    // 3. `--help` prints usage and exits 0.
+    let help = Command::new(env!("CARGO_BIN_EXE_bugle-mcp"))
+        .arg("--help")
+        .output()
+        .await
+        .expect("run bugle-mcp --help");
+    assert!(help.status.success());
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(help_stdout.contains("--toolsets"));
+    assert!(help_stdout.contains("BUGLE_MCP_TOOLSETS"));
+
+    // 4. Invalid `--toolsets` fails fast with non-zero exit code and helpful stderr.
+    let bad = Command::new(env!("CARGO_BIN_EXE_bugle-mcp"))
+        .arg("--toolsets=bogus_group")
+        .output()
+        .await
+        .expect("run bugle-mcp with bad toolsets");
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("bogus_group"), "unexpected stderr: {stderr}");
+    assert!(stderr.contains("screen"), "stderr should list valid toolsets: {stderr}");
+
+    server_handle.abort();
+}

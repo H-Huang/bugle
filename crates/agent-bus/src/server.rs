@@ -569,6 +569,7 @@ pub struct BusServerState {
     pub on_dev_voice_bundle: Option<DevVoiceBundleCallback>,
     pub on_dev_runtime_logs: Option<DevRuntimeLogsCallback>,
     pub on_runtime_status: Option<RuntimeStatusCallback>,
+    pub on_dev_tools_enabled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub on_foreground_busy: Option<ForegroundBusyCallback>,
     pub on_capture_window: CaptureWindowCallback,
     pub on_capture_window_with_opts: Option<CaptureWindowWithOptionsCallback>,
@@ -667,6 +668,7 @@ impl BusServerState {
             on_dev_voice_bundle: None,
             on_dev_runtime_logs: None,
             on_runtime_status: None,
+            on_dev_tools_enabled: None,
             on_foreground_busy: None,
             on_capture_window: default_capture_window_cb,
             on_capture_window_with_opts: Some(default_capture_window_with_opts_cb),
@@ -866,6 +868,24 @@ impl BusServerState {
         self.on_dev_runtime_logs = Some(on_dev_runtime_logs);
         self.on_runtime_status = Some(on_runtime_status);
         self
+    }
+
+    /// Controls whether Bugle-internal diagnostic MCP tools (`get_runtime_status`,
+    /// `get_recent_voice_events`, `inspect_voice_bundle`, `get_recent_runtime_logs`) are
+    /// advertised in `tools/list`. When omitted, defaults to `on_dev_voice_events.is_some()`.
+    pub fn with_dev_tools_enabled_callback(
+        mut self,
+        on_dev_tools_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        self.on_dev_tools_enabled = Some(on_dev_tools_enabled);
+        self
+    }
+
+    pub fn dev_tools_enabled(&self) -> bool {
+        match &self.on_dev_tools_enabled {
+            Some(cb) => cb(),
+            None => self.on_dev_voice_events.is_some(),
+        }
     }
 
     pub fn with_foreground_busy_callback(
@@ -1786,42 +1806,81 @@ struct JsonRpcResponse {
     error: Option<Value>,
 }
 
+#[cfg(test)]
+const DEV_DIAGNOSTIC_MCP_TOOLS: &[&str] = &[
+    "get_runtime_status",
+    "get_recent_voice_events",
+    "inspect_voice_bundle",
+    "get_recent_runtime_logs",
+];
+
 fn mcp_server_instructions() -> String {
     let app = shared_types::brand::APP_NAME;
     format!(
-        "{app} continuously observes the user's desktop windows across all displays, recent app/browser transitions, and diarized voice or call transcripts (always respecting Privacy Guard). Whenever the user refers to what is on their screen ('this page', 'the landing page', 'this bug', 'look at this', 'the UI'), a window open side-by-side or on another monitor, a named app, channel, ticket, or document that may already be open on desktop (especially when a direct service connector like Slack is disconnected or unavailable), a recently visited app/tab, a recent meeting/call, or includes a `[HUD Context | ...]` trailer, proactively call {app} MCP tools before asking the user to connect a service or paste context manually:\n\
-- `get_current_context`: fast snapshot of active app, title, URL, detected theme appearance, deduplicated screen text, recent transcripts, screenshot path, and `otherVisibleWindows`; pass `includeImage: true` to attach the latest saved screenshot immediately.\n\
-- `capture_screen`: take a fresh live screenshot right now (returns JPEG by default or crisp `format: 'png'`; optional `crop: 'content'` or normalized `{{ x, y, w, h }}` and `maxWidth`; pass `includeAxText: true` to also return full scrolled Accessibility/DOM text — including below-the-fold web page content — in the same call, or combine with `includeImage: false` for fast text-only reads; skips slow OCR unless `runOcr: true` or `includeImage: false` without `includeAxText`) — pass optional `windowId`, `appName`, or `title` to target a specific non-focused window (like Chrome) without switching focus.\n\
-- `list_visible_windows`: list all non-redacted visible windows across all displays (with browser URLs; pass `includeBrowserTabs: true` to also return open non-private browser tabs) — check this with `query` before telling the user a connector (e.g. Slack) is disconnected when they name a channel, app, or document that may already be open on screen.\n\
-- `list_browser_tabs`: list open, non-incognito browser tab titles and URLs across running browsers (Chrome, Arc, Safari, Brave, Edge, etc.) to map vague references ('the settings tab', 'that localhost page') to exact routes.\n\
-- `get_browser_diagnostics`: read-only, strictly localhost-only (`127.0.0.1` / `localhost`) console errors, failed local assets (`4xx`/`5xx`/`504`), DOM empty-island checks, and CDP target discovery for debugging local web/docs servers.\n\
-- `get_recent_moments`: inspect high-frequency clicks, tab/app switches, and newly-appeared UI text from the last 0–180s; pass `dedupeBy: 'page'` for distinct pages, `titleContains` / `urlContains` to filter, `contactSheet: true` for a grid JPEG, or `includeTopImages: 1..4` to attach top keyframes in one call.\n\
-- `get_timeline`: chronological recent app/tab switches and spoken turns (supports `dedupeBy: 'page'`, `titleContains`, `urlContains`, and `includeVoiceEvents: true`).\n\
-- `search_memory`: full-text search across past screens and transcripts.\n\
-- `get_transcript_window`: recent diarized call/recording quotes.\n\
-- `get_snapshot_frame`: fetch one (`snapshotId`) or up to 4 (`snapshotIds`) historical keyframe images in a single call, with optional `crop`, `maxWidth`, and `format: 'png' | 'jpeg'`.\n\
-- `list_work_episodes` / `get_work_episode`: structured multi-app work episodes from Dashcam memory.\n\
-- `list_attention_items` / `list_hud_cards`: inspect queued attention items (pass `includeHistory: true` for recent jumps/auto-resolutions) and active HUD overlay cards.\n\
-- `push_hud_card` / `update_hud_card`: post concise floating updates to the user's HUD overlay.\n\
-- `get_runtime_status`, `get_recent_voice_events`, `inspect_voice_bundle`, `get_recent_runtime_logs`: read-only diagnostics for active STT/Smart Turn/Auto-next settings, live episode traces, and redacted backend logs."
+        "{app} observes visible desktop windows, recent app/tab activity, and diarized voice/call transcripts (always respecting Privacy Guard). \
+         Proactively use {app} tools before asking the user to paste context or connect a service whenever they refer to:\n\
+         - What is on screen ('this page', 'this bug', 'look at this') or includes `[HUD Context | ...]`: call `get_current_context` or `capture_screen` (`includeAxText: true` for scrolled page text).\n\
+         - A named app, channel, ticket, or doc even without saying it is on screen (e.g. 'latest posts in #project-prs?' when Slack/Linear connectors are unavailable): call `list_visible_windows` with `query`/`appName`, then `capture_screen` on a match and report visible posts and whether thread replies are open.\n\
+         - Recent UI changes (0–180s): `get_recent_moments`; older screens or speech: `search_memory`, `get_timeline`, `get_transcript_window`."
     )
 }
 
-/// Stable FNV-1a 64-bit hex fingerprint of the registered MCP tool catalog.
-/// Sent via `x-bugle-tools-hash` so the stdio proxy (`bugle-mcp`) can emit
-/// `notifications/tools/list_changed` automatically whenever Bugle restarts with new tools.
+fn hash_mcp_tools_json(tools: &Value) -> String {
+    let serialized = serde_json::to_string(tools).unwrap_or_default();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in serialized.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Stable FNV-1a 64-bit hex fingerprint of the standard MCP tool catalog.
+/// Sent via `x-bugle-tools-hash` so `bugle-mcp` emits `notifications/tools/list_changed`
+/// whenever Bugle restarts, toggles dev-diagnostic tools, or changes toolsets.
 pub fn mcp_tools_fingerprint() -> &'static str {
+    mcp_tools_fingerprint_for(false)
+}
+
+pub fn mcp_tools_fingerprint_for(include_dev_tools: bool) -> &'static str {
+    mcp_tools_fingerprint_for_mask(shared_types::mcp::McpToolsetMask::default_for(
+        include_dev_tools,
+    ))
+}
+
+pub fn mcp_tools_fingerprint_for_mask(mask: shared_types::mcp::McpToolsetMask) -> &'static str {
     use std::sync::OnceLock;
-    static HASH: OnceLock<String> = OnceLock::new();
-    HASH.get_or_init(|| {
-        let serialized = serde_json::to_string(&mcp_tool_definitions()).unwrap_or_default();
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in serialized.as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x100000001b3);
+    static MASK_HASHES: [OnceLock<String>; 32] = [const { OnceLock::new() }; 32];
+    let idx = (mask.bits() as usize).min(31);
+    MASK_HASHES[idx].get_or_init(|| hash_mcp_tools_json(&mcp_tool_definitions_for_mask(mask)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct McpRequestQuery {
+    toolsets: Option<String>,
+}
+
+fn resolve_mcp_toolset_mask(
+    headers: &HeaderMap,
+    query_toolsets: Option<&str>,
+    include_dev_tools: bool,
+) -> shared_types::mcp::McpToolsetMask {
+    let header_spec = headers
+        .get(shared_types::mcp::MCP_TOOLSETS_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_spec = header_spec.or_else(|| query_toolsets.map(str::trim).filter(|s| !s.is_empty()));
+    let Some(spec) = raw_spec else {
+        return shared_types::mcp::McpToolsetMask::default_for(include_dev_tools);
+    };
+    match shared_types::mcp::McpToolsetMask::parse(spec, include_dev_tools) {
+        Ok(mask) => mask,
+        Err(err) => {
+            tracing::warn!(toolsets = %spec, error = %err, "Ignoring invalid MCP toolsets filter; falling back to default catalog");
+            shared_types::mcp::McpToolsetMask::default_for(include_dev_tools)
         }
-        format!("{h:016x}")
-    })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1883,6 +1942,7 @@ async fn get_perf_handler(
 
 async fn mcp_handler(
     State(state): State<BusServerState>,
+    Query(query): Query<McpRequestQuery>,
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> impl IntoResponse {
@@ -1932,6 +1992,8 @@ async fn mcp_handler(
     }
 
     let mut tool_call_metrics: Option<ToolCallTelemetry> = None;
+    let include_dev_tools = state.dev_tools_enabled();
+    let toolset_mask = resolve_mcp_toolset_mask(&headers, query.toolsets.as_deref(), include_dev_tools);
     let result = match req.method.as_str() {
         "initialize" => {
             if let Some(client_name) = req
@@ -1951,13 +2013,13 @@ async fn mcp_handler(
                     "name": shared_types::brand::MCP_SERVER_NAME,
                     "version": env!("CARGO_PKG_VERSION"),
                     "gitHead": state.git_head,
-                    "toolCount": mcp_registered_tool_names().len()
+                    "toolCount": mcp_registered_tool_names_for_mask(toolset_mask).len()
                 },
                 "instructions": mcp_server_instructions()
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": mcp_tool_definitions() })),
+        "tools/list" => Ok(json!({ "tools": mcp_tool_definitions_for_mask(toolset_mask) })),
         "tools/call" => {
             let tool_name = req
                 .params
@@ -2064,7 +2126,7 @@ async fn mcp_handler(
                     (axum::http::header::CONTENT_TYPE, "application/json"),
                     (
                         axum::http::HeaderName::from_static("x-bugle-tools-hash"),
-                        mcp_tools_fingerprint(),
+                        mcp_tools_fingerprint_for_mask(toolset_mask),
                     ),
                 ],
                 body,
@@ -2107,154 +2169,71 @@ fn mcp_tool_definitions() -> Value {
     let mut tools = Value::Array(vec![
         json!({
             "name": "get_current_context",
-            "description": "Returns a concise snapshot of the latest observed screen context (active app, window title, URL, deduplicated text, screenshot file path, recent transcripts, and other visible windows). Pass `includeImage: true` to attach the latest saved screenshot image immediately without waiting for a fresh capture.",
+            "description": "Latest observed screen context (app, title, URL, text, transcripts, other visible windows). Pass `includeImage: true` to attach the last saved screenshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "includeImage": {
-                        "type": "boolean",
-                        "description": "Attach the latest saved screenshot image block if available and non-redacted (default false)."
-                    },
-                    "maxTextChars": {
-                        "type": "integer",
-                        "minimum": 200,
-                        "maximum": 20000,
-                        "description": "Maximum characters of screen text to include (default 6000)."
-                    }
+                    "includeImage": { "type": "boolean", "description": "Attach latest screenshot (default false)." },
+                    "maxTextChars": { "type": "integer", "minimum": 200, "maximum": 20000, "description": "Max screen text chars (default 6000)." }
                 }
             }
         }),
         json!({
             "name": "list_visible_windows",
-            "description": "Lists all visible, non-minimized, non-redacted application windows across all connected displays (ordered front-to-back, enriched with browser URLs, cached briefly for fast lookup). Use this when the user is chatting in an IDE/Orca while referring to another open window (e.g. Chrome, Simulator, Figma), OR whenever the user names an app, channel, ticket, or document without saying it is on screen — especially when a direct service connector (e.g. Slack, Linear, Notion) is disconnected or unavailable. Example: for \"Can you see the latest posts by Alex Rivera in #project-prs?\", call list_visible_windows with query: \"project-prs\" (or appName: \"Slack\"), then capture_screen on any matching window, and report which posts are visibly rendered and whether thread replies are open.",
+            "description": "Lists non-redacted visible windows across all displays (front-to-back, with browser URLs). Use for side-by-side/background windows or whenever the user names an app, channel, ticket, or doc without saying it is on screen — especially when a connector (e.g. Slack) is unavailable. Example: for \"latest posts by Alex Rivera in #project-prs?\", call with `query: \"project-prs\"` (or `appName: \"Slack\"`), then `capture_screen` on a match and report visible posts and whether thread replies are open.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "appName": {
-                        "type": "string",
-                        "description": "Optional case-insensitive app name substring filter (e.g. 'Chrome', 'Safari', 'Slack')."
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "Optional case-insensitive substring filter matched against app name, window title, or URL (e.g. 'project-prs', 'Pull Request', 'Figma')."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 100
-                    },
-                    "forceRefresh": {
-                        "type": "boolean",
-                        "description": "Bypass the short 2s window-list cache (default false)."
-                    },
-                    "includeBrowserTabs": {
-                        "type": "boolean",
-                        "description": "Also include open, non-incognito browser tabs across running browsers (default false)."
-                    }
+                    "appName": { "type": "string", "description": "App name filter (e.g. 'Chrome', 'Slack')." },
+                    "query": { "type": "string", "description": "Filter app, window title, or URL (e.g. 'project-prs')." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "forceRefresh": { "type": "boolean", "description": "Bypass 2s cache (default false)." },
+                    "includeBrowserTabs": { "type": "boolean", "description": "Also return open browser tabs (default false)." }
                 }
             }
         }),
         json!({
             "name": "list_browser_tabs",
-            "description": "Lists open, non-incognito browser tabs (title, URL, active state, window/tab index) across currently running browsers (Chrome, Arc, Safari, Brave, Edge, etc.) after enforcing Privacy Guard and redacting secrets/query params. Never launches closed browsers or reads private/incognito windows.",
+            "description": "Lists open, non-private browser tabs (title, URL, active) across running browsers after Privacy Guard redaction.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "appName": {
-                        "type": "string",
-                        "description": "Optional case-insensitive browser name filter (e.g. 'Chrome', 'Safari', 'Arc')."
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "Optional case-insensitive substring filter matched against tab title or URL."
-                    },
-                    "localhostOnly": {
-                        "type": "boolean",
-                        "description": "Only return tabs pointing to localhost / 127.0.0.1 / [::1] dev servers (default false)."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 100,
-                        "description": "Maximum tabs to return (default 40)."
-                    }
+                    "appName": { "type": "string", "description": "Browser filter (e.g. 'Chrome', 'Safari', 'Arc')." },
+                    "query": { "type": "string", "description": "Substring filter on title or URL." },
+                    "localhostOnly": { "type": "boolean", "description": "Only localhost/loopback tabs (default false)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
                 }
             }
         }),
         json!({
             "name": "get_browser_diagnostics",
-            "description": "Read-only, strictly localhost-only (`127.0.0.1`, `localhost`, `[::1]`) browser diagnostics for debugging local web/docs dev servers. Returns console errors/warnings, HTTP status, failed local script/stylesheet assets (4xx/5xx/504), DOM title & empty hydrated islands (e.g. crashed Astro/React islands), and any live localhost CDP targets. Never inspects remote websites or private sessions.",
+            "description": "Read-only localhost-only (`127.0.0.1`/`localhost`) dev-server diagnostics: console errors, failed local assets, DOM empty islands, and CDP targets.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": {
-                        "type": "string",
-                        "description": "Optional localhost/loopback HTTP(S) URL to inspect. If omitted, automatically picks the active/most recent localhost browser tab."
-                    },
-                    "colorScheme": {
-                        "type": "string",
-                        "enum": ["auto", "dark", "light"],
-                        "description": "Color scheme for headless diagnostics ('auto' matches the user's detected OS/window appearance)."
-                    },
-                    "viewportWidth": {
-                        "type": "integer",
-                        "minimum": 320,
-                        "maximum": 3840,
-                        "description": "Viewport width in px (default 1440)."
-                    },
-                    "viewportHeight": {
-                        "type": "integer",
-                        "minimum": 320,
-                        "maximum": 2160,
-                        "description": "Viewport height in px (default 900)."
-                    },
-                    "cdpPort": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 65535,
-                        "description": "Optional explicit localhost Chrome DevTools Protocol port to probe (defaults to 9222, 9223)."
-                    }
+                    "url": { "type": "string", "description": "Loopback URL (defaults to active localhost tab)." },
+                    "colorScheme": { "type": "string", "enum": ["auto", "dark", "light"] },
+                    "viewportWidth": { "type": "integer", "minimum": 320, "maximum": 3840 },
+                    "viewportHeight": { "type": "integer", "minimum": 320, "maximum": 2160 },
+                    "cdpPort": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Optional localhost CDP port (default probes 9222, 9223)." }
                 }
             }
         }),
         json!({
             "name": "capture_screen",
-            "description": "Captures a fresh screenshot right now and returns compact metadata (including detected dark/light `appearance` and browser `url`) plus the image. By default captures the active window; pass optional `windowId`, `appName`, or `title` (from `list_visible_windows`) to capture any visible non-focused window across any display without stealing focus (always respecting Privacy Guard). Pass `includeAxText: true` to also extract full Accessibility/DOM page text (including off-screen scrolled content below the fold in browsers and Electron apps), or combine `includeAxText: true` with `includeImage: false` for a fast text-only read. Supports optional `crop` ('content' or normalized `{ x, y, w, h }`), `maxWidth`, `maxTextChars`, and crisp lossless `format: 'png'`. OCR is skipped by default when `includeImage: true` or `includeAxText: true` for speed; pass `runOcr: true` if you also need visual OCR text.",
+            "description": "Captures a fresh screenshot (JPEG or crisp `format: 'png'`) + metadata (`appearance`, `url`). Targets active window by default, or any visible non-focused window via `windowId`/`appName`/`title` without stealing focus. Pass `includeAxText: true` for full Accessibility/DOM page text (including scrolled off-screen content); combine with `includeImage: false` for fast text-only reads. Skips slow OCR unless `runOcr: true`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "includeImage": {
-                        "type": "boolean",
-                        "description": "Whether to return the base64 image content block (default true)."
-                    },
-                    "includeAxText": {
-                        "type": "boolean",
-                        "description": "Whether to extract full Accessibility/DOM text for the target window (default false). Captures off-screen scrolled web page and document text (prioritizing `AXWebArea` over browser tabs/toolbars) without switching focus."
-                    },
-                    "maxTextChars": {
-                        "type": "integer",
-                        "minimum": 200,
-                        "maximum": 20000,
-                        "description": "Maximum characters of extracted `axText` / `ocrText` / `text` to return (default 6000)."
-                    },
-                    "windowId": {
-                        "type": "integer",
-                        "description": "Optional exact windowId from `list_visible_windows` to capture a specific window."
-                    },
-                    "appName": {
-                        "type": "string",
-                        "description": "Optional case-insensitive app name filter (e.g. 'Google Chrome') to capture a non-focused window."
-                    },
-                    "title": {
-                        "type": "string",
-                        "description": format!("Optional case-insensitive window title filter (e.g. '{}') to capture a specific window.", shared_types::brand::APP_NAME)
-                    },
-                    "runOcr": {
-                        "type": "boolean",
-                        "description": "Whether to run on-device OCR (defaults to false when includeImage or includeAxText is true, true only when both are false)."
-                    },
+                    "includeImage": { "type": "boolean", "description": "Return image block (default true)." },
+                    "includeAxText": { "type": "boolean", "description": "Extract full AX/DOM page text including scrolled content (default false)." },
+                    "maxTextChars": { "type": "integer", "minimum": 200, "maximum": 20000, "description": "Max text chars (default 6000)." },
+                    "windowId": { "type": "integer", "description": "Exact windowId from `list_visible_windows`." },
+                    "appName": { "type": "string", "description": "Target app name filter." },
+                    "title": { "type": "string", "description": "Target window title filter." },
+                    "runOcr": { "type": "boolean", "description": "Run on-device OCR (default false when image or AX text requested)." },
                     "crop": {
-                        "description": "Optional crop: `'content'` to trim OS/browser top chrome and dock, or normalized `{ x, y, w, h }` in `[0, 1]`.",
+                        "description": "'content' (trim chrome) or normalized { x, y, w, h } in [0, 1].",
                         "oneOf": [
                             { "type": "string", "enum": ["content", "none", "full"] },
                             {
@@ -2269,23 +2248,14 @@ fn mcp_tool_definitions() -> Value {
                             }
                         ]
                     },
-                    "maxWidth": {
-                        "type": "integer",
-                        "minimum": 200,
-                        "maximum": 3840,
-                        "description": "Optional maximum output image width in pixels (preserves aspect ratio; never upscales)."
-                    },
-                    "format": {
-                        "type": "string",
-                        "enum": ["jpeg", "png"],
-                        "description": "Image encoding format ('jpeg' default, or 'png' for crisp UI/typography inspection)."
-                    }
+                    "maxWidth": { "type": "integer", "minimum": 200, "maximum": 3840 },
+                    "format": { "type": "string", "enum": ["jpeg", "png"] }
                 }
             }
         }),
         json!({
             "name": "list_context_history",
-            "description": "Lists compact summaries of recent diffed screen snapshots (with snapshot IDs for `get_snapshot_frame`) and recent spoken voice transcripts.",
+            "description": "Recent diffed screen snapshot summaries (with IDs for `get_snapshot_frame`) and spoken transcripts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2295,35 +2265,35 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "list_hud_cards",
-            "description": "Lists active cards currently shown on the user's floating HUD overlay (newest first), optionally filtered by source.",
+            "description": "Lists active floating HUD cards (newest first).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "source": { "type": "string", "description": "Optional case-insensitive card source filter (e.g. 'live-dictation', 'ask-hud', 'context-switch')." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum number of cards to return (default 20)." }
+                    "source": { "type": "string", "description": "Source filter (e.g. 'live-dictation', 'ask-hud')." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
                 }
             }
         }),
         json!({
             "name": "push_hud_card",
-            "description": format!("Displays a floating markdown card on the user's {} overlay (visible across Spaces and fullscreen apps).", shared_types::brand::APP_NAME),
+            "description": format!("Displays a floating markdown card on the {} overlay.", shared_types::brand::APP_NAME),
             "inputSchema": {
                 "type": "object",
                 "required": ["title", "markdown"],
                 "properties": {
-                    "id": { "type": "string", "description": "Optional stable ID to update an existing card." },
+                    "id": { "type": "string", "description": "Stable ID to upsert an existing card." },
                     "title": { "type": "string" },
                     "subtitle": { "type": "string" },
                     "markdown": { "type": "string" },
-                    "source": { "type": "string", "description": "Agent or automation name." },
+                    "source": { "type": "string" },
                     "status": { "type": "string", "enum": ["streaming", "done", "error", "info"] },
-                    "webhookUrl": { "type": "string", "description": "Optional webhook action button URL." }
+                    "webhookUrl": { "type": "string", "description": "Optional action button webhook URL." }
                 }
             }
         }),
         json!({
             "name": "update_hud_card",
-            "description": "Updates the markdown or status of an existing card on the floating HUD.",
+            "description": "Updates markdown or status of an existing HUD card.",
             "inputSchema": {
                 "type": "object",
                 "required": ["id", "markdown"],
@@ -2336,7 +2306,7 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "dismiss_hud_card",
-            "description": "Removes a card from the floating HUD by ID.",
+            "description": "Dismisses a HUD card by ID.",
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
@@ -2347,112 +2317,112 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "push_attention_item",
-            "description": "Adds or updates a prioritized item in the user's Universal Attention Queue (e.g. an agent thread waiting for approval/follow-up, a Slack/email ping, a CI failure, or a PR review). Items deduplicate by `dedupeKey`, rank by priority (`blocked` > `urgent` > `ready` > `info`), and auto-resolve when the user focuses the matching window or URL.",
+            "description": "Upserts a prioritized item in the Universal Attention Queue (deduped by `dedupeKey`, auto-resolves on focus).",
             "inputSchema": {
                 "type": "object",
                 "required": ["title", "preview"],
                 "properties": {
-                    "dedupeKey": { "type": "string", "description": "Optional stable thread/channel key so updates replace prior entries." },
-                    "source": { "type": "string", "description": "Producer ID (e.g. 'claude-code', 'slack', 'github', 'script')." },
-                    "sourceLabel": { "type": "string", "description": "Short display badge (e.g. 'Claude Code', 'Slack', 'GitHub')." },
-                    "priority": { "type": "string", "enum": ["blocked", "urgent", "ready", "info"], "description": "Priority tier (default 'ready'). Use 'blocked' when waiting for explicit approval/decision." },
-                    "reason": { "type": "string", "description": "Short reason label (e.g. 'Waiting for approval', 'Mentioned you', 'Finished')." },
-                    "title": { "type": "string", "description": "Concise item title." },
-                    "subtitle": { "type": "string", "description": "Optional repo/branch, channel, or sender subtitle." },
-                    "preview": { "type": "string", "description": "1-3 line preview of what needs attention." },
-                    "url": { "type": "string", "description": "Safe URL or deep link (https/http/slack/vscode/cursor/linear/mailto) to open when the user clicks Jump & Talk." },
-                    "appName": { "type": "string", "description": "Fallback app name to focus if no URL is provided (e.g. 'Orca', 'Slack', 'Google Chrome')." },
-                    "windowTitleContains": { "type": "string", "description": "Optional window title substring when focusing an app." },
-                    "autoResolveContextKey": { "type": "string", "description": "Optional Bugle contextKey prefix that auto-resolves this item on focus." },
-                    "autoResolveUrlPrefix": { "type": "string", "description": "Optional URL prefix that auto-resolves this item on focus." },
-                    "ttlSecs": { "type": "integer", "minimum": 60, "maximum": 604800, "description": "Optional auto-expiry in seconds." }
+                    "dedupeKey": { "type": "string" },
+                    "source": { "type": "string" },
+                    "sourceLabel": { "type": "string" },
+                    "priority": { "type": "string", "enum": ["blocked", "urgent", "ready", "info"] },
+                    "reason": { "type": "string" },
+                    "title": { "type": "string" },
+                    "subtitle": { "type": "string" },
+                    "preview": { "type": "string", "description": "1–3 line summary." },
+                    "url": { "type": "string", "description": "Deep link/URL to open on Jump." },
+                    "appName": { "type": "string", "description": "App to focus if no URL." },
+                    "windowTitleContains": { "type": "string" },
+                    "autoResolveContextKey": { "type": "string" },
+                    "autoResolveUrlPrefix": { "type": "string" },
+                    "ttlSecs": { "type": "integer", "minimum": 60, "maximum": 604800 }
                 }
             }
         }),
         json!({
             "name": "list_attention_items",
-            "description": "Lists currently active items in the user's Universal Attention Queue ordered by priority. Pass `includeHistory: true` to also include recent queue transitions (enqueued, pruned, auto-resolved, jumped via Auto-next, dismissed).",
+            "description": "Lists active Universal Attention Queue items by priority (optional `includeHistory: true`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "includeHistory": { "type": "boolean", "description": "Include recent Attention Queue transitions (default false)." },
-                    "historyLimit": { "type": "integer", "minimum": 1, "maximum": 25, "description": "Maximum number of recent history entries when includeHistory is true (default 15)." }
+                    "includeHistory": { "type": "boolean" },
+                    "historyLimit": { "type": "integer", "minimum": 1, "maximum": 25 }
                 }
             }
         }),
         json!({
             "name": "resolve_attention_item",
-            "description": "Resolves/dismisses an item from the Universal Attention Queue by `id` or `dedupeKey`.",
+            "description": "Resolves an Attention Queue item by `id` or `dedupeKey`.",
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
                 "properties": {
-                    "id": { "type": "string", "description": "Item ID or dedupeKey to resolve." }
+                    "id": { "type": "string" }
                 }
             }
         }),
         json!({
             "name": "search_memory",
-            "description": "Full-text search (SQLite FTS5) across rolling Dashcam memory (up to 30 days of text/OCR/transcripts): past screen OCR/AX text and diarized spoken transcripts. Supports optional absolute startTime/endTime, appName, and URL domain filters. Redacted windows are never returned.",
+            "description": "FTS5 search across up to 30 days of screen OCR/AX text and diarized transcripts (never returns redacted windows).",
             "inputSchema": {
                 "type": "object",
                 "required": ["query"],
                 "properties": {
-                    "query": { "type": "string", "description": "Keywords or phrase to search for." },
+                    "query": { "type": "string" },
                     "kind": { "type": "string", "enum": ["all", "screen", "transcript"] },
                     "sinceMinutes": { "type": "integer", "minimum": 1, "maximum": 43200 },
-                    "startTime": { "type": ["string", "integer"], "description": "Optional start of time window (RFC3339 timestamp or Unix epoch ms)." },
-                    "endTime": { "type": ["string", "integer"], "description": "Optional end of time window (RFC3339 timestamp or Unix epoch ms)." },
-                    "appName": { "type": "string", "description": "Optional app name filter (e.g. Chrome, Orca)." },
-                    "domain": { "type": "string", "description": "Optional URL/domain substring filter (e.g. github.com, localhost)." },
+                    "startTime": { "type": ["string", "integer"], "description": "RFC3339 or epoch ms." },
+                    "endTime": { "type": ["string", "integer"], "description": "RFC3339 or epoch ms." },
+                    "appName": { "type": "string" },
+                    "domain": { "type": "string", "description": "URL/domain substring." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
                 }
             }
         }),
         json!({
             "name": "get_recent_moments",
-            "description": "Inspects high-frequency UI moments from the last 0–180 seconds (captured on clicks, app/tab switches, and visual changes) including newly-appeared `addedText` diffs (toasts, modals, error banners, dropdowns) and trigger labels. Pass `dedupeBy: 'page'` to collapse duplicate scroll/click frames into distinct pages, `titleContains` / `urlContains` to filter, `contactSheet: true` for a numbered grid JPEG, or `includeTopImages: 1..4` to attach the top full-resolution keyframes directly in one call.",
+            "description": "High-frequency UI moments from the last 0–180s (clicks, switches, `addedText` diffs). Supports `dedupeBy: 'page'`, `contactSheet: true` (grid JPEG), or `includeTopImages: 1..4`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "secondsAgoStart": { "type": "integer", "minimum": 0, "maximum": 180, "description": "Newest edge of window in seconds ago (default 0 = now)." },
-                    "secondsAgoEnd": { "type": "integer", "minimum": 1, "maximum": 180, "description": "Oldest edge of window in seconds ago (default 90)." },
-                    "appName": { "type": "string", "description": "Optional case-insensitive app or window title filter (e.g. Chrome, Terminal)." },
-                    "titleContains": { "type": "string", "description": "Optional case-insensitive substring filter matched against window title, context label, or excerpt." },
-                    "urlContains": { "type": "string", "description": "Optional case-insensitive substring filter matched against URL." },
-                    "dedupeBy": { "type": "string", "enum": ["none", "page"], "description": "Set 'page' to keep only the newest settled frame per distinct (app, url/title) page." },
-                    "onlyWithChanges": { "type": "boolean", "description": "Only return moments with click/switch triggers or newly appeared text (default false)." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Max moments to return (default 9 when contactSheet is true, else 12)." },
-                    "contactSheet": { "type": "boolean", "description": "Attach a single numbered grid JPEG stitching up to 9 moments from the window (default false)." },
-                    "includeTopImages": { "type": "integer", "minimum": 0, "maximum": 4, "description": "Attach up to N full-resolution keyframe image blocks for the newest matching moments in the same response (default 0)." },
-                    "crop": { "description": "Optional crop ('content' or normalized `{ x, y, w, h }`) applied when `includeTopImages > 0`." },
-                    "maxWidth": { "type": "integer", "minimum": 200, "maximum": 3840, "description": "Optional max image width applied when `includeTopImages > 0`." },
-                    "format": { "type": "string", "enum": ["jpeg", "png"], "description": "Optional image format applied when `includeTopImages > 0`." }
+                    "secondsAgoStart": { "type": "integer", "minimum": 0, "maximum": 180, "description": "Newest edge in seconds ago (default 0)." },
+                    "secondsAgoEnd": { "type": "integer", "minimum": 1, "maximum": 180, "description": "Oldest edge in seconds ago (default 90)." },
+                    "appName": { "type": "string" },
+                    "titleContains": { "type": "string" },
+                    "urlContains": { "type": "string" },
+                    "dedupeBy": { "type": "string", "enum": ["none", "page"] },
+                    "onlyWithChanges": { "type": "boolean" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 30 },
+                    "contactSheet": { "type": "boolean", "description": "Attach numbered grid JPEG of up to 9 moments." },
+                    "includeTopImages": { "type": "integer", "minimum": 0, "maximum": 4, "description": "Attach up to N full keyframes." },
+                    "crop": { "description": "'content' or { x, y, w, h }." },
+                    "maxWidth": { "type": "integer", "minimum": 200, "maximum": 3840 },
+                    "format": { "type": "string", "enum": ["jpeg", "png"] }
                 }
             }
         }),
         json!({
             "name": "get_timeline",
-            "description": "Returns a chronological interleaved timeline of recent screen/app transitions and diarized transcript turns from Dashcam memory, with optional absolute time bounds, app/domain/title/URL filters, page deduplication (`dedupeBy: 'page'`), and opt-in voice/Auto-next event correlation.",
+            "description": "Chronological screen transitions and diarized transcript turns from Dashcam memory.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sinceMinutes": { "type": "integer", "minimum": 1, "maximum": 43200 },
-                    "startTime": { "type": ["string", "integer"], "description": "Optional start of time window (RFC3339 timestamp or Unix epoch ms)." },
-                    "endTime": { "type": ["string", "integer"], "description": "Optional end of time window (RFC3339 timestamp or Unix epoch ms)." },
-                    "appName": { "type": "string", "description": "Optional case-insensitive app or window title filter." },
-                    "domain": { "type": "string", "description": "Optional URL/domain substring filter." },
-                    "titleContains": { "type": "string", "description": "Optional case-insensitive substring filter matched against screen window title or summary." },
-                    "urlContains": { "type": "string", "description": "Optional case-insensitive substring filter matched against screen URL." },
-                    "dedupeBy": { "type": "string", "enum": ["none", "page"], "description": "Set 'page' to collapse consecutive screen entries sharing the same (app, url/title) into the latest settled frame." },
-                    "includeVoiceEvents": { "type": "boolean", "description": "Also interleave recent Dev Flight Recorder voice/Smart Turn/Auto-next/flag events in chronological order (default false)." },
+                    "startTime": { "type": ["string", "integer"], "description": "RFC3339 or epoch ms." },
+                    "endTime": { "type": ["string", "integer"], "description": "RFC3339 or epoch ms." },
+                    "appName": { "type": "string" },
+                    "domain": { "type": "string" },
+                    "titleContains": { "type": "string" },
+                    "urlContains": { "type": "string" },
+                    "dedupeBy": { "type": "string", "enum": ["none", "page"] },
+                    "includeVoiceEvents": { "type": "boolean" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
                 }
             }
         }),
         json!({
             "name": "get_transcript_window",
-            "description": "Returns diarized spoken transcript segments from Dashcam memory within a recent time window, optionally filtered by speaker.",
+            "description": "Diarized spoken transcript segments from Dashcam memory within a recent window.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2464,36 +2434,24 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "get_snapshot_frame",
-            "description": "Returns metadata (including detected dark/light `appearance`) and optionally full-resolution keyframe images for one (`snapshotId`) or up to 4 (`snapshotIds`) non-redacted Dashcam snapshot IDs or hot UI moment IDs returned by get_recent_moments, search_memory, or get_timeline. Supports optional `crop` ('content' or normalized `{ x, y, w, h }`), `maxWidth`, and crisp `format: 'png' | 'jpeg'`.",
+            "description": "Fetches metadata and keyframe images for 1 (`snapshotId`) or up to 4 (`snapshotIds`) Dashcam snapshot/moment IDs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "snapshotId": { "type": "string", "description": "Single snapshot or UI moment ID." },
-                    "momentId": { "type": "string", "description": "Alias for snapshotId (from get_recent_moments)." },
-                    "snapshotIds": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "minItems": 1,
-                        "maxItems": 4,
-                        "description": "Optional batch of 1–4 snapshot/moment IDs to fetch in a single call."
-                    },
-                    "momentIds": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "minItems": 1,
-                        "maxItems": 4,
-                        "description": "Alias for snapshotIds."
-                    },
-                    "includeImage": { "type": "boolean", "description": "Include base64 image block(s) if keyframe is in RAM or on disk (default true)." },
-                    "crop": { "description": "Optional crop: `'content'` or normalized `{ x, y, w, h }` in `[0, 1]`." },
-                    "maxWidth": { "type": "integer", "minimum": 200, "maximum": 3840, "description": "Optional max image width in px (never upscales)." },
-                    "format": { "type": "string", "enum": ["jpeg", "png"], "description": "Image format ('jpeg' default, or 'png' for crisp UI/typography inspection)." }
+                    "snapshotId": { "type": "string" },
+                    "momentId": { "type": "string", "description": "Alias for snapshotId." },
+                    "snapshotIds": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 4 },
+                    "momentIds": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 4 },
+                    "includeImage": { "type": "boolean", "description": "Include image blocks (default true)." },
+                    "crop": { "description": "'content' or { x, y, w, h }." },
+                    "maxWidth": { "type": "integer", "minimum": 200, "maximum": 3840 },
+                    "format": { "type": "string", "enum": ["jpeg", "png"] }
                 }
             }
         }),
         json!({
             "name": "get_dashcam_status",
-            "description": "Returns current Dashcam health, pause/recording state, in-RAM hot UI moment ring stats, SQLite snapshot/transcript counts, oldest/newest available memory timestamps, retention tiers, and disk usage.",
+            "description": "Dashcam recording state, RAM moment ring stats, snapshot/transcript counts, and disk usage.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -2501,66 +2459,66 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "get_runtime_status",
-            "description": "Returns live Bugle runtime configuration and health in one compact call: active STT model/engine, Smart Turn state, VAD threshold, audio/mic mode, Smart Auto-Submit & Switch-to-Submit settings, Auto-next enabled/disabled apps, current focused window + resolved adapter, app version/gitHead, MCP/pipeline latency stats, and optionally persistent multi-day MCP tool usage analytics.",
+            "description": "Live Bugle STT/Smart Turn/Auto-next config, focused adapter, latency stats, and optional MCP usage analytics.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "includeMcpAnalyticsDays": { "type": "integer", "minimum": 1, "maximum": 365, "description": "Optional lookback window in days to also include persistent SQLite MCP tool usage analytics (byTool, unusedTools, byClient, byDay)." }
+                    "includeMcpAnalyticsDays": { "type": "integer", "minimum": 1, "maximum": 365 }
                 }
             }
         }),
         json!({
             "name": "get_recent_voice_events",
-            "description": "Returns recent chronological voice, dictation, Smart Turn submit, Auto-next (jumped/aborted/undo_jump), flag, and friction-signal events from the local Dev Flight Recorder timeline. Read-only diagnostic tool for root-causing voice/HUD behavior.",
+            "description": "Recent Dev Flight Recorder voice, Smart Turn, Auto-next, flag, and friction events.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "windowSecs": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "Lookback window in seconds (default 300, max 7 days)." },
-                    "sinceTsMs": { "type": "integer", "description": "Optional strict Unix epoch millisecond cursor; only events newer than this timestamp are returned." },
-                    "kind": { "type": "string", "enum": ["all", "utterance", "auto_next", "flag", "signal"], "description": "Optional event kind filter (default all)." },
-                    "query": { "type": "string", "description": "Optional case-insensitive substring filter matched against the JSON event payload." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum number of newest events to return chronologically (default 40)." }
+                    "windowSecs": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "Lookback seconds (default 300)." },
+                    "sinceTsMs": { "type": "integer", "description": "Epoch ms cursor." },
+                    "kind": { "type": "string", "enum": ["all", "utterance", "auto_next", "flag", "signal"] },
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
                 }
             }
         }),
         json!({
             "name": "inspect_voice_bundle",
-            "description": "Drills into a specific Dev Flight Recorder bundle (flag, friction signal, clip, or recent in-RAM dictation episode) by `id` or `episodeId`, returning redacted manifest metadata, pass-by-pass `trace.json` summary (stage timings, Smart Turn evals, rollovers, dropped words), log tail, and WAV paths.",
+            "description": "Inspects a Dev Flight Recorder bundle or dictation episode (`manifest`, `trace.json` passes, log tail, WAV paths).",
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
                 "properties": {
-                    "id": { "type": "string", "description": "Bundle ID (e.g. 'flag-...', 'sig-...', 'utt-...') or dictation card/episodeId from get_recent_voice_events." },
-                    "maxPasses": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max recent dictation passes to include from trace.json (default 12)." },
-                    "maxLogLines": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Max trailing lines from logs.txt to include (default 60)." }
+                    "id": { "type": "string", "description": "Bundle or episode ID." },
+                    "maxPasses": { "type": "integer", "minimum": 1, "maximum": 50 },
+                    "maxLogLines": { "type": "integer", "minimum": 1, "maximum": 300 }
                 }
             }
         }),
         json!({
             "name": "get_recent_runtime_logs",
-            "description": "Returns recent redacted backend runtime tracing log lines from the live in-RAM LogRingLayer buffer (up to 600 lines) for diagnosing Auto-next aborts, Smart Turn decisions, Orca CLI stalls, or audio stream issues.",
+            "description": "Recent redacted backend runtime tracing log lines from the in-RAM ring buffer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "filter": { "type": "string", "description": "Optional case-insensitive substring filter (e.g. 'Auto-next', 'Smart Auto-Submit', 'orca')." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 600, "description": "Maximum number of newest matching lines to return chronologically (default 150)." }
+                    "filter": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 600 }
                 }
             }
         }),
         json!({
             "name": "list_work_episodes",
-            "description": "Lists recent structured multi-app work episodes (grouped by project and 5-minute idle gaps) from Dashcam memory.",
+            "description": "Recent multi-app work episodes from Dashcam memory.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Optional case-insensitive filter matched against episode title, project, or apps." },
+                    "query": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
                 }
             }
         }),
         json!({
             "name": "get_work_episode",
-            "description": "Returns the ordered chronological work events inside a specific work episode ID from list_work_episodes.",
+            "description": "Ordered work events inside a work episode ID.",
             "inputSchema": {
                 "type": "object",
                 "required": ["episodeId"],
@@ -2571,7 +2529,7 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "save_clip",
-            "description": "Exports the last N minutes from the Dashcam ring buffer into a permanent saved clip folder (Markdown timeline + referenced keyframes).",
+            "description": "Exports the last N minutes of Dashcam memory into a permanent Markdown + keyframe clip.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2582,7 +2540,7 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "list_clips",
-            "description": "Lists permanent Dashcam clips saved via save_clip or pinned recording sessions.",
+            "description": "Lists permanent saved Dashcam clips.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2592,7 +2550,7 @@ fn mcp_tool_definitions() -> Value {
         }),
         json!({
             "name": "read_clip",
-            "description": "Reads the Markdown timeline and metadata of a saved Dashcam clip by clipId (from list_clips or save_clip).",
+            "description": "Reads Markdown timeline and metadata of a saved clip by `clipId`.",
             "inputSchema": {
                 "type": "object",
                 "required": ["clipId"],
@@ -2615,9 +2573,37 @@ fn mcp_tool_definitions() -> Value {
     tools
 }
 
-/// Canonical list of all registered MCP tool names (derived directly from `mcp_tool_definitions`).
+fn mcp_tool_definitions_for_mask(mask: shared_types::mcp::McpToolsetMask) -> Value {
+    let mut tools = mcp_tool_definitions();
+    if mask.bits() != shared_types::mcp::McpToolsetMask::ALL_BITS {
+        if let Some(arr) = tools.as_array_mut() {
+            arr.retain(|t| {
+                t.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| mask.includes_tool(name))
+            });
+        }
+    }
+    tools
+}
+
+/// Canonical list of standard user-facing MCP tool names (excluding dev-only diagnostic tools).
 pub fn mcp_registered_tool_names() -> Vec<String> {
-    mcp_tool_definitions()
+    mcp_registered_tool_names_for(false)
+}
+
+/// Lists MCP tool names for the given dev-diagnostics visibility mode.
+pub fn mcp_registered_tool_names_for(include_dev_tools: bool) -> Vec<String> {
+    mcp_registered_tool_names_for_mask(shared_types::mcp::McpToolsetMask::default_for(
+        include_dev_tools,
+    ))
+}
+
+/// Lists MCP tool names enabled by the given [`shared_types::mcp::McpToolsetMask`].
+pub fn mcp_registered_tool_names_for_mask(
+    mask: shared_types::mcp::McpToolsetMask,
+) -> Vec<String> {
+    mcp_tool_definitions_for_mask(mask)
         .as_array()
         .map(|arr| {
             arr.iter()
@@ -4569,7 +4555,10 @@ async fn handle_mcp_tool_call(state: &BusServerState, params: &Value) -> Result<
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("serverVersion".into(), json!(env!("CARGO_PKG_VERSION")));
                 obj.insert("gitHead".into(), json!(state.git_head));
-                obj.insert("toolCount".into(), json!(mcp_registered_tool_names().len()));
+                obj.insert(
+                    "toolCount".into(),
+                    json!(mcp_registered_tool_names_for(state.dev_tools_enabled()).len()),
+                );
             }
             Ok(json!({
                 "content": [{ "type": "text", "text": serde_json::to_string(&val).unwrap_or_default() }]
@@ -5219,7 +5208,7 @@ mod tests {
                 .pointer("/result/tools")
                 .and_then(|v| v.as_array())
                 .map(|a| a.len()),
-            Some(28)
+            Some(mcp_registered_tool_names().len())
         );
 
         let res_read: Value = client
@@ -7423,6 +7412,237 @@ mod tests {
             returned, sentinel_png,
             "single-pass frame bytes must be passed through without re-encoding"
         );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_dev_diagnostic_tools_gate_dynamically_and_update_tools_hash() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let store = Arc::new(ContextStore::new(
+            16,
+            16,
+            std::env::temp_dir().join("bugle-dev-gate-test.json"),
+        ));
+        let cards = Arc::new(RwLock::new(Vec::new()));
+        let (tx, _rx) = broadcast::channel(16);
+        let dev_enabled = Arc::new(AtomicBool::new(false));
+        let dev_enabled_cb = dev_enabled.clone();
+
+        let state = BusServerState::new(
+            "secret-token".to_string(),
+            store,
+            cards,
+            tx,
+            None,
+        )
+        .with_dev_tools_enabled_callback(Arc::new(move || dev_enabled_cb.load(Ordering::Relaxed)));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state);
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Disabled by default: 24 standard tools, none of the 4 dev diagnostic tools.
+        let resp_off = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        let hash_off = resp_off
+            .headers()
+            .get("x-bugle-tools-hash")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_eq!(hash_off, mcp_tools_fingerprint_for(false));
+        let body_off: Value = resp_off.json().await.unwrap();
+        let names_off: Vec<&str> = body_off["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names_off.len(), 24);
+        for dev_tool in DEV_DIAGNOSTIC_MCP_TOOLS {
+            assert!(
+                !names_off.contains(dev_tool),
+                "dev tool {dev_tool} should be hidden when dev tools are disabled"
+            );
+        }
+
+        // 2. Dynamically toggle dev tools on: 28 tools and updated fingerprint header.
+        dev_enabled.store(true, Ordering::Relaxed);
+        let resp_on = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        let hash_on = resp_on
+            .headers()
+            .get("x-bugle-tools-hash")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_eq!(hash_on, mcp_tools_fingerprint_for(true));
+        assert_ne!(hash_off, hash_on, "toggling dev tools must change x-bugle-tools-hash");
+        let body_on: Value = resp_on.json().await.unwrap();
+        let names_on: Vec<&str> = body_on["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names_on.len(), 28);
+        for dev_tool in DEV_DIAGNOSTIC_MCP_TOOLS {
+            assert!(
+                names_on.contains(dev_tool),
+                "dev tool {dev_tool} should be listed when dev tools are enabled"
+            );
+        }
+
+        // 3. `initialize` reflects active toolCount and concise instructions.
+        let init_on: Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(init_on["result"]["serverInfo"]["toolCount"], 28);
+        let instructions = init_on["result"]["instructions"].as_str().unwrap();
+        assert!(
+            instructions.len() < 1200,
+            "MCP server instructions grew too large: {} bytes",
+            instructions.len()
+        );
+        assert!(
+            instructions.contains("#project-prs")
+                && instructions.contains("list_visible_windows")
+                && instructions.contains("thread replies"),
+            "initialize.instructions must carry connector-fallback cue for lazy MCP clients"
+        );
+
+        handle.abort();
+    }
+
+    #[test]
+    fn every_mcp_tool_definition_belongs_to_a_canonical_toolset() {
+        let defs = mcp_tool_definitions();
+        let arr = defs.as_array().expect("tools array");
+        assert_eq!(arr.len(), 28);
+        for tool in arr {
+            let name = tool["name"].as_str().expect("tool name");
+            assert!(
+                shared_types::mcp::mcp_tool_toolset(name).is_some(),
+                "MCP tool `{name}` is missing a shared_types::mcp::McpToolset mapping"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_toolsets_header_and_query_filter_catalog_and_hash() {
+        let store = Arc::new(ContextStore::new(
+            16,
+            16,
+            std::env::temp_dir().join("bugle-toolsets-test.json"),
+        ));
+        let cards = Arc::new(RwLock::new(Vec::new()));
+        let (tx, _rx) = broadcast::channel(16);
+        let state = BusServerState::new("secret-token".to_string(), store, cards, tx, None);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state);
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Header `x-bugle-toolsets: screen` -> 6 screen tools + distinct fingerprint.
+        let resp_screen = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .header(shared_types::mcp::MCP_TOOLSETS_HEADER, "screen")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        let hash_screen = resp_screen
+            .headers()
+            .get("x-bugle-tools-hash")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_ne!(hash_screen, mcp_tools_fingerprint());
+        let body_screen: Value = resp_screen.json().await.unwrap();
+        let names_screen: Vec<&str> = body_screen["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names_screen.len(), 6);
+        assert!(names_screen.contains(&"list_visible_windows"));
+        assert!(names_screen.contains(&"capture_screen"));
+        assert!(!names_screen.contains(&"search_memory"));
+        assert!(!names_screen.contains(&"push_hud_card"));
+
+        // 2. Query param `?toolsets=screen,hud` -> 10 tools and matching initialize toolCount.
+        let init_sh: Value = client
+            .post(format!("{base}/mcp?toolsets=screen,hud"))
+            .bearer_auth("secret-token")
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(init_sh["result"]["serverInfo"]["toolCount"], 10);
+
+        // 3. Explicit `dev` toolset exposes the 4 dev diagnostic tools even when dev callback is off.
+        let body_dev: Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .header(shared_types::mcp::MCP_TOOLSETS_HEADER, "dev")
+            .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body_dev["result"]["tools"].as_array().unwrap().len(), 4);
+
+        // 4. Invalid header falls back safely to the default 24-tool catalog.
+        let body_bad: Value = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("secret-token")
+            .header(shared_types::mcp::MCP_TOOLSETS_HEADER, "nonexistent")
+            .json(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body_bad["result"]["tools"].as_array().unwrap().len(), 24);
 
         handle.abort();
     }

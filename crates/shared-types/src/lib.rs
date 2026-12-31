@@ -1,6 +1,7 @@
 pub mod attention;
 pub mod brand;
 pub mod ghost_cursor;
+pub mod mcp;
 pub mod redact;
 
 pub use attention::{

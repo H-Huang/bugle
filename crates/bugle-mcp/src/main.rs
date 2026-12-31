@@ -1,7 +1,68 @@
 use anyhow::Result;
 use serde_json::Value;
-use shared_types::brand;
+use shared_types::{brand, mcp};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Run { toolsets: Option<String> },
+    Help,
+}
+
+fn usage_text() -> String {
+    format!(
+        "Usage: bugle-mcp [--toolsets <list>]\n\n\
+         Stdio-to-HTTP MCP proxy for {app}.\n\n\
+         Options:\n\
+         \x20 --toolsets <list>  Comma-separated toolsets to expose in tools/list\n\
+         \x20                    (overrides BUGLE_MCP_TOOLSETS).\n\
+         \x20                    Values: screen, memory, hud, attention, dev, core, default, all\n\
+         \x20 -h, --help         Show this help message and exit.\n\n\
+         Environment:\n\
+         \x20 BUGLE_PORT           Local HTTP port (default: 38421)\n\
+         \x20 BUGLE_MCP_TOKEN      Bearer token (auto-loaded from config dir if unset)\n\
+         \x20 BUGLE_MCP_TOOLSETS   Default comma-separated toolset filter\n",
+        app = brand::APP_NAME
+    )
+}
+
+fn parse_cli_args<I>(args: I, env_toolsets: Option<&str>) -> std::result::Result<CliAction, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter();
+    let _bin = iter.next();
+    let mut cli_toolsets: Option<String> = None;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "--toolsets" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --toolsets".to_string())?;
+                cli_toolsets = Some(mcp::normalize_mcp_toolsets_spec(&val)?);
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--toolsets=") {
+                    cli_toolsets = Some(mcp::normalize_mcp_toolsets_spec(val)?);
+                } else {
+                    return Err(format!("unknown argument: {other}\n\n{}", usage_text()));
+                }
+            }
+        }
+    }
+
+    let toolsets = match cli_toolsets {
+        Some(spec) => Some(spec),
+        None => match env_toolsets.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(spec) => Some(mcp::normalize_mcp_toolsets_spec(spec)?),
+            None => None,
+        },
+    };
+
+    Ok(CliAction::Run { toolsets })
+}
 
 fn load_mcp_token() -> Option<String> {
     std::env::var("BUGLE_MCP_TOKEN")
@@ -36,6 +97,19 @@ async fn write_ndjson_line(stdout: &mut tokio::io::Stdout, line: &str) -> Result
 /// Claude Desktop, or Cursor to connect any MCP agent to your live floating HUD.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    let env_toolsets = std::env::var("BUGLE_MCP_TOOLSETS").ok();
+    let toolsets = match parse_cli_args(std::env::args(), env_toolsets.as_deref()) {
+        Ok(CliAction::Help) => {
+            print!("{}", usage_text());
+            return Ok(());
+        }
+        Ok(CliAction::Run { toolsets }) => toolsets,
+        Err(err) => {
+            eprintln!("bugle-mcp: {err}");
+            std::process::exit(2);
+        }
+    };
+
     let port: u16 = std::env::var("BUGLE_PORT")
         .or_else(|_| std::env::var("COMPUTER_HUD_PORT"))
         .ok()
@@ -105,6 +179,9 @@ async fn main() -> Result<()> {
             }
             if let Some(ref c) = client_hdr {
                 req = req.header("x-bugle-mcp-client", c);
+            }
+            if let Some(ref ts) = toolsets {
+                req = req.header(mcp::MCP_TOOLSETS_HEADER, ts);
             }
             req.send()
         };
