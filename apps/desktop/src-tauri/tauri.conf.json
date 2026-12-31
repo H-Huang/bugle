@@ -71,7 +71,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVDNjA3ODYxNUVDQjA2NDkKUldSSkJzdGVZWGhnWEZSazRuUk53a1NEQk1hR242OE9lRTZXVy94aXRITEpSZm5XM2pGL2loQSsK",
       "requireSignedVersion": true,
       "endpoints": [
         "https://github.com/H-Huang/bugle/releases/latest/download/latest.json"
