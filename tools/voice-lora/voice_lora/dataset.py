@@ -371,6 +371,10 @@ class SampleHygiene:
 
 _NON_WORD_RE = re.compile(r"[^\w\s']+")
 _WHITESPACE_RE = re.compile(r"\s+")
+# Standalone spoken hesitation fillers that Bugle's deterministic text pipeline already strips.
+# Scoring LoRA promotion gates invariant to these prevents an adapter from "passing" solely by
+# learning to drop "um"/"uh" instead of improving actual vocabulary/accent recognition.
+SPOKEN_FILLER_TOKENS: frozenset[str] = frozenset({"um", "uh", "erm", "hmm", "mm", "uhh", "umm"})
 _SINGLE_LETTER_STUTTER_RE = re.compile(
     r"(?<![a-zA-Z'])\b([b-hj-z])\s+\1[a-z]{2,}\b", re.IGNORECASE
 )
@@ -379,9 +383,12 @@ _REPEATED_SENTENCE_RE = re.compile(
 )
 
 
-def normalize_text_key(text: str) -> str:
+def normalize_text_key(text: str, *, strip_fillers: bool = False) -> str:
     cleaned = _NON_WORD_RE.sub(" ", text.lower())
-    return _WHITESPACE_RE.sub(" ", cleaned).strip()
+    normalized = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    if not strip_fillers or not normalized:
+        return normalized
+    return " ".join(tok for tok in normalized.split() if tok not in SPOKEN_FILLER_TOKENS)
 
 
 def audio_frame_count(path: str | Path) -> int | None:

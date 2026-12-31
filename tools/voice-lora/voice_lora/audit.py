@@ -58,16 +58,21 @@ def diagnose_alignment(
 ) -> tuple[list[str], list[str], float, float]:
     """Compares reference text against base ASR output to detect truncation, silence, and typos.
 
+    Uses filler-invariant comparison so spoken "um"/"uh" hesitations stripped by Bugle's text
+    pipeline do not trigger false truncation or high-WER quarantine flags.
+
     Returns `(quarantine_reasons, review_warnings, wer, cer)`.
     """
-    wer, cer = compute_wer_cer([reference_text], [hypothesis_text])
-    ref_words = normalize_text_key(reference_text).split()
-    hyp_words = normalize_text_key(hypothesis_text).split()
+    wer, cer = compute_wer_cer([reference_text], [hypothesis_text], strip_fillers=True)
+    raw_ref_words = normalize_text_key(reference_text).split()
+    raw_hyp_words = normalize_text_key(hypothesis_text).split()
+    ref_words = normalize_text_key(reference_text, strip_fillers=True).split()
+    hyp_words = normalize_text_key(hypothesis_text, strip_fillers=True).split()
 
     reasons: list[str] = []
     warnings: list[str] = []
 
-    if ref_words and not hyp_words:
+    if (raw_ref_words and not raw_hyp_words) or (ref_words and not hyp_words):
         reasons.append("empty_asr_decode")
         return reasons, warnings, wer, cer
 

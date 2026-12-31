@@ -10,21 +10,35 @@ from typing import Sequence
 
 import jiwer
 
-from .dataset import VoiceSample, load_audio_16k_mono, load_custom_manifest, trim_silence
+from .dataset import (
+    SPOKEN_FILLER_TOKENS,
+    VoiceSample,
+    load_audio_16k_mono,
+    load_custom_manifest,
+    trim_silence,
+)
 
 _PUNCT_RE = re.compile(r"[^\w\s']")
 _WS_RE = re.compile(r"\s+")
 
 
-def normalize_transcript(text: str) -> str:
+def normalize_transcript(text: str, *, strip_fillers: bool = False) -> str:
     """Case- and punctuation-insensitive normalization for fair WER comparison."""
     cleaned = _PUNCT_RE.sub(" ", text.lower())
-    return _WS_RE.sub(" ", cleaned).strip()
+    normalized = _WS_RE.sub(" ", cleaned).strip()
+    if not strip_fillers or not normalized:
+        return normalized
+    return " ".join(tok for tok in normalized.split() if tok not in SPOKEN_FILLER_TOKENS)
 
 
-def compute_wer_cer(references: Sequence[str], hypotheses: Sequence[str]) -> tuple[float, float]:
-    norm_refs = [normalize_transcript(r) for r in references]
-    norm_hyps = [normalize_transcript(h) for h in hypotheses]
+def compute_wer_cer(
+    references: Sequence[str],
+    hypotheses: Sequence[str],
+    *,
+    strip_fillers: bool = False,
+) -> tuple[float, float]:
+    norm_refs = [normalize_transcript(r, strip_fillers=strip_fillers) for r in references]
+    norm_hyps = [normalize_transcript(h, strip_fillers=strip_fillers) for h in hypotheses]
     pairs = [(r, h) for r, h in zip(norm_refs, norm_hyps) if r]
     if not pairs:
         return 0.0, 0.0

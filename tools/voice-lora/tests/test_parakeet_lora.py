@@ -450,3 +450,105 @@ def test_discover_builtin_oss_canary_samples_and_progress_jsonl(capsys):
         "phase": "Scoring canary",
         "message": "Canary 10/10",
     }
+
+
+def test_filler_invariant_wer_blocks_filler_only_promotion_and_preserves_real_words():
+    from voice_lora.parakeet_train import _normalize_wer_text
+
+    refs = ["Run the unit tests and open the summary report"]
+    base_hyps = ["Um, run the, uh, unit tests and erm open the summary report"]
+    pers_hyps = ["Run the unit tests and open the summary report"]
+
+    # Raw WER sees a fake huge improvement from dropping "um"/"uh"/"erm".
+    raw_base = compute_wer_pair(refs, base_hyps, strip_fillers=False)
+    raw_pers = compute_wer_pair(refs, pers_hyps, strip_fillers=False)
+    assert raw_base > 0.25
+    assert raw_pers == 0.0
+
+    # Filler-invariant WER scores both identically -> promotion gate rejects filler-only gains.
+    fi_base = compute_wer_pair(refs, base_hyps, strip_fillers=True)
+    fi_pers = compute_wer_pair(refs, pers_hyps, strip_fillers=True)
+    assert fi_base == 0.0
+    assert fi_pers == 0.0
+    ok, reason = check_promotion_gate(
+        val_base_wer=fi_base,
+        val_personal_wer=fi_pers,
+        min_wer_improvement=0.005,
+        val_sample_count=1,
+    )
+    assert not ok
+    assert "improvement" in reason
+
+    # Negative guard: real words containing filler substrings ("um", "uh", "erm", "mm")
+    # must NEVER be altered or dropped.
+    guarded = "Umbrella summary museum hub mumble terminal human"
+    assert _normalize_wer_text(guarded, strip_fillers=True) == guarded.lower()
+    assert compute_wer_pair(["Open the umbrella summary"], ["Open the umbrella summery"], strip_fillers=True) == pytest.approx(0.25)
+
+
+def test_filter_quarantined_encoded_items_drops_misaligned_and_keeps_clean_and_review():
+    from voice_lora.parakeet_train import filter_quarantined_encoded_items
+
+    def _item(clip_id: str, ref: str, quality: str, hyp: str) -> dict:
+        return {
+            "sample": VoiceSample(clip_id, f"/tmp/{clip_id}.wav", ref, quality, 4.0, "voice_dataset"),
+            "features": np.zeros((1, 1024, 4), dtype=np.float32),
+            "target_ids": [1, 2],
+            "_hyp": hyp,
+        }
+
+    items = [
+        _item(
+            "clean-pseudo",
+            "Deploy the service after the fast checks pass.",
+            "pseudo_large_model",
+            "Um deploy the service after the fast checks pass.",
+        ),
+        _item(
+            "gold-domain-fix",
+            "Switch to the Agent workflow on this branch.",
+            "gold_user_edit",
+            "Switch to the Atrium workflow on this branch.",
+        ),
+        _item(
+            "review-glued-typo",
+            "Let's commitand push the current changes right now.",
+            "gold_user_edit",
+            "Let's commit and push the current changes right now.",
+        ),
+        _item(
+            "bad-leading-trunc",
+            "Can we improve upon our local text model? I feel like it is pretty weak right now.",
+            "gold_user_edit",
+            "Text model, I feel like it is pretty weak right now.",
+        ),
+        _item(
+            "bad-empty",
+            "Run the benchmark and save the report.",
+            "pseudo_large_model",
+            "",
+        ),
+        _item(
+            "bad-pseudo-mismatch",
+            "Refactor the audio ring buffer before Friday.",
+            "pseudo_large_model",
+            "Weather forecast looks sunny all weekend.",
+        ),
+    ]
+
+    kept, quarantined = filter_quarantined_encoded_items(
+        items,
+        base_decoder_onnx=None,
+        vocab=None,
+        decode_fn=lambda it: it["_hyp"],
+    )
+    assert [it["sample"].clip_id for it in kept] == [
+        "clean-pseudo",
+        "gold-domain-fix",
+        "review-glued-typo",
+    ]
+    q_by_id = {rec["clip_id"]: rec["reasons"] for rec in quarantined}
+    assert set(q_by_id) == {"bad-leading-trunc", "bad-empty", "bad-pseudo-mismatch"}
+    assert "leading_audio_truncated" in q_by_id["bad-leading-trunc"]
+    assert "empty_asr_decode" in q_by_id["bad-empty"]
+    assert "high_wer_pseudo_mismatch" in q_by_id["bad-pseudo-mismatch"]

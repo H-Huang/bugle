@@ -35,6 +35,7 @@ from typing import Any, Callable, Sequence
 import numpy as np
 
 from .dataset import (
+    SPOKEN_FILLER_TOKENS,
     VoiceSample,
     collect_samples,
     load_audio_16k_mono,
@@ -197,6 +198,9 @@ class ParakeetTrainConfig:
     enc_threads: int = 4
     progress_jsonl: bool = False
     work_dir: Path | None = None
+    filter_quarantined: bool = True
+    filler_invariant_gate: bool = True
+    cache_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -212,23 +216,44 @@ class ParakeetEvalReport:
     promoted: bool = False
     promotion_reason: str = ""
     examples: list[dict[str, str]] | None = None
+    filler_invariant: bool = True
+    raw_base_wer: float | None = None
+    raw_personal_wer: float | None = None
+    raw_wer_delta: float | None = None
+    gold_count: int = 0
+    gold_base_wer: float | None = None
+    gold_personal_wer: float | None = None
+    gold_wer_delta: float | None = None
 
 
-def _normalize_wer_text(text: str) -> str:
-    """Case- and punctuation-normalized text for fair WER evaluation."""
+def _normalize_wer_text(text: str, *, strip_fillers: bool = False) -> str:
+    """Case- and punctuation-normalized text for fair WER evaluation.
+
+    When `strip_fillers=True`, removes standalone spoken hesitation tokens (`SPOKEN_FILLER_TOKENS`)
+    that Bugle's deterministic text pipeline already strips, using exact token matching so words
+    containing filler substrings (e.g. "umbrella", "summary", "hub") are untouched.
+    """
     out = []
     for ch in text.lower():
         if ch.isalnum() or ch == "'" or ch.isspace():
             out.append(ch)
         else:
             out.append(" ")
-    return " ".join("".join(out).split())
+    tokens = "".join(out).split()
+    if strip_fillers:
+        tokens = [tok for tok in tokens if tok not in SPOKEN_FILLER_TOKENS]
+    return " ".join(tokens)
 
 
-def compute_wer_pair(references: Sequence[str], hypotheses: Sequence[str]) -> float:
+def compute_wer_pair(
+    references: Sequence[str],
+    hypotheses: Sequence[str],
+    *,
+    strip_fillers: bool = False,
+) -> float:
     """Computes corpus Word Error Rate (`jiwer` if installed, else exact pure-Python DP)."""
-    refs = [_normalize_wer_text(r) for r in references]
-    hyps = [_normalize_wer_text(h) for h in hypotheses]
+    refs = [_normalize_wer_text(r, strip_fillers=strip_fillers) for r in references]
+    hyps = [_normalize_wer_text(h, strip_fillers=strip_fillers) for h in hypotheses]
     paired = [(r, h) for r, h in zip(refs, hyps) if r]
     if not paired:
         return 0.0
@@ -367,6 +392,64 @@ def _prepare_encoded_items(
     return items
 
 
+def filter_quarantined_encoded_items(
+    items: Sequence[dict[str, Any]],
+    base_decoder_onnx: str | Path | None,
+    vocab: ParakeetVocab | None,
+    *,
+    intra_threads: int = 4,
+    decode_fn: Callable[[dict[str, Any]], str] | None = None,
+    on_step: Callable[[int, int], None] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Filters ASR-misaligned/truncated clips using `audit.diagnose_alignment` on encoded features.
+
+    Reuses already-computed FastConformer features (`item["features"]`) so filtering takes only a
+    few seconds with zero duplicate encoder runs. Clean and `needs_review` clips are kept; clips
+    with hard quarantine reasons (truncation, empty decode, extra audio, high-WER pseudo mismatch)
+    are excluded before train/val splitting.
+    """
+    from .audit import diagnose_alignment
+
+    if decode_fn is None:
+        if base_decoder_onnx is None or vocab is None:
+            raise ValueError("base_decoder_onnx and vocab are required when decode_fn is None")
+        base_sess = create_ort_cpu_session(base_decoder_onnx, intra_threads=intra_threads)
+
+        def _ort_decode(it: dict[str, Any]) -> str:
+            return greedy_tdt_decode_onnx(base_sess, it["features"], vocab)
+
+        decoder = _ort_decode
+    else:
+        decoder = decode_fn
+
+    kept: list[dict[str, Any]] = []
+    quarantined: list[dict[str, Any]] = []
+    total = len(items)
+    for idx, item in enumerate(items, start=1):
+        sample: VoiceSample = item["sample"]
+        base_hyp = decoder(item)
+        reasons, _warnings, wer_val, _cer_val = diagnose_alignment(
+            sample.text, base_hyp, sample.quality
+        )
+        if reasons:
+            quarantined.append(
+                {
+                    "clip_id": sample.clip_id,
+                    "quality": sample.quality,
+                    "source": sample.source,
+                    "reasons": list(reasons),
+                    "wer": round(float(wer_val), 4),
+                    "ref": sample.text,
+                    "base_hyp": base_hyp,
+                }
+            )
+        else:
+            kept.append(item)
+        if on_step is not None:
+            on_step(idx, total)
+    return kept, quarantined
+
+
 def evaluate_parakeet_decoder(
     base_decoder_onnx: str | Path,
     personal_decoder_onnx: str | Path,
@@ -376,6 +459,7 @@ def evaluate_parakeet_decoder(
     min_wer_improvement: float = 0.005,
     max_canary_regression: float = 0.01,
     intra_threads: int = 4,
+    filler_invariant: bool = True,
 ) -> ParakeetEvalReport:
     """Evaluates stock vs. personalized `decoder_joint` ONNX models via real ONNX Runtime."""
     base_sess = create_ort_cpu_session(base_decoder_onnx, intra_threads=intra_threads)
@@ -384,21 +468,50 @@ def evaluate_parakeet_decoder(
     refs: list[str] = []
     base_hyps: list[str] = []
     pers_hyps: list[str] = []
+    gold_refs: list[str] = []
+    gold_base_hyps: list[str] = []
+    gold_pers_hyps: list[str] = []
     examples: list[dict[str, str]] = []
 
     for item in val_items:
-        ref = item["sample"].text
+        sample: VoiceSample = item["sample"]
+        ref = sample.text
         feats = item["features"]
         bh = greedy_tdt_decode_onnx(base_sess, feats, vocab)
         ph = greedy_tdt_decode_onnx(pers_sess, feats, vocab)
         refs.append(ref)
         base_hyps.append(bh)
         pers_hyps.append(ph)
-        if len(examples) < 12 and (_normalize_wer_text(bh) != _normalize_wer_text(ph) or len(examples) < 3):
-            examples.append({"ref": ref, "base": bh, "personal": ph})
+        if sample.quality == "gold_user_edit":
+            gold_refs.append(ref)
+            gold_base_hyps.append(bh)
+            gold_pers_hyps.append(ph)
+        changed = _normalize_wer_text(bh, strip_fillers=filler_invariant) != _normalize_wer_text(
+            ph, strip_fillers=filler_invariant
+        )
+        if len(examples) < 12 and (changed or len(examples) < 3):
+            examples.append({"quality": sample.quality, "ref": ref, "base": bh, "personal": ph})
 
-    val_base_wer = compute_wer_pair(refs, base_hyps)
-    val_pers_wer = compute_wer_pair(refs, pers_hyps)
+    raw_base_wer = compute_wer_pair(refs, base_hyps, strip_fillers=False)
+    raw_pers_wer = compute_wer_pair(refs, pers_hyps, strip_fillers=False)
+    val_base_wer = (
+        compute_wer_pair(refs, base_hyps, strip_fillers=True) if filler_invariant else raw_base_wer
+    )
+    val_pers_wer = (
+        compute_wer_pair(refs, pers_hyps, strip_fillers=True) if filler_invariant else raw_pers_wer
+    )
+
+    gold_base_wer: float | None = None
+    gold_pers_wer: float | None = None
+    gold_delta: float | None = None
+    if gold_refs:
+        gold_base_wer = compute_wer_pair(
+            gold_refs, gold_base_hyps, strip_fillers=filler_invariant
+        )
+        gold_pers_wer = compute_wer_pair(
+            gold_refs, gold_pers_hyps, strip_fillers=filler_invariant
+        )
+        gold_delta = gold_pers_wer - gold_base_wer
 
     canary_base_wer: float | None = None
     canary_pers_wer: float | None = None
@@ -409,8 +522,8 @@ def evaluate_parakeet_decoder(
             c_refs.append(item["sample"].text)
             c_base.append(greedy_tdt_decode_onnx(base_sess, item["features"], vocab))
             c_pers.append(greedy_tdt_decode_onnx(pers_sess, item["features"], vocab))
-        canary_base_wer = compute_wer_pair(c_refs, c_base)
-        canary_pers_wer = compute_wer_pair(c_refs, c_pers)
+        canary_base_wer = compute_wer_pair(c_refs, c_base, strip_fillers=filler_invariant)
+        canary_pers_wer = compute_wer_pair(c_refs, c_pers, strip_fillers=filler_invariant)
         canary_delta = canary_pers_wer - canary_base_wer
 
     ok, reason = check_promotion_gate(
@@ -434,6 +547,14 @@ def evaluate_parakeet_decoder(
         promoted=ok,
         promotion_reason=reason,
         examples=examples,
+        filler_invariant=filler_invariant,
+        raw_base_wer=raw_base_wer,
+        raw_personal_wer=raw_pers_wer,
+        raw_wer_delta=raw_pers_wer - raw_base_wer,
+        gold_count=len(gold_refs),
+        gold_base_wer=gold_base_wer,
+        gold_personal_wer=gold_pers_wer,
+        gold_wer_delta=gold_delta,
     )
 
 
@@ -556,13 +677,7 @@ def train_parakeet_decoder_lora(
     torch.manual_seed(cfg.seed)
 
     cfg.output_dir.mkdir(parents=True, exist_ok=True)
-    feat_cache_dir = cfg.output_dir / "encoder_cache"
-
-    train_samples, val_samples = _disjoint_train_val_split(
-        samples, val_ratio=cfg.val_ratio, seed=f"parakeet-lora-{cfg.seed}"
-    )
-    write_manifest(train_samples, cfg.output_dir / "train_manifest.jsonl")
-    write_manifest(val_samples, cfg.output_dir / "val_manifest.jsonl")
+    feat_cache_dir = cfg.cache_dir if cfg.cache_dir is not None else (cfg.output_dir / "encoder_cache")
 
     # 1. Precompute frozen encoder features via ONNX Runtime CPU (cross-platform, zero VRAM).
     if not canary_samples:
@@ -573,17 +688,17 @@ def train_parakeet_decoder_lora(
         kind="train",
         percent=3,
         phase="Preparing dataset",
-        message=f"Encoding {len(train_samples)} train, {len(val_samples)} val, and {len(canary_samples)} canary clips…",
+        message=f"Encoding {len(samples)} clips and {len(canary_samples)} canary clips…",
     )
     t_enc0 = time.perf_counter()
     enc_sess = create_ort_cpu_session(enc_path, intra_threads=cfg.enc_threads)
-    total_enc_clips = max(1, len(train_samples) + len(val_samples) + len(canary_samples))
+    total_enc_clips = max(1, len(samples) + len(canary_samples))
     enc_done = 0
 
     def _on_enc_step(_i: int, _n: int) -> None:
         nonlocal enc_done
         enc_done += 1
-        pct = 5 + int(round(20.0 * enc_done / float(total_enc_clips)))
+        pct = 5 + int(round(18.0 * enc_done / float(total_enc_clips)))
         emit_progress_jsonl(
             cfg.progress_jsonl,
             kind="train",
@@ -594,11 +709,8 @@ def train_parakeet_decoder_lora(
             total=total_enc_clips,
         )
 
-    train_items = _prepare_encoded_items(
-        train_samples, enc_sess, vocab, feat_cache_dir, cfg.background, encoder_path=enc_path, on_step=_on_enc_step
-    )
-    val_items = _prepare_encoded_items(
-        val_samples, enc_sess, vocab, feat_cache_dir, cfg.background, encoder_path=enc_path, on_step=_on_enc_step
+    all_items = _prepare_encoded_items(
+        samples, enc_sess, vocab, feat_cache_dir, cfg.background, encoder_path=enc_path, on_step=_on_enc_step
     )
     canary_items = (
         _prepare_encoded_items(
@@ -607,8 +719,67 @@ def train_parakeet_decoder_lora(
         if canary_samples
         else []
     )
-    del enc_sess  # Free ~600 MB encoder RAM before training!
+    del enc_sess  # Free ~600 MB encoder RAM before audit filtering and training!
     enc_secs = time.perf_counter() - t_enc0
+
+    # 1b. Alignment quarantine filter (excludes truncated/unaligned/mismatched clips BEFORE split).
+    quarantined_records: list[dict[str, Any]] = []
+    if cfg.filter_quarantined and all_items:
+        emit_progress_jsonl(
+            cfg.progress_jsonl,
+            kind="train",
+            percent=24,
+            phase="Filtering misaligned clips",
+            message=f"Running base Parakeet alignment audit on {len(all_items)} encoded clips…",
+        )
+        kept_items, quarantined_records = filter_quarantined_encoded_items(
+            all_items,
+            dec_path,
+            vocab,
+            intra_threads=cfg.enc_threads,
+        )
+        if quarantined_records:
+            (cfg.output_dir / "quarantined_manifest.json").write_text(
+                json.dumps(quarantined_records, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+    else:
+        kept_items = all_items
+
+    quarantined_reason_counts: dict[str, int] = {}
+    for rec in quarantined_records:
+        for reason in rec["reasons"]:
+            quarantined_reason_counts[reason] = quarantined_reason_counts.get(reason, 0) + 1
+
+    if len(kept_items) < 2:
+        raise ValueError(
+            f"Need at least 2 valid clips after alignment quarantine "
+            f"(kept {len(kept_items)}, quarantined {len(quarantined_records)})"
+        )
+    if not cfg.force:
+        clean_gold = sum(1 for it in kept_items if it["sample"].quality == "gold_user_edit")
+        if len(kept_items) < MIN_PARAKEET_LORA_CLIPS:
+            raise ValueError(
+                f"Need at least {MIN_PARAKEET_LORA_CLIPS} clean clips after alignment quarantine "
+                f"(kept {len(kept_items)}, quarantined {len(quarantined_records)}; "
+                "review clips in Voice Dataset Inspector or use --force)"
+            )
+        if clean_gold < MIN_PARAKEET_LORA_GOLD:
+            raise ValueError(
+                f"Need at least {MIN_PARAKEET_LORA_GOLD} clean gold clips after alignment quarantine "
+                f"(kept {clean_gold}, quarantined {len(quarantined_records)}; "
+                "review clips in Voice Dataset Inspector or use --force)"
+            )
+
+    kept_samples = [it["sample"] for it in kept_items]
+    item_by_sample_id = {id(it["sample"]): it for it in kept_items}
+    train_samples, val_samples = _disjoint_train_val_split(
+        kept_samples, val_ratio=cfg.val_ratio, seed=f"parakeet-lora-{cfg.seed}"
+    )
+    write_manifest(train_samples, cfg.output_dir / "train_manifest.jsonl")
+    write_manifest(val_samples, cfg.output_dir / "val_manifest.jsonl")
+    train_items = [item_by_sample_id[id(s)] for s in train_samples]
+    val_items = [item_by_sample_id[id(s)] for s in val_samples]
 
     if not train_items:
         raise ValueError("No valid training items after audio loading and BPE tokenization")
@@ -806,6 +977,7 @@ def train_parakeet_decoder_lora(
         min_wer_improvement=0.0 if cfg.force else cfg.min_wer_improvement,
         max_canary_regression=cfg.max_canary_regression,
         intra_threads=cfg.enc_threads,
+        filler_invariant=cfg.filler_invariant_gate,
     )
 
     installed_path: str | None = None
@@ -822,6 +994,10 @@ def train_parakeet_decoder_lora(
         "alpha": cfg.alpha,
         "kl_beta": cfg.kl_beta,
         "freeze_duration_head": cfg.freeze_duration_head,
+        "filter_quarantined": cfg.filter_quarantined,
+        "filler_invariant_gate": cfg.filler_invariant_gate,
+        "quarantined_clips_filtered": len(quarantined_records),
+        "quarantined_reason_counts": quarantined_reason_counts,
         "train_clips": len(train_items),
         "val_clips": len(val_items),
         "canary_clips": len(canary_items),
@@ -878,9 +1054,13 @@ def evaluate_parakeet_benchmark(
     output_json: Path | None = None,
     enc_threads: int = 4,
     progress_jsonl: bool = False,
+    filter_quarantined: bool = True,
+    filler_invariant: bool = True,
 ) -> dict[str, Any]:
     """Runs a 3-bucket benchmark (Personal Gold Fixes, Clean Everyday Speech, General-English
     OSS Canary) comparing stock Parakeet vs. installed `decoder_joint-personal.int8.onnx`."""
+    from .audit import diagnose_alignment
+
     t_start = time.perf_counter()
     mdir, enc_path, dec_path, vocab_path = _resolve_parakeet_assets(model_dir)
     personal_dec = mdir / PARAKEET_PERSONAL_DECODER_FILENAME
@@ -940,24 +1120,46 @@ def evaluate_parakeet_benchmark(
     dec_done = 0
     examples: list[dict[str, str]] = []
 
-    def _score_bucket(label: str, items: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    def _score_bucket(
+        label: str, items: Sequence[dict[str, Any]], *, apply_quarantine: bool = False
+    ) -> dict[str, Any]:
         nonlocal dec_done
         if not items:
-            return {"count": 0, "baseWer": None, "personalWer": None, "werDelta": None}
+            return {
+                "count": 0,
+                "quarantinedCount": 0,
+                "baseWer": None,
+                "personalWer": None,
+                "werDelta": None,
+                "rawBaseWer": None,
+                "rawPersonalWer": None,
+                "rawWerDelta": None,
+            }
         refs: list[str] = []
         base_hyps: list[str] = []
         pers_hyps: list[str] = []
+        quarantined_count = 0
         for item in items:
-            ref = item["sample"].text
+            sample: VoiceSample = item["sample"]
+            ref = sample.text
             feats = item["features"]
             bh = greedy_tdt_decode_onnx(base_sess, feats, vocab)
-            refs.append(ref)
-            base_hyps.append(bh)
-            if pers_sess is not None:
-                ph = greedy_tdt_decode_onnx(pers_sess, feats, vocab)
-                pers_hyps.append(ph)
-                if len(examples) < 8 and _normalize_wer_text(bh) != _normalize_wer_text(ph):
-                    examples.append({"bucket": label, "ref": ref, "base": bh, "personal": ph})
+            is_quarantined = False
+            if apply_quarantine:
+                q_reasons, _, _, _ = diagnose_alignment(ref, bh, sample.quality)
+                is_quarantined = bool(q_reasons)
+            if is_quarantined:
+                quarantined_count += 1
+            else:
+                refs.append(ref)
+                base_hyps.append(bh)
+                if pers_sess is not None:
+                    ph = greedy_tdt_decode_onnx(pers_sess, feats, vocab)
+                    pers_hyps.append(ph)
+                    if len(examples) < 8 and _normalize_wer_text(
+                        bh, strip_fillers=filler_invariant
+                    ) != _normalize_wer_text(ph, strip_fillers=filler_invariant):
+                        examples.append({"bucket": label, "ref": ref, "base": bh, "personal": ph})
             dec_done += 1
             pct = 46 + int(round(50.0 * dec_done / float(dec_total)))
             emit_progress_jsonl(
@@ -969,24 +1171,56 @@ def evaluate_parakeet_benchmark(
                 step=dec_done,
                 total=dec_total,
             )
-        b_wer = round(compute_wer_pair(refs, base_hyps), 4)
-        p_wer = round(compute_wer_pair(refs, pers_hyps), 4) if pers_sess is not None else None
+        if not refs:
+            return {
+                "count": 0,
+                "quarantinedCount": quarantined_count,
+                "baseWer": None,
+                "personalWer": None,
+                "werDelta": None,
+                "rawBaseWer": None,
+                "rawPersonalWer": None,
+                "rawWerDelta": None,
+            }
+        raw_b = round(compute_wer_pair(refs, base_hyps, strip_fillers=False), 4)
+        raw_p = (
+            round(compute_wer_pair(refs, pers_hyps, strip_fillers=False), 4)
+            if pers_sess is not None
+            else None
+        )
+        raw_d = round(raw_p - raw_b, 4) if raw_p is not None else None
+        b_wer = (
+            round(compute_wer_pair(refs, base_hyps, strip_fillers=True), 4)
+            if filler_invariant
+            else raw_b
+        )
+        p_wer = (
+            round(compute_wer_pair(refs, pers_hyps, strip_fillers=True), 4)
+            if pers_sess is not None and filler_invariant
+            else raw_p
+        )
         delta = round(p_wer - b_wer, 4) if p_wer is not None else None
         return {
-            "count": len(items),
+            "count": len(refs),
+            "quarantinedCount": quarantined_count,
             "baseWer": b_wer,
             "personalWer": p_wer,
             "werDelta": delta,
+            "rawBaseWer": raw_b,
+            "rawPersonalWer": raw_p,
+            "rawWerDelta": raw_d,
         }
 
-    gold_res = _score_bucket("personal fixes", gold_items)
-    clean_res = _score_bucket("clean speech", clean_items)
-    canary_res = _score_bucket("general-English canary", canary_items)
+    gold_res = _score_bucket("personal fixes", gold_items, apply_quarantine=filter_quarantined)
+    clean_res = _score_bucket("clean speech", clean_items, apply_quarantine=filter_quarantined)
+    canary_res = _score_bucket("general-English canary", canary_items, apply_quarantine=False)
 
     report = {
         "evaluatedAt": datetime.now(timezone.utc).isoformat(),
         "model": "parakeet-tdt-0.6b-v2",
         "hasPersonalModel": has_personal,
+        "fillerInvariant": filler_invariant,
+        "filterQuarantined": filter_quarantined,
         "elapsedSecs": round(time.perf_counter() - t_start, 2),
         "gold": gold_res,
         "clean": clean_res,

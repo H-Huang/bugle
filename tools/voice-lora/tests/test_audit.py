@@ -234,6 +234,17 @@ def test_diagnose_alignment_detects_truncation_extra_audio_empty_decode_and_glue
     assert warnings == []
     assert wer < 0.15
 
+    # Spoken fillers ("um", "uh") stripped from reference text must NOT trigger false
+    # high-WER or leading-truncation quarantine on clean pseudo clips.
+    reasons, warnings, wer, _ = diagnose_alignment(
+        "Run the unit tests before shipping.",
+        "Um, uh, run the, erm, unit tests before shipping.",
+        "pseudo_large_model",
+    )
+    assert reasons == []
+    assert warnings == []
+    assert wer == 0.0
+
 
 def test_audit_dataset_reports_counts_without_asr(tmp_path: Path) -> None:
     hud = tmp_path / "hud"

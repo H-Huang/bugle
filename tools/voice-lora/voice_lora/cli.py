@@ -234,6 +234,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional work dir for persisting parakeet-latest.json status metadata.",
     )
+    pk_train.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Optional shared FastConformer encoder feature cache directory.",
+    )
+    pk_train.add_argument(
+        "--no-audit-filter",
+        action="store_true",
+        help="Disable automatic ASR alignment quarantine filtering before train/val split.",
+    )
+    pk_train.add_argument(
+        "--raw-wer-gate",
+        action="store_true",
+        help="Use raw (filler-sensitive) WER instead of filler-invariant WER for the promotion gate.",
+    )
 
     pk_eval = pk_sub.add_parser(
         "eval",
@@ -245,6 +261,16 @@ def build_parser() -> argparse.ArgumentParser:
     pk_eval.add_argument("--canary-manifest", type=Path, default=None)
     pk_eval.add_argument("--output-json", type=Path, default=None)
     pk_eval.add_argument("--progress-jsonl", action="store_true")
+    pk_eval.add_argument(
+        "--no-audit-filter",
+        action="store_true",
+        help="Include alignment-quarantined clips in personal/clean eval buckets.",
+    )
+    pk_eval.add_argument(
+        "--raw-wer",
+        action="store_true",
+        help="Score primary bucket WER with raw (filler-sensitive) text instead of filler-invariant.",
+    )
 
     pk_revert = pk_sub.add_parser(
         "revert",
@@ -465,6 +491,9 @@ def main(argv: list[str] | None = None) -> int:
                 promote=args.promote,
                 progress_jsonl=args.progress_jsonl,
                 work_dir=args.work_dir,
+                cache_dir=args.cache_dir,
+                filter_quarantined=not args.no_audit_filter,
+                filler_invariant_gate=not args.raw_wer_gate,
             )
             summary = train_parakeet_decoder_lora(samples=samples, cfg=cfg, canary_samples=canary)
             print(json.dumps(summary, indent=2))
@@ -486,6 +515,8 @@ def main(argv: list[str] | None = None) -> int:
                 canary_samples=canary,
                 output_json=args.output_json,
                 progress_jsonl=args.progress_jsonl,
+                filter_quarantined=not args.no_audit_filter,
+                filler_invariant=not args.raw_wer,
             )
             print(json.dumps(report, indent=2))
             return 0
