@@ -17,11 +17,21 @@ struct ActivePinnedSession {
     started_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CachedOcrRun {
+    pub(crate) timestamp: DateTime<Utc>,
+    pub(crate) image_hash: Option<u64>,
+    pub(crate) ocr_text: Option<String>,
+}
+
 struct LastOcrRun {
     app_name: String,
     window_title: String,
     url: Option<String>,
+    context_key: Option<String>,
     timestamp: DateTime<Utc>,
+    image_hash: Option<u64>,
+    ocr_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -274,37 +284,50 @@ impl ContextStore {
         })
     }
 
-    pub(crate) fn last_ocr_run_at(
+    pub(crate) fn last_ocr_run_for(
         &self,
         app_name: &str,
         window_title: &str,
         url: Option<&str>,
-    ) -> Option<DateTime<Utc>> {
+        context_key: Option<&str>,
+    ) -> Option<CachedOcrRun> {
         let guard = self.last_ocr_run.lock();
         guard.as_ref().and_then(|last| {
             if last.app_name == app_name
                 && last.window_title == window_title
                 && last.url.as_deref() == url
+                && last.context_key.as_deref() == context_key
             {
-                Some(last.timestamp)
+                Some(CachedOcrRun {
+                    timestamp: last.timestamp,
+                    image_hash: last.image_hash,
+                    ocr_text: last.ocr_text.clone(),
+                })
             } else {
                 None
             }
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_ocr_run(
         &self,
         app_name: &str,
         window_title: &str,
         url: Option<&str>,
+        context_key: Option<&str>,
         ts: DateTime<Utc>,
+        image_hash: Option<u64>,
+        ocr_text: Option<String>,
     ) {
         *self.last_ocr_run.lock() = Some(LastOcrRun {
             app_name: app_name.to_string(),
             window_title: window_title.to_string(),
             url: url.map(str::to_string),
+            context_key: context_key.map(str::to_string),
             timestamp: ts,
+            image_hash,
+            ocr_text,
         });
     }
 

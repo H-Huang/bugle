@@ -69,6 +69,7 @@ import type {
   DevRecorderStats,
   DiscoveredSession,
   EmbeddedLlmModelInfo,
+  HardwareTierReport,
   HotkeyConfig,
   InstalledAdapter,
   InstalledTool,
@@ -106,6 +107,7 @@ import {
   GhostCursorPanel,
   normalizeGhostCursorSettings,
 } from "./GhostCursorPanel";
+import { HardwareTierCard } from "./HardwareTierCard";
 import {
   SETTINGS_SEARCH_INDEX,
   searchSettingsIndex,
@@ -646,6 +648,10 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   );
   const [refreshingResources, setRefreshingResources] = useState(false);
   const [unloadingLocalAi, setUnloadingLocalAi] = useState(false);
+  const [hardwareTier, setHardwareTier] = useState<HardwareTierReport | null>(
+    null
+  );
+  const [applyingHardwareTier, setApplyingHardwareTier] = useState(false);
 
   const refreshResourceUsage = useCallback(async () => {
     if (typeof api.getAppResourceUsage !== "function") return;
@@ -659,6 +665,31 @@ export const SettingsDrawer = memo(function SettingsDrawer({
       setRefreshingResources(false);
     }
   }, []);
+
+  const refreshHardwareTier = useCallback(async () => {
+    if (typeof api.getHardwareTier !== "function") return;
+    try {
+      const report = await api.getHardwareTier();
+      if (report) setHardwareTier(report);
+    } catch {
+      // Ignore transient probe errors
+    }
+  }, []);
+
+  const handleApplyHardwareTierDefaults = useCallback(async () => {
+    if (typeof api.applyHardwareTierDefaults !== "function") return;
+    setApplyingHardwareTier(true);
+    try {
+      const updated = await api.applyHardwareTierDefaults();
+      if (updated) {
+        setDraft(updated);
+        onSaveSettings(updated);
+      }
+      await Promise.all([refreshHardwareTier(), refreshResourceUsage()]);
+    } finally {
+      setApplyingHardwareTier(false);
+    }
+  }, [onSaveSettings, refreshHardwareTier, refreshResourceUsage]);
 
   const handleUnloadLocalAi = useCallback(async () => {
     if (typeof api.unloadLocalAiWorker !== "function") return;
@@ -1109,6 +1140,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     }
     if (tab === "models") {
       void refreshResourceUsage();
+      void refreshHardwareTier();
       const pollId = window.setInterval(() => {
         if (!disposed) {
           void refreshResourceUsage();
@@ -1283,7 +1315,13 @@ export const SettingsDrawer = memo(function SettingsDrawer({
     return () => {
       disposed = true;
     };
-  }, [tab, probeAnchorLocal, refreshEmbeddedLlmModels, refreshResourceUsage]);
+  }, [
+    tab,
+    probeAnchorLocal,
+    refreshEmbeddedLlmModels,
+    refreshHardwareTier,
+    refreshResourceUsage,
+  ]);
 
   const primaryBaseUrlRef = useRef<string | null>(
     draft.primaryModel.baseUrl ?? null
@@ -5659,6 +5697,13 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           {/* ===================== MODELS & KEYS ===================== */}
           {tab === "models" && (
             <>
+              <HardwareTierCard
+                report={hardwareTier}
+                highlighted={highlightedSettingId === "models-hardware-tier"}
+                applying={applyingHardwareTier}
+                onApplyDefaults={handleApplyHardwareTierDefaults}
+              />
+
               <SettingCard
                 title="Memory & CPU Usage"
                 description="Live process memory and processor usage for this app and the built-in local AI worker."

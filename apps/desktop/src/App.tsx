@@ -299,7 +299,6 @@ export default function App() {
   const [settingsJumpNonce, setSettingsJumpNonce] = useState(0);
   const [showPreview, setShowPreview] = useState(false);
   const [showShortcutHints, setShowShortcutHints] = useState(false);
-  const [saveMenuOpen, setSaveMenuOpen] = useState(false);
   const [mcpClients, setMcpClients] = useState<McpClientStatus[]>([]);
   const [wiringMcpClientId, setWiringMcpClientId] = useState<string | null>(null);
   const [dismissedMcpIds, setDismissedMcpIds] = useState<Set<string>>(() => {
@@ -375,7 +374,7 @@ export default function App() {
     leaderRawShortcut: string;
     onCancelStream: () => void;
     onToggleDashcamPause: () => void;
-    onToggleSaveMenu: () => void;
+    onSaveClip: () => void;
     onTogglePreview: () => void;
     onToggleCompact: () => void;
     onToggleVoiceAction: () => void;
@@ -752,8 +751,8 @@ export default function App() {
             case "KeyB":
               e.preventDefault();
               recordLeader("save_clip", "B");
-              closeLeader(false);
-              actions.onToggleSaveMenu();
+              closeLeader(true);
+              actions.onSaveClip();
               return;
             case "KeyV":
               e.preventDefault();
@@ -814,7 +813,7 @@ export default function App() {
             case "KeyB":
               e.preventDefault();
               recordLocal("save_clip", "B");
-              actions.onToggleSaveMenu();
+              actions.onSaveClip();
               return;
             case "KeyV":
               e.preventDefault();
@@ -3906,46 +3905,6 @@ export default function App() {
     [focusedWindow?.appName, formatFlaggedContext, notify]
   );
 
-  const handleStartDashcamSession = useCallback(async () => {
-    try {
-      const title = focusedWindow?.appName
-        ? [focusedWindow.appName, focusedWindow.windowTitle]
-            .filter(Boolean)
-            .join(" — ")
-        : "Pinned Session";
-      const status = await api.startDashcamSession(title);
-      if (status) {
-        setDashcamStatus(status);
-      }
-      notify("Started pinned Dashcam session");
-    } catch (err) {
-      notify(`Failed to start session: ${String(err)}`);
-    }
-  }, [focusedWindow?.appName, focusedWindow?.windowTitle, notify]);
-
-  const handleStopDashcamSession = useCallback(async () => {
-    try {
-      const flagged = formatFlaggedContext();
-      const clip = await api.stopDashcamSession(
-        flagged.length > 0 ? flagged : null
-      );
-      if (clip) {
-        setLastSavedClip(clip);
-        notify(
-          `Saved session "${clip.title}" (${clip.snapshotCount} snaps · ${clip.transcriptCount} lines)`
-        );
-      } else {
-        notify("Stopped Dashcam session");
-      }
-      const status = await api.getDashcamStatus().catch(() => null);
-      if (status) {
-        setDashcamStatus(status);
-      }
-    } catch (err) {
-      notify(`Failed to stop session: ${String(err)}`);
-    }
-  }, [formatFlaggedContext, notify]);
-
   const errorToastActive = isErrorMessage(toast);
   const bannerMessage = errorToastActive ? toast : voiceMessage || toast;
 
@@ -4421,7 +4380,7 @@ export default function App() {
     leaderRawShortcut: settings?.hotkeys?.toggleShortcutHints || "Alt+S",
     onCancelStream: () => void handleCancelStream(),
     onToggleDashcamPause: () => void handleToggleDashcamPause(),
-    onToggleSaveMenu: () => setSaveMenuOpen((prev) => !prev),
+    onSaveClip: () => void handleSaveRetroactiveClip(5),
     onTogglePreview: () => void handleTogglePreview(),
     onToggleCompact: () => void handleToggleCompact(),
     onToggleVoiceAction: () => void handleToggleFocusedAppVoiceAction(),
@@ -4467,15 +4426,10 @@ export default function App() {
           )}
           shortcutBadgesVisible={shortcutBadgesVisible}
           hotkeyLabels={hotkeyLabels}
-          saveMenuOpen={saveMenuOpen}
-          onSaveMenuOpenChange={setSaveMenuOpen}
           onToggleDictateTool={handleToggleDictateToolClick}
           onToggleAlwaysOnMute={handleToggleAlwaysOnMuteClick}
           onToggleTranscriptTool={handleToggleTranscriptTool}
           onToggleAttentionTool={handleToggleAttentionTool}
-          onSaveRetroactiveClip={handleSaveRetroactiveClip}
-          onStartDashcamSession={handleStartDashcamSession}
-          onStopDashcamSession={handleStopDashcamSession}
         />
       )}
 
@@ -5135,7 +5089,7 @@ export default function App() {
                     leaderKey: "B",
                     hotkey: hotkeyLabels.saveClip,
                     tone: "sky" as const,
-                    onClick: () => setSaveMenuOpen((v) => !v),
+                    onClick: () => void handleSaveRetroactiveClip(5),
                   },
                   {
                     label: dashcamStatus?.paused ? "Resume Dashcam" : "Pause Dashcam",
@@ -6379,6 +6333,7 @@ export default function App() {
                       <LazyWelcomeFlow
                         permissions={permissions}
                         primaryNeedsApiKey={primaryNeedsApiKey}
+                        localChatbotEnabled={settings?.localChatbotEnabled}
                         sttLanguage={settings?.stt.language}
                         sttModelId={settings?.stt.model}
                         sttStreamingModelId={settings?.stt.streamingModel}

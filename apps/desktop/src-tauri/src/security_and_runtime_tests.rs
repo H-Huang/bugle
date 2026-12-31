@@ -80,6 +80,7 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
     AppState {
         settings: Arc::new(RwLock::new(AppSettings::default())),
         store,
+        capture_single_flight: Arc::new(crate::prompt_routing::CaptureSingleFlight::default()),
         attention_queue: Arc::new(RwLock::new(shared_types::AttentionQueueState::new())),
         thread_watches: Arc::new(crate::attention::ThreadWatchManager::new()),
         work_context: Arc::new(crate::work_context::WorkContextRuntime::new()),

@@ -78,8 +78,8 @@ fn log_ring() -> &'static Mutex<VecDeque<String>> {
     LOG_RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_LOG_RING_LINES)))
 }
 
-/// Lightweight `tracing_subscriber::Layer` that keeps the most recent 300 backend log lines
-/// in RAM so every Dev Flight Recorder flag bundle automatically captures `logs.txt`.
+/// Lightweight `tracing_subscriber::Layer` that keeps the most recent 600 backend log lines
+/// in RAM so every Dev Flight Recorder flag/crash bundle automatically captures `logs.txt`.
 pub struct LogRingLayer;
 
 struct RingFieldVisitor {

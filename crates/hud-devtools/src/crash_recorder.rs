@@ -994,7 +994,8 @@ mod tests {
         );
 
         // Even in debug mode, a matching `.ips` crash report triggers recovery!
-        let report = begin_crash_recorder_session_in(&base, "0.2.0", true, &[diag_dir.clone()]);
+        let report =
+            begin_crash_recorder_session_in(&base, "0.2.0", true, std::slice::from_ref(&diag_dir));
         let crash = report
             .recovered_unclean_crash
             .expect("should recover crash when matching .ips exists");
@@ -1008,7 +1009,8 @@ mod tests {
 
         // Negative guard: in debug mode with NO new `.ips` dump (e.g. Ctrl+C / pnpm dev reload),
         // starting a new session must NOT create a false-positive unclean_exit crash.
-        let report2 = begin_crash_recorder_session_in(&base, "0.2.0", true, &[diag_dir.clone()]);
+        let report2 =
+            begin_crash_recorder_session_in(&base, "0.2.0", true, std::slice::from_ref(&diag_dir));
         assert!(report2.recovered_unclean_crash.is_none());
 
         // Clean shutdown removes sentinel, so release boot afterwards reports no crash.

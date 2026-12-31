@@ -2591,17 +2591,6 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         </Suspense>
       ) : (
         <>
-          {active && (
-            <div
-              data-testid="record-consent-reminder"
-              className="mt-1 flex shrink-0 items-center justify-between gap-2 rounded-md border border-amber-400/15 bg-amber-500/[0.06] px-2 py-0.5 text-[9.5px] text-amber-100/80"
-            >
-              <span className="truncate">
-                Local transcription active · Inform call participants where required by law
-              </span>
-            </div>
-          )}
-
           {activeSession && (
             <div
               data-testid="active-transcript-session-chip"

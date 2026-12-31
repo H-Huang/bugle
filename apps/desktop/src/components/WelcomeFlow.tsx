@@ -31,6 +31,7 @@ const DEFAULT_EMBEDDED_LLM_ID = "qwen3.5-4b-q4";
 interface WelcomeFlowProps {
   permissions: PermissionStatus | null;
   primaryNeedsApiKey: boolean;
+  localChatbotEnabled?: boolean;
   sttLanguage?: string;
   sttModelId?: string;
   sttStreamingModelId?: string | null;
@@ -107,6 +108,7 @@ function resolveStreamingWhisperId(
 export const WelcomeFlow = memo(function WelcomeFlow({
   permissions,
   primaryNeedsApiKey,
+  localChatbotEnabled,
   sttLanguage,
   sttModelId,
   sttStreamingModelId,
@@ -280,18 +282,23 @@ export const WelcomeFlow = memo(function WelcomeFlow({
       embeddedModels[0];
     const llmId = llmInfo?.id ?? configuredLlmId ?? DEFAULT_EMBEDDED_LLM_ID;
     const llmDl = downloads[llmId];
+    const localAiRequired =
+      localChatbotEnabled !== false && primaryNeedsApiKey;
     items.push({
       id: llmId,
       kind: "embeddedLlm",
       title: "Local AI",
-      subtitle: primaryNeedsApiKey
-        ? "On-device answers & Anchor Pill (no API key needed)"
-        : "Optional — cloud API key already configured",
+      subtitle:
+        localChatbotEnabled === false
+          ? "Optional — off by default for your hardware tier (frontier API key recommended)"
+          : primaryNeedsApiKey
+            ? "On-device answers & Anchor Pill (no API key needed)"
+            : "Optional — cloud API key already configured",
       sizeMb: llmInfo?.sizeMb ?? 1120,
       downloaded: Boolean(
         llmInfo?.downloaded || (llmDl?.done && !llmDl.error)
       ),
-      required: primaryNeedsApiKey,
+      required: localAiRequired,
     });
 
     return items;
@@ -300,6 +307,7 @@ export const WelcomeFlow = memo(function WelcomeFlow({
     embeddedLlmModelId,
     embeddedModels,
     isNonEnglish,
+    localChatbotEnabled,
     primaryNeedsApiKey,
     sttLanguage,
     sttModelId,

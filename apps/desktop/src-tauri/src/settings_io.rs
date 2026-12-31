@@ -27,6 +27,7 @@ pub(crate) struct BootstrapState {
     pub(crate) tool_route: ToolRouteState,
     pub(crate) always_on_voice: shared_types::AlwaysOnVoiceStatus,
     pub(crate) attention_queue: shared_types::AttentionQueueSnapshot,
+    pub(crate) hardware_tier: shared_types::HardwareTierReport,
 }
 
 pub(crate) fn build_card_context_metadata(
@@ -666,7 +667,10 @@ pub(crate) fn load_settings_from_path(path: &std::path::Path, has_openai_key: bo
             }
         }
     } else {
-        (AppSettings::default(), false)
+        let mut fresh = AppSettings::default();
+        let report = hardware_tier::cached_hardware_tier();
+        hardware_tier::apply_recommended_defaults(&mut fresh, &report);
+        (fresh, false)
     };
     let mut dirty = migrate_settings_in_place(&mut settings, has_openai_key);
     let has_account = settings.connected_user_id().is_some();

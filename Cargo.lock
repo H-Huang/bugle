@@ -618,6 +618,7 @@ dependencies = [
  "dictation-core",
  "dirs 6.0.0",
  "embedded-llm",
+ "hardware-tier",
  "hud-dev-dylib",
  "hud-devtools",
  "hud-mcp-installer",
@@ -2227,6 +2228,15 @@ dependencies = [
  "cfg-if",
  "crunchy",
  "zerocopy",
+]
+
+[[package]]
+name = "hardware-tier"
+version = "0.1.0"
+dependencies = [
+ "dirs 6.0.0",
+ "libc",
+ "shared-types",
 ]
 
 [[package]]

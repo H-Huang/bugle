@@ -27,7 +27,9 @@ pub struct CaptureTrigger {
     pub kind: String,
     /// Optional human-readable label (e.g. clicked AX button `"Save Settings"`).
     pub label: Option<String>,
-    /// When true, bypass the passive 20s OCR cooldown so transient UI (modals/toasts) is OCR'd.
+    /// When true, bypass the passive 20s OCR cooldown (used for explicit Ask captures,
+    /// app switches, and programmatic jumps). Identical-hash frames still reuse cached OCR
+    /// on non-forced background triggers so racing bursts never re-OCR the same pixels.
     pub force_ocr: bool,
 }
 
@@ -48,11 +50,14 @@ impl CaptureTrigger {
         }
     }
 
+    /// User mouse click trigger: captures a fast Tier-1 `HotUiMoment` frame immediately,
+    /// and wakes Vision OCR immediately on window-identity changes or major visual jumps
+    /// (`>= VISUAL_OCR_WAKEUP_HAMMING`) while respecting the 20s OCR cooldown on minor motion.
     pub fn click(label: Option<String>) -> Self {
         Self {
             kind: "click".to_string(),
             label,
-            force_ocr: true,
+            force_ocr: false,
         }
     }
 
@@ -64,11 +69,14 @@ impl CaptureTrigger {
         }
     }
 
+    /// Keyboard shortcut / Return trigger: captures a fast Tier-1 `HotUiMoment` frame
+    /// and wakes Vision OCR on window-identity changes or major visual jumps without
+    /// bypassing the 20s OCR cooldown on minor same-window motion.
     pub fn shortcut() -> Self {
         Self {
             kind: "shortcut".to_string(),
             label: None,
-            force_ocr: true,
+            force_ocr: false,
         }
     }
 

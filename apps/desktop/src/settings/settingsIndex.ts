@@ -284,6 +284,27 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   },
   // Models & Keys
   {
+    id: "models-hardware-tier",
+    tab: "models",
+    tabLabel: "Models & Keys",
+    title: "System & hardware tier",
+    description: "Automatic hardware detection for speech-to-text, local AI defaults, and Dashcam limits",
+    keywords: [
+      "hardware",
+      "tier",
+      "system",
+      "resources",
+      "ram",
+      "apple silicon",
+      "gpu",
+      "recommended",
+      "defaults",
+      "minimum",
+      "local llm",
+      "api key",
+    ],
+  },
+  {
     id: "models-resource-usage",
     tab: "models",
     tabLabel: "Models & Keys",

@@ -7,6 +7,34 @@ use hud_devtools::transcript_export::{
 
 
 #[test]
+fn tracing_filter_specs_default_to_quiet_terminal_and_high_signal_ring_with_env_overrides() {
+    // Default keeps pnpm dev terminal quiet at warn while LogRingLayer retains info+ history.
+    let (term, ring) = resolve_tracing_filter_specs(None, None);
+    assert_eq!(term, DEFAULT_TERMINAL_LOG_FILTER);
+    assert_eq!(ring, DEFAULT_RING_LOG_FILTER);
+    assert!(term.starts_with("warn"));
+    assert!(ring.starts_with("info"));
+    assert!(tracing_subscriber::EnvFilter::try_new(&term).is_ok());
+    assert!(tracing_subscriber::EnvFilter::try_new(&ring).is_ok());
+
+    // Whitespace-only env vars fall back to defaults.
+    let (term_ws, ring_ws) = resolve_tracing_filter_specs(Some("   "), Some(""));
+    assert_eq!(term_ws, DEFAULT_TERMINAL_LOG_FILTER);
+    assert_eq!(ring_ws, DEFAULT_RING_LOG_FILTER);
+
+    // Explicit RUST_LOG overrides both terminal and ring so debug repros capture into logs.txt too.
+    let (term_dbg, ring_dbg) =
+        resolve_tracing_filter_specs(Some("bugle_desktop_lib::dictation=debug"), None);
+    assert_eq!(term_dbg, "bugle_desktop_lib::dictation=debug");
+    assert_eq!(ring_dbg, "bugle_desktop_lib::dictation=debug");
+
+    // BUGLE_LOG_RING overrides ring independently without noisifying terminal stdout.
+    let (term_ind, ring_ind) = resolve_tracing_filter_specs(None, Some("debug"));
+    assert_eq!(term_ind, DEFAULT_TERMINAL_LOG_FILTER);
+    assert_eq!(ring_ind, "debug");
+}
+
+#[test]
 fn filters_ptt_noise_but_keeps_short_words() {
     assert!(is_ptt_noise(""));
     assert!(is_ptt_noise("."));

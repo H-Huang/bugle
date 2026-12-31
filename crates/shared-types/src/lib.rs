@@ -2869,6 +2869,117 @@ pub struct AppResourceUsage {
     pub total_rss_bytes: u64,
 }
 
+/// Automatic hardware capability tier detected from system RAM, CPU cores, GPU class, and free disk.
+/// Speech-to-Text is ALWAYS supported on every tier (scaling model footprint down on constrained hosts);
+/// heavy optional features like the built-in local LLM are gated off by default below Tier 3 so
+/// dictation stays fast and responsive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HardwareTierId {
+    /// Tier 0: `< 8 GB` RAM, or `8 GB` CPU-only / `< 4` cores, or `< 2 GB` free disk.
+    VoiceLite,
+    /// Tier 1: `8–15 GB` Apple Silicon / GPU-equipped laptop, or `12–15 GB` CPU-only.
+    VoiceCore,
+    /// Tier 2: `16–23 GB` Apple Silicon, or `16–31 GB` desktop/laptop.
+    Balanced,
+    /// Tier 3: `≥ 24 GB` Apple Silicon, or `≥ 32 GB` RAM with GPU acceleration.
+    Pro,
+}
+
+impl HardwareTierId {
+    pub fn number(self) -> u8 {
+        match self {
+            Self::VoiceLite => 0,
+            Self::VoiceCore => 1,
+            Self::Balanced => 2,
+            Self::Pro => 3,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VoiceLite => "Voice Lite",
+            Self::VoiceCore => "Voice Core",
+            Self::Balanced => "Balanced",
+            Self::Pro => "Pro",
+        }
+    }
+}
+
+/// Broad GPU / accelerator class detected on the host machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GpuAccelerationClass {
+    AppleSiliconUnified,
+    DiscreteGpu,
+    CpuOnly,
+}
+
+/// Snapshot of host system hardware probed without requiring OS permissions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareProfile {
+    pub os: String,
+    pub arch: String,
+    pub total_ram_bytes: u64,
+    pub total_ram_gb: u32,
+    pub logical_cores: u32,
+    pub physical_cores: u32,
+    pub gpu_class: GpuAccelerationClass,
+    pub apple_silicon: bool,
+    pub free_disk_bytes: u64,
+    pub free_disk_gb: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip_name: Option<String>,
+}
+
+/// Recommended feature & model configuration for a detected hardware tier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareFeatureRecommendation {
+    /// Recommended primary local STT model ID (`parakeet-tdt-0.6b-v2`, `small.en-q5_1`, or `base.en-q5_1`).
+    pub stt_model_id: String,
+    /// Human-readable STT model label.
+    pub stt_label: String,
+    /// Recommended streaming companion model (`"auto"` or `"same"` for single-model STT).
+    pub stt_streaming_model_id: String,
+    /// Whether the built-in local LLM (`bugle-llm`) should be enabled by default on fresh installs.
+    /// Off by default on Tiers 0–2 (preferring cloud frontier API keys / BYOK for Ask HUD); on by default on Tier 3.
+    pub local_llm_default_enabled: bool,
+    /// Whether the user can manually opt into a local LLM without severe OOM risk.
+    pub local_llm_opt_in_supported: bool,
+    /// Best-fit local GGUF model ID if the user enables built-in local AI.
+    pub recommended_local_llm_id: String,
+    /// Plain-English guidance shown in Settings & onboarding for AI assistant setup.
+    pub local_llm_guidance: String,
+    /// Whether periodic background screen watching + OCR is enabled by default.
+    pub watching_default_enabled: bool,
+    /// Whether periodic OS OCR is enabled by default.
+    pub ocr_default_enabled: bool,
+    /// Recommended background watcher interval in milliseconds.
+    pub watch_interval_ms: u64,
+    /// Recommended Dashcam local storage cap in MB.
+    pub dashcam_max_storage_mb: u32,
+    /// Idle eviction timeout (seconds) for inactive STT models when voice is disarmed.
+    pub stt_idle_evict_secs: u64,
+    /// Whether local Stage-2 Voice LoRA personalization is recommended on this host.
+    pub voice_lora_supported: bool,
+}
+
+/// Complete hardware classification report returned to Settings, onboarding, and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareTierReport {
+    pub tier: HardwareTierId,
+    pub tier_number: u8,
+    pub tier_label: String,
+    pub summary: String,
+    pub profile: HardwareProfile,
+    pub recommendation: HardwareFeatureRecommendation,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretKeyStatus {

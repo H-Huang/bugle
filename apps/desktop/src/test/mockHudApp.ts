@@ -239,6 +239,8 @@ export const mockApi = {
   getPipelinePerfStats: vi.fn(),
   resetPipelinePerfStats: vi.fn(),
   getAppResourceUsage: vi.fn(),
+  getHardwareTier: vi.fn(),
+  applyHardwareTierDefaults: vi.fn(),
   unloadLocalAiWorker: vi.fn(),
   installMcpClient: vi.fn(),
   uninstallMcpClient: vi.fn(),
@@ -569,6 +571,45 @@ export function resetHudAppMocks() {
     totalCpuPercent: 2.1,
     totalRssBytes: 420 * 1024 * 1024,
   });
+  mockApi.getHardwareTier.mockResolvedValue({
+    tier: "balanced",
+    tierNumber: 2,
+    tierLabel: "Balanced",
+    summary: "Tier 2 (Balanced) · 16 GB RAM · 10 cores · Apple Silicon · 120 GB free",
+    profile: {
+      os: "macos",
+      arch: "aarch64",
+      totalRamBytes: 16 * 1024 ** 3,
+      totalRamGb: 16,
+      logicalCores: 10,
+      physicalCores: 10,
+      gpuClass: "appleSiliconUnified",
+      appleSilicon: true,
+      freeDiskBytes: 120 * 1024 ** 3,
+      freeDiskGb: 120,
+      chipName: "Apple M3",
+    },
+    recommendation: {
+      sttModelId: "parakeet-tdt-0.6b-v2",
+      sttLabel: "Parakeet TDT 0.6B v2 (~616 MB)",
+      sttStreamingModelId: "auto",
+      localLlmDefaultEnabled: false,
+      localLlmOptInSupported: true,
+      recommendedLocalLlmId: "qwen3.5-2b-q4",
+      localLlmGuidance:
+        "Built-in local AI is off by default — frontier cloud models via API key give much stronger answers with 0 MB local RAM.",
+      watchingDefaultEnabled: true,
+      ocrDefaultEnabled: true,
+      watchIntervalMs: 3000,
+      dashcamMaxStorageMb: 2048,
+      sttIdleEvictSecs: 600,
+      voiceLoraSupported: true,
+    },
+    warnings: [],
+  });
+  mockApi.applyHardwareTierDefaults.mockImplementation(
+    async () => createBootstrap().settings
+  );
   mockApi.unloadLocalAiWorker.mockResolvedValue({
     mainPid: 1000,
     mainCpuPercent: 2.0,

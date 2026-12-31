@@ -2,6 +2,68 @@
 
 use crate::*;
 
+const BG_SLOW_CONTEXT_WARN_COOLDOWN_MS: u64 = 60_000;
+const BG_NON_OCR_STALL_WARN_COOLDOWN_MS: u64 = 10_000;
+const BG_NON_OCR_STALL_THRESHOLD_MS: f64 = 1_500.0;
+const BG_SEVERE_OCR_WARN_THRESHOLD_MS: f64 = 3_000.0;
+
+#[derive(Debug, Default)]
+pub(crate) struct SlowContextTickLogGate {
+    last_bg_warn_ms: Option<u64>,
+    suppressed_bg_ticks: u32,
+}
+
+impl SlowContextTickLogGate {
+    /// Returns `Some(suppressed_count)` when a slow context capture tick should emit a `WARN`
+    /// log, or `None` when it should be recorded only at `DEBUG` to avoid flooding terminal logs
+    /// and evicting high-signal events from `LogRingLayer`.
+    ///
+    /// - User-facing `force_capture` ticks warn immediately at `>= SLOW_TICK_THRESHOLD_MS` (500 ms).
+    /// - Background ticks ignore normal Apple Vision OCR latency (`< 3,000 ms` total when non-OCR
+    ///   stages are `< 1,500 ms`) and only warn on real stalls, rate-limited with a suppression count.
+    pub(crate) fn decide(
+        &mut self,
+        force_capture: bool,
+        total_ms: f64,
+        ocr_ms: f64,
+        now_ms: u64,
+    ) -> Option<u32> {
+        if !total_ms.is_finite() || total_ms < context_engine::SLOW_TICK_THRESHOLD_MS {
+            return None;
+        }
+        if force_capture {
+            return Some(0);
+        }
+        let non_ocr_ms = if ocr_ms.is_finite() {
+            (total_ms - ocr_ms).max(0.0)
+        } else {
+            total_ms
+        };
+        let is_non_ocr_stall = non_ocr_ms >= BG_NON_OCR_STALL_THRESHOLD_MS;
+        if !is_non_ocr_stall && total_ms < BG_SEVERE_OCR_WARN_THRESHOLD_MS {
+            return None;
+        }
+        let cooldown_ms = if is_non_ocr_stall {
+            BG_NON_OCR_STALL_WARN_COOLDOWN_MS
+        } else {
+            BG_SLOW_CONTEXT_WARN_COOLDOWN_MS
+        };
+        let should_emit = match self.last_bg_warn_ms {
+            None => true,
+            Some(prev) => now_ms.saturating_sub(prev) >= cooldown_ms,
+        };
+        if should_emit {
+            let suppressed = self.suppressed_bg_ticks;
+            self.suppressed_bg_ticks = 0;
+            self.last_bg_warn_ms = Some(now_ms);
+            Some(suppressed)
+        } else {
+            self.suppressed_bg_ticks = self.suppressed_bg_ticks.saturating_add(1);
+            None
+        }
+    }
+}
+
 pub(crate) fn collect_now(
     state: &AppState,
     force_capture: bool,
@@ -37,7 +99,165 @@ pub(crate) fn collect_now_with_options(
     )
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingCaptureRequest {
+    pub enable_ocr_override: Option<bool>,
+    pub max_dimension: u32,
+    pub jpeg_quality: u8,
+    pub trigger: context_engine::CaptureTrigger,
+}
+
+fn capture_trigger_priority(kind: &str) -> u8 {
+    match kind {
+        "manual" => 4,
+        "app_switch" | "auto_next" | "attention_jump" => 3,
+        "click" | "shortcut" => 2,
+        _ => 1,
+    }
+}
+
+/// Serializes live screen-capture + Vision OCR ticks with a 1-slot priority trailing coalescer.
+///
+/// Overlapping background watcher ticks and interaction bursts (`spawn_ui_moment_burst`) never
+/// race on the same stale `prev` snapshot or pile up behind `VISION_OCR_LOCK`; instead, at most
+/// one highest-priority trailing trigger (e.g. an `app_switch` arriving mid-OCR) runs immediately
+/// after the in-flight tick completes. Explicit `force_capture` Ask HUD calls clear stale trailing
+/// work and run as soon as the single active tick finishes.
+#[derive(Default)]
+pub(crate) struct CaptureSingleFlight {
+    in_flight: parking_lot::Mutex<()>,
+    pending_trailing: parking_lot::Mutex<Option<PendingCaptureRequest>>,
+}
+
+pub(crate) struct SingleFlightOutcome<T, E> {
+    pub first: std::result::Result<T, E>,
+    pub trailing: Option<std::result::Result<T, E>>,
+}
+
+impl CaptureSingleFlight {
+    pub(crate) fn run<T, E, FRun, FAllowTrailing>(
+        &self,
+        force_capture: bool,
+        req: PendingCaptureRequest,
+        mut run_one: FRun,
+        mut should_drain_trailing: FAllowTrailing,
+    ) -> Option<SingleFlightOutcome<T, E>>
+    where
+        FRun: FnMut(&PendingCaptureRequest) -> std::result::Result<T, E>,
+        FAllowTrailing: FnMut() -> bool,
+    {
+        if force_capture {
+            *self.pending_trailing.lock() = None;
+            let _guard = self.in_flight.lock();
+            return Some(SingleFlightOutcome {
+                first: run_one(&req),
+                trailing: None,
+            });
+        }
+
+        let Some(_guard) = self.in_flight.try_lock() else {
+            self.stage_trailing(req);
+            return None;
+        };
+
+        let first = run_one(&req);
+        let trailing = if should_drain_trailing() {
+            self.pending_trailing
+                .lock()
+                .take()
+                .map(|pending| run_one(&pending))
+        } else {
+            *self.pending_trailing.lock() = None;
+            None
+        };
+        Some(SingleFlightOutcome { first, trailing })
+    }
+
+    fn stage_trailing(&self, req: PendingCaptureRequest) {
+        let mut slot = self.pending_trailing.lock();
+        let incoming_prio = capture_trigger_priority(&req.trigger.kind);
+        let replace = match slot.as_ref() {
+            None => true,
+            Some(existing) => incoming_prio >= capture_trigger_priority(&existing.trigger.kind),
+        };
+        if replace {
+            *slot = Some(req);
+        }
+    }
+}
+
 pub(crate) fn collect_now_with_trigger(
+    state: &AppState,
+    force_capture: bool,
+    enable_ocr_override: Option<bool>,
+    max_dimension: u32,
+    jpeg_quality: u8,
+    trigger: &context_engine::CaptureTrigger,
+) -> Result<(ContextSnapshot, Option<CapturedFrame>, bool)> {
+    let req = PendingCaptureRequest {
+        enable_ocr_override,
+        max_dimension,
+        jpeg_quality,
+        trigger: trigger.clone(),
+    };
+    let ran = state.capture_single_flight.run(
+        force_capture,
+        req,
+        |r| {
+            collect_now_with_trigger_inner(
+                state,
+                force_capture,
+                r.enable_ocr_override,
+                r.max_dimension,
+                r.jpeg_quality,
+                &r.trigger,
+            )
+        },
+        || {
+            if state.is_dictation_priority_active() || embedded_llm::is_embedded_llm_generating() {
+                return false;
+            }
+            let s = state.settings.read();
+            (s.dashcam.enabled && !s.dashcam.paused) || s.watching_enabled
+        },
+    );
+
+    match ran {
+        None => {
+            if let Some(latest) = state.store.latest_snapshot() {
+                Ok((latest, None, false))
+            } else {
+                Err(anyhow::anyhow!(
+                    "background capture coalesced while initial capture is in flight"
+                ))
+            }
+        }
+        Some(SingleFlightOutcome {
+            first,
+            trailing: None,
+        }) => first,
+        Some(SingleFlightOutcome {
+            first,
+            trailing: Some(second),
+        }) => match (first, second) {
+            (Ok(first_val), Ok(second_val)) => {
+                // Prefer the fresher trailing capture when it observed a change, or when neither
+                // changed; preserve `first_val` if only the initial tick changed so watcher trigger
+                // rules never miss an event.
+                if second_val.2 || !first_val.2 {
+                    Ok(second_val)
+                } else {
+                    Ok(first_val)
+                }
+            }
+            (_, Ok(second_val)) => Ok(second_val),
+            (Ok(first_val), Err(_)) => Ok(first_val),
+            (Err(first_err), Err(_)) => Err(first_err),
+        },
+    }
+}
+
+fn collect_now_with_trigger_inner(
     state: &AppState,
     force_capture: bool,
     enable_ocr_override: Option<bool>,
@@ -72,19 +292,58 @@ pub(crate) fn collect_now_with_trigger(
         trigger,
     )?;
     if res.perf_tick.total_ms >= context_engine::SLOW_TICK_THRESHOLD_MS {
-        tracing::warn!(
-            force_capture,
-            outcome = %res.perf_tick.outcome,
-            app = %res.perf_tick.app_name,
-            total_ms = res.perf_tick.total_ms,
-            inspect_ms = res.perf_tick.inspect_ms,
-            exclude_windows_ms = res.perf_tick.exclude_windows_ms,
-            capture_ms = res.perf_tick.capture_ms,
-            ocr_ms = res.perf_tick.ocr_ms,
-            redact_ms = res.perf_tick.redact_ms,
-            store_ms = res.perf_tick.store_ms,
-            "Slow context capture tick"
-        );
+        static SLOW_TICK_LOG_GATE: std::sync::OnceLock<parking_lot::Mutex<SlowContextTickLogGate>> =
+            std::sync::OnceLock::new();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let warn_suppressed = SLOW_TICK_LOG_GATE
+            .get_or_init(|| parking_lot::Mutex::new(SlowContextTickLogGate::default()))
+            .lock()
+            .decide(
+                force_capture,
+                res.perf_tick.total_ms,
+                res.perf_tick.ocr_ms,
+                now_ms,
+            );
+        let total_ms = res.perf_tick.total_ms.max(0.0).round() as u64;
+        let inspect_ms = res.perf_tick.inspect_ms.max(0.0).round() as u64;
+        let exclude_windows_ms = res.perf_tick.exclude_windows_ms.max(0.0).round() as u64;
+        let capture_ms = res.perf_tick.capture_ms.max(0.0).round() as u64;
+        let ocr_ms = res.perf_tick.ocr_ms.max(0.0).round() as u64;
+        let redact_ms = res.perf_tick.redact_ms.max(0.0).round() as u64;
+        let store_ms = res.perf_tick.store_ms.max(0.0).round() as u64;
+        if let Some(suppressed) = warn_suppressed {
+            tracing::warn!(
+                force_capture,
+                outcome = %res.perf_tick.outcome,
+                app = %res.perf_tick.app_name,
+                total_ms,
+                inspect_ms,
+                exclude_windows_ms,
+                capture_ms,
+                ocr_ms,
+                redact_ms,
+                store_ms,
+                suppressed,
+                "Slow context capture tick"
+            );
+        } else {
+            tracing::debug!(
+                force_capture,
+                outcome = %res.perf_tick.outcome,
+                app = %res.perf_tick.app_name,
+                total_ms,
+                inspect_ms,
+                exclude_windows_ms,
+                capture_ms,
+                ocr_ms,
+                redact_ms,
+                store_ms,
+                "Slow context capture tick (throttled)"
+            );
+        }
     }
     if res.changed {
         crate::work_context::observe_context_snapshot(state, &res.snapshot);
@@ -2516,5 +2775,194 @@ mod local_fallback_tests {
         // Empty text -> miss so caller captures fresh
         let empty = make_snap(win_a.clone(), 2, "   ", false);
         assert!(select_reusable_fresh_snapshot(Some(&empty), Some(&win_a), now, 10).is_none());
+    }
+
+    #[test]
+    fn slow_context_tick_log_gate_throttles_background_ocr_without_hiding_force_captures_or_stalls() {
+        let mut gate = SlowContextTickLogGate::default();
+        // Fast ticks, non-finite timings, and normal steady-state background OCR ticks
+        // (< 3 s total with < 1.5 s non-OCR) never warn or increment suppression counts.
+        assert_eq!(gate.decide(false, 250.0, 200.0, 1_000), None);
+        assert_eq!(gate.decide(false, f64::NAN, 0.0, 1_100), None);
+        assert_eq!(gate.decide(true, 120.0, 0.0, 1_200), None);
+        assert_eq!(gate.decide(false, 850.0, 700.0, 2_000), None);
+        assert_eq!(gate.decide(false, 2_200.0, 1_900.0, 5_000), None);
+
+        // First severe background OCR stall (>= 3 s) emits immediately with 0 suppressed.
+        assert_eq!(gate.decide(false, 25_000.0, 24_500.0, 10_000), Some(0));
+        // Normal background OCR ticks during cooldown still do not increment suppressed.
+        assert_eq!(gate.decide(false, 900.0, 750.0, 12_000), None);
+        // Repeated severe background OCR stalls within 60 s are throttled & counted.
+        assert_eq!(gate.decide(false, 22_000.0, 21_700.0, 15_000), None);
+        assert_eq!(gate.decide(false, 18_000.0, 17_800.0, 30_000), None);
+        // User-facing force_capture always warns immediately at >= 500 ms without resetting bg throttle.
+        assert_eq!(gate.decide(true, 900.0, 0.0, 31_000), Some(0));
+        assert_eq!(gate.decide(false, 19_000.0, 18_700.0, 45_000), None);
+        // After 60 s cooldown, next severe background OCR stall surfaces with accurate suppressed count.
+        assert_eq!(gate.decide(false, 21_000.0, 20_600.0, 70_000), Some(3));
+
+        // Real non-OCR stall (>= 1.5 s outside OCR, even when total < 3 s) bypasses 60 s after 10 s.
+        assert_eq!(gate.decide(false, 2_500.0, 200.0, 75_000), None);
+        assert_eq!(gate.decide(false, 2_500.0, 200.0, 80_000), Some(1));
+    }
+
+    #[test]
+    fn capture_single_flight_coalesces_bursts_and_prioritizes_app_switch_trailing() {
+        let sf = Arc::new(CaptureSingleFlight::default());
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let executed = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+
+        let sf_t1 = sf.clone();
+        let entered_t1 = entered.clone();
+        let release_t1 = release.clone();
+        let executed_t1 = executed.clone();
+        let t1 = std::thread::spawn(move || {
+            let mut first_call = true;
+            sf_t1.run(
+                false,
+                PendingCaptureRequest {
+                    enable_ocr_override: None,
+                    max_dimension: 1440,
+                    jpeg_quality: 74,
+                    trigger: context_engine::CaptureTrigger::click(None),
+                },
+                |req| -> Result<String> {
+                    executed_t1.lock().push(req.trigger.kind.clone());
+                    if first_call {
+                        first_call = false;
+                        entered_t1.wait();
+                        release_t1.wait();
+                    }
+                    Ok(req.trigger.kind.clone())
+                },
+                || true,
+            )
+        });
+
+        // Wait until t1 holds the single-flight lock.
+        entered.wait();
+
+        // Overlapping background polls + app_switch + trailing poll must all return None
+        // immediately (non-blocking), while preserving the higher-priority `app_switch`.
+        for trig in [
+            context_engine::CaptureTrigger::poll(),
+            context_engine::CaptureTrigger::app_switch(),
+            context_engine::CaptureTrigger::poll(),
+            context_engine::CaptureTrigger::click(None),
+        ] {
+            let res = sf.run(
+                false,
+                PendingCaptureRequest {
+                    enable_ocr_override: None,
+                    max_dimension: 1440,
+                    jpeg_quality: 74,
+                    trigger: trig,
+                },
+                |_| -> Result<String> {
+                    panic!("overlapping background capture must not run concurrently");
+                },
+                || true,
+            );
+            assert!(res.is_none());
+        }
+
+        release.wait();
+        let out = t1.join().expect("t1 join").expect("t1 ran");
+        assert_eq!(out.first.unwrap(), "click");
+        assert_eq!(out.trailing.expect("trailing ran").unwrap(), "app_switch");
+        assert_eq!(*executed.lock(), vec!["click", "app_switch"]);
+    }
+
+    #[test]
+    fn capture_single_flight_force_capture_clears_stale_trailing_and_runs_next() {
+        let sf = Arc::new(CaptureSingleFlight::default());
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let executed = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+
+        let sf_t1 = sf.clone();
+        let entered_t1 = entered.clone();
+        let release_t1 = release.clone();
+        let executed_t1 = executed.clone();
+        let t1 = std::thread::spawn(move || {
+            sf_t1.run(
+                false,
+                PendingCaptureRequest {
+                    enable_ocr_override: None,
+                    max_dimension: 1440,
+                    jpeg_quality: 74,
+                    trigger: context_engine::CaptureTrigger::poll(),
+                },
+                |req| -> Result<String> {
+                    executed_t1.lock().push(req.trigger.kind.clone());
+                    entered_t1.wait();
+                    release_t1.wait();
+                    Ok(req.trigger.kind.clone())
+                },
+                || true,
+            )
+        });
+
+        entered.wait();
+
+        // Stage a trailing click while t1 is running.
+        let staged = sf.run(
+            false,
+            PendingCaptureRequest {
+                enable_ocr_override: None,
+                max_dimension: 1440,
+                jpeg_quality: 74,
+                trigger: context_engine::CaptureTrigger::click(None),
+            },
+            |_| -> Result<String> { panic!("must coalesce") },
+            || true,
+        );
+        assert!(staged.is_none());
+
+        // Foreground manual Ask HUD clears the stale trailing click and runs right after t1.
+        let sf_t2 = sf.clone();
+        let executed_t2 = executed.clone();
+        let t2 = std::thread::spawn(move || {
+            sf_t2.run(
+                true,
+                PendingCaptureRequest {
+                    enable_ocr_override: None,
+                    max_dimension: 2048,
+                    jpeg_quality: 90,
+                    trigger: context_engine::CaptureTrigger::manual(),
+                },
+                |req| -> Result<String> {
+                    executed_t2.lock().push(req.trigger.kind.clone());
+                    Ok(req.trigger.kind.clone())
+                },
+                || true,
+            )
+        });
+
+        // Give t2 a moment to clear pending_trailing and queue on `in_flight`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        release.wait();
+
+        let _ = t1.join().expect("t1");
+        let out2 = t2.join().expect("t2").expect("manual ran");
+        assert_eq!(out2.first.unwrap(), "manual");
+        assert!(out2.trailing.is_none());
+        assert_eq!(*executed.lock(), vec!["poll", "manual"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ensure_spotlight_excluded_creates_idempotent_marker() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugle-spotlight-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        crate::ensure_spotlight_excluded(&dir);
+        assert!(dir.join(".metadata_never_index").exists());
+        // Calling a second time is idempotent and does not error.
+        crate::ensure_spotlight_excluded(&dir);
+        assert!(dir.join(".metadata_never_index").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

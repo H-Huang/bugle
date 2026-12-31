@@ -97,13 +97,11 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
     expect(mockApi.setDashcamPaused).toHaveBeenLastCalledWith(false);
     await screen.findByRole("button", { name: "Pause Dashcam" });
 
-    // Open Save popover -> Save last 5 min -> banner appears with Open Clip & Reveal
-    const saveMenuBtn = screen.getByRole("button", {
-      name: "Save Dashcam clip or session",
-    });
-    await user.click(saveMenuBtn);
-    expect(screen.getByTestId("dashcam-save-popover")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Save last 5 min/i }));
+    // Left rail omits the Save button; Option+B saves last 5 min directly -> banner appears with Open Clip & Reveal
+    expect(
+      screen.queryByRole("button", { name: /Save Dashcam clip or session/i })
+    ).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { altKey: true, code: "KeyB", key: "∫" });
 
     await waitFor(() => {
       expect(mockApi.saveDashcamClip).toHaveBeenCalledWith(
@@ -123,24 +121,6 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
       "/Users/test/Documents/Computer HUD/Clips/2026-12-25_clip-1",
       true
     );
-
-    // Start explicit pinned session -> Stop & Save Session
-    await user.click(saveMenuBtn);
-    await user.click(screen.getByRole("button", { name: /Start Session/i }));
-    await waitFor(() => {
-      expect(mockApi.startDashcamSession).toHaveBeenCalledTimes(1);
-    });
-
-    await user.click(saveMenuBtn);
-    await user.click(
-      screen.getByRole("button", { name: /Stop & Save Session/i })
-    );
-    await waitFor(() => {
-      expect(mockApi.stopDashcamSession).toHaveBeenCalledTimes(1);
-    });
-    expect(
-      await screen.findByTestId("saved-dashcam-clip-banner")
-    ).toHaveTextContent(/14 snaps · 6 lines/i);
   });
 
   it("composes Transcript + Dictate simultaneously in Coding + Call scenario and persists Dashcam Settings", async () => {
@@ -328,7 +308,7 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
     });
   });
 
-  it("renders exact Rust DashcamStatus fields (activeSessionId, diskBytes) and passes folderPath on Reveal", async () => {
+  it("saves a retroactive clip via shortcut and passes folderPath on Reveal", async () => {
     const user = userEvent.setup({ delay: null });
     mockApi.getBootstrapState.mockResolvedValueOnce(
       createBootstrap({
@@ -352,18 +332,9 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
     );
 
     render(<App />);
+    await screen.findByTestId("rail-voice-type-btn");
 
-    const saveBtn = await screen.findByRole("button", {
-      name: /Save Dashcam clip or session/i,
-    });
-    await user.click(saveBtn);
-
-    const popover = await screen.findByTestId("dashcam-save-popover");
-    await screen.findByText(/Stop & Save Session/i);
-    expect(popover).toHaveTextContent(/2\.4 MB/);
-    expect(popover).not.toHaveTextContent(/NaN/);
-
-    await user.click(screen.getByRole("button", { name: /Save last 5 min/i }));
+    fireEvent.keyDown(window, { altKey: true, code: "KeyB", key: "∫" });
     const revealBtn = await screen.findByRole("button", { name: /^Reveal$/i });
     await user.click(revealBtn);
 
@@ -419,30 +390,18 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
     });
   });
 
-  it("Escape dismisses the Dashcam Save popover without closing Settings underneath", async () => {
+  it("keeps Settings open when saving a clip via Option+B while Settings is visible", async () => {
     const user = userEvent.setup({ delay: null });
     render(<App />);
 
-    // Open Settings drawer first
     const settingsBtn = await screen.findByRole("button", {
       name: /^Settings$/i,
     });
     await user.click(settingsBtn);
     await screen.findByRole("button", { name: "8h" });
-
-    // Open the Dashcam Save popover on top of Settings
-    await user.click(
-      screen.getByRole("button", { name: /Save Dashcam clip or session/i })
-    );
-    await screen.findByTestId("dashcam-save-popover");
-
-    // Pressing Escape should close only the popover and leave Settings open
-    await user.keyboard("{Escape}");
-    await waitFor(() => {
-      expect(
-        screen.queryByTestId("dashcam-save-popover")
-      ).not.toBeInTheDocument();
-    });
+    expect(
+      screen.queryByRole("button", { name: /Save Dashcam clip or session/i })
+    ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "8h" })).toBeInTheDocument();
   });
 
@@ -920,8 +879,8 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
     // Left rail tiles and PromptBar buttons show crisp inline <Keycap> hints without cluttering narrow top-bar icons
     expect(screen.getByTestId("rail-voice-type-btn")).toHaveTextContent("⌥Space");
     expect(
-      screen.getByRole("button", { name: "Save Dashcam clip or session" })
-    ).toHaveTextContent("⌥B");
+      screen.queryByRole("button", { name: "Save Dashcam clip or session" })
+    ).not.toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Speak to HUD" })
     ).toHaveTextContent("⌥Space");
@@ -939,7 +898,11 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
     });
 
     fireEvent.keyDown(window, { altKey: true, code: "KeyB", key: "∫" });
-    expect(await screen.findByTestId("dashcam-save-popover")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(mockApi.saveDashcamClip).toHaveBeenCalledWith(
+        expect.objectContaining({ lastMinutes: 5 })
+      );
+    });
   });
 
   it("keeps collapsed dictation strip aligned to exact 2-line height, hides native scrollbar, omits redundant dots, and deduplicates post-submit thumbs", async () => {
@@ -1096,6 +1059,9 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
     mockApi.setCallMode.mockClear();
 
     render(<App />);
+    await waitFor(() => {
+      expect(mockApi.getBootstrapState).toHaveBeenCalled();
+    });
     const recordBtn = await screen.findByRole("button", {
       name: /Transcript tool/i,
     });

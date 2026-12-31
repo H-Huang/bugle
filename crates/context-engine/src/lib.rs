@@ -159,6 +159,38 @@ fn should_persist_snapshot(
         || elapsed >= chrono::Duration::seconds(SAME_WINDOW_PERSIST_COOLDOWN_SECS)
 }
 
+/// Returns cached non-empty OCR text when a non-forced capture (`force_capture == false`)
+/// lands on the exact same window identity AND exact same 64-bit dHash (`hd == 0`) as either
+/// the most recent OCR execution or the latest persisted snapshot. Prevents duplicate Vision
+/// OCR passes on unchanged pixels even when `trigger.force_ocr` is true (e.g. an `app_switch`
+/// burst landing right after a watcher tick already OCR'd the same frame).
+fn cached_identical_hash_ocr(
+    prev: Option<&ContextSnapshot>,
+    last_ocr: Option<&store::CachedOcrRun>,
+    cur: &ContextSnapshot,
+    force_capture: bool,
+) -> Option<String> {
+    if force_capture {
+        return None;
+    }
+    let cur_hash = cur.image_hash?;
+    if let Some(cached) = last_ocr {
+        if cached.image_hash == Some(cur_hash) {
+            if let Some(text) = cached.ocr_text.as_deref().filter(|s| !s.trim().is_empty()) {
+                return Some(text.to_string());
+            }
+        }
+    }
+    if let Some(p) = prev {
+        if !p.redacted && is_same_window_identity(p, cur) && p.image_hash == Some(cur_hash) {
+            if let Some(text) = p.ocr_text.as_deref().filter(|s| !s.trim().is_empty()) {
+                return Some(text.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn should_reuse_prev_ocr(
     prev: Option<&ContextSnapshot>,
     cur: &ContextSnapshot,
@@ -519,7 +551,21 @@ pub fn collect_context_snapshot_with_trigger(
     let mut ocr_ran = false;
     let mut ocr_reused = false;
     let force_ocr = force_capture || trigger.force_ocr;
-    if (persist_snapshot || (changed && force_ocr))
+    let major_visual_jump = match (prev.as_ref().and_then(|p| p.image_hash), snapshot.image_hash) {
+        (Some(h1), Some(h2)) => {
+            perception::hamming_distance(h1, h2) >= VISUAL_OCR_WAKEUP_HAMMING
+        }
+        _ => false,
+    };
+    let is_interaction_ocr_wakeup =
+        matches!(trigger.kind.as_str(), "click" | "shortcut") && major_visual_jump;
+    let last_ocr = store.last_ocr_run_for(
+        &snapshot.window.app_name,
+        &snapshot.window.window_title,
+        snapshot.window.url.as_deref(),
+        snapshot.window.context_key.as_deref(),
+    );
+    if (persist_snapshot || (changed && (force_ocr || is_interaction_ocr_wakeup)))
         && enable_ocr
         && should_run_ocr(
             &snapshot.window.app_name,
@@ -527,34 +573,50 @@ pub fn collect_context_snapshot_with_trigger(
             force_ocr,
         )
     {
-        let last_ocr_ts = store.last_ocr_run_at(
-            &snapshot.window.app_name,
-            &snapshot.window.window_title,
-            snapshot.window.url.as_deref(),
-        );
-        if should_reuse_prev_ocr(prev.as_ref(), &snapshot, last_ocr_ts, force_ocr) {
-            snapshot.ocr_text = prev.as_ref().and_then(|p| p.ocr_text.clone());
+        if let Some(reused) =
+            cached_identical_hash_ocr(prev.as_ref(), last_ocr.as_ref(), &snapshot, force_capture)
+        {
+            snapshot.ocr_text = Some(reused);
+            ocr_reused = true;
+        } else if should_reuse_prev_ocr(
+            prev.as_ref(),
+            &snapshot,
+            last_ocr.as_ref().map(|r| r.timestamp),
+            force_ocr,
+        ) {
+            snapshot.ocr_text = last_ocr
+                .as_ref()
+                .and_then(|r| r.ocr_text.clone())
+                .or_else(|| prev.as_ref().and_then(|p| p.ocr_text.clone()));
             ocr_reused = true;
         } else if let Some(f) = &frame {
             let ocr_start = std::time::Instant::now();
             ocr_ran = true;
             if let Ok(ocr_opt) = ocr.extract_text(&f.bytes) {
+                let scrubbed_ocr = ocr_opt
+                    .as_deref()
+                    .map(shared_types::redact::redact_secrets_and_pii);
                 store.record_ocr_run(
                     &snapshot.window.app_name,
                     &snapshot.window.window_title,
                     snapshot.window.url.as_deref(),
+                    snapshot.window.context_key.as_deref(),
                     snapshot.timestamp,
+                    snapshot.image_hash,
+                    scrubbed_ocr.clone(),
                 );
-                if let Some(ocr_txt) = ocr_opt {
-                    snapshot.ocr_text = Some(ocr_txt);
-                }
+                snapshot.ocr_text = scrubbed_ocr;
             }
             ocr_ms = ocr_start.elapsed().as_secs_f64() * 1000.0;
         }
-    } else if changed && !persist_snapshot {
-        // Carry forward the previous OCR text for Tier-1 Hot UI Moment excerpts without burning
-        // heavy Vision OCR on rapid same-window visual motion.
-        if let Some(prev_ocr) = prev.as_ref().and_then(|p| p.ocr_text.clone()) {
+    } else if !persist_snapshot {
+        // Carry forward the latest same-window OCR text for Tier-1 Hot UI Moment excerpts
+        // (and unchanged snapshots) without burning heavy Vision OCR on rapid same-window motion.
+        let prev_same_window_ocr = prev
+            .as_ref()
+            .filter(|p| !p.redacted && is_same_window_identity(p, &snapshot))
+            .and_then(|p| p.ocr_text.clone());
+        if let Some(prev_ocr) = last_ocr.and_then(|r| r.ocr_text).or(prev_same_window_ocr) {
             snapshot.ocr_text = Some(prev_ocr);
             ocr_reused = true;
         }
@@ -1322,6 +1384,206 @@ mod tests {
         assert!(r4.changed);
         assert_eq!(store.list_snapshots(10).len(), 3);
         assert_eq!(ocr.calls.load(Ordering::SeqCst), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interaction_ocr_dedups_identical_hash_respects_cooldown_and_wakes_on_modal_or_force() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+        struct ControlledInspector {
+            context_key: std::sync::Mutex<Option<String>>,
+            ax_text: std::sync::Mutex<String>,
+        }
+        impl WindowInspector for ControlledInspector {
+            fn inspect_active_window(&self) -> Result<WindowContext> {
+                Ok(WindowContext {
+                    info: ActiveWindowInfo {
+                        app_name: "Acme IDE".into(),
+                        window_title: "Workspace".into(),
+                        context_key: self.context_key.lock().unwrap().clone(),
+                        ..Default::default()
+                    },
+                    ax_text: Some(self.ax_text.lock().unwrap().clone()),
+                })
+            }
+        }
+
+        struct ControlledCapturer {
+            hash: AtomicU64,
+        }
+        impl ScreenCapturer for ControlledCapturer {
+            fn capture_active(
+                &self,
+                _active_window: Option<&ActiveWindowInfo>,
+            ) -> Result<CapturedFrame> {
+                Ok(CapturedFrame {
+                    bytes: vec![0xCDu8; 64],
+                    mime_type: "image/jpeg".into(),
+                    width: 1440,
+                    height: 900,
+                    image_hash: self.hash.load(Ordering::SeqCst),
+                    saved_path: None,
+                    thumb_base64: None,
+                    appearance: None,
+                })
+            }
+        }
+
+        struct CountingOcr {
+            calls: AtomicUsize,
+        }
+        impl OcrEngine for CountingOcr {
+            fn extract_text(&self, _image_bytes: &[u8]) -> Result<Option<String>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(Some(format!("screen text pass {n}")))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("hud-ocr-dedup-{}", Uuid::new_v4()));
+        let store = ContextStore::open_persistent(
+            dir.join("memory.db"),
+            dir.join("frames"),
+            dir.join("latest.json"),
+        )
+        .expect("open store");
+        let inspector = ControlledInspector {
+            context_key: std::sync::Mutex::new(Some("ide:pane-1".into())),
+            ax_text: std::sync::Mutex::new("short ax".into()),
+        };
+        let capturer = ControlledCapturer {
+            hash: AtomicU64::new(0x0000_0000_0000_0000),
+        };
+        let ocr = CountingOcr {
+            calls: AtomicUsize::new(0),
+        };
+        let privacy = PrivacyConfig::default();
+        let detector = ChangeDetector::default();
+
+        // 1. Initial capture runs OCR once.
+        let r1 = collect_context_snapshot_with_trigger(
+            &inspector,
+            &capturer,
+            &ocr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            false,
+            &CaptureTrigger::poll(),
+        )
+        .expect("initial");
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.snapshot.ocr_text.as_deref(), Some("screen text pass 1"));
+
+        // 2. Identical image_hash (hd == 0) on an app_switch trigger (even with force_ocr = true
+        //    AND ax_text changed so `changed == true` & `persist_snapshot == true`!) must reuse
+        //    cached OCR via `cached_identical_hash_ocr` instead of re-running Vision on unchanged pixels.
+        *inspector.ax_text.lock().unwrap() = "slightly updated ax".into();
+        let r2 = collect_context_snapshot_with_trigger(
+            &inspector,
+            &capturer,
+            &ocr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            false,
+            &CaptureTrigger::app_switch(),
+        )
+        .expect("identical hash app_switch");
+        assert!(r2.changed);
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r2.snapshot.ocr_text.as_deref(), Some("screen text pass 1"));
+
+        // 3. Same-window click with medium visual change (hd = 10 < 16) captures HotUiMoment
+        //    but respects the 20s OCR cooldown (does not burn Vision CPU).
+        capturer.hash.store(0x0000_0000_0000_03FF, Ordering::SeqCst); // 10 bits flipped
+        let moments_before = store.hot_moment_stats().0;
+        let r3 = collect_context_snapshot_with_trigger(
+            &inspector,
+            &capturer,
+            &ocr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            false,
+            &CaptureTrigger::click(Some("Button".into())),
+        )
+        .expect("medium click");
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r3.snapshot.ocr_text.as_deref(), Some("screen text pass 1"));
+        assert!(store.hot_moment_stats().0 >= moments_before);
+
+        // 4. Same-window click opening a major modal/page jump (hd = 32 >= 16) wakes OCR immediately.
+        capturer.hash.store(0x0000_0000_FFFF_FFFF, Ordering::SeqCst); // 32 bits flipped
+        let r4 = collect_context_snapshot_with_trigger(
+            &inspector,
+            &capturer,
+            &ocr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            false,
+            &CaptureTrigger::click(Some("Open Modal".into())),
+        )
+        .expect("modal click");
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(r4.snapshot.ocr_text.as_deref(), Some("screen text pass 2"));
+
+        // 5. Follow-up shortcut/click on that exact same (non-persisted) modal hash reuses
+        //    `LastOcrRun` cache without running a duplicate Vision pass.
+        let r5 = collect_context_snapshot_with_trigger(
+            &inspector,
+            &capturer,
+            &ocr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            false,
+            &CaptureTrigger::shortcut(),
+        )
+        .expect("modal repeat");
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(r5.snapshot.ocr_text.as_deref(), Some("screen text pass 2"));
+
+        // 6. Switching pane (window identity changes) runs fresh OCR immediately.
+        *inspector.context_key.lock().unwrap() = Some("ide:pane-2".into());
+        let r6 = collect_context_snapshot_with_trigger(
+            &inspector,
+            &capturer,
+            &ocr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            false,
+            &CaptureTrigger::click(None),
+        )
+        .expect("pane switch");
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(r6.snapshot.ocr_text.as_deref(), Some("screen text pass 3"));
+
+        // 7. Negative guard: explicit user Ask HUD (`force_capture = true`) STILL runs fresh OCR
+        //    even when `image_hash` is identical.
+        let r7 = collect_context_snapshot_with_trigger(
+            &inspector,
+            &capturer,
+            &ocr,
+            &privacy,
+            &store,
+            &detector,
+            true,
+            true,
+            &CaptureTrigger::manual(),
+        )
+        .expect("manual ask");
+        assert_eq!(ocr.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(r7.snapshot.ocr_text.as_deref(), Some("screen text pass 4"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

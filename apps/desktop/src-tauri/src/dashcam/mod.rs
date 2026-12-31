@@ -104,7 +104,7 @@ pub fn spawn_dashcam_pruner(state: AppState) {
             .await;
             if let Ok((rep, pruned_sessions)) = report {
                 if pruned_sessions > 0 {
-                    tracing::info!(
+                    tracing::debug!(
                         pruned_sessions,
                         "pruned archived transcript sessions within retention cap"
                     );
@@ -113,7 +113,7 @@ pub fn spawn_dashcam_pruner(state: AppState) {
                     || rep.deleted_transcripts > 0
                     || rep.deleted_frame_files > 0
                 {
-                    tracing::info!(
+                    tracing::debug!(
                         deleted_snapshots = rep.deleted_snapshots,
                         deleted_transcripts = rep.deleted_transcripts,
                         deleted_frames = rep.deleted_frame_files,

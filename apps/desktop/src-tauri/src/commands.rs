@@ -90,6 +90,7 @@ pub(crate) async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bo
             }
             None => (None, None),
         };
+        let hardware_tier = build_hardware_tier_report_for_settings(&settings);
         BootstrapState {
             mcp_endpoint: format!("http://127.0.0.1:{}/mcp", settings.mcp_port),
             mcp_token_path: st.mcp_token_path.to_string_lossy().into_owned(),
@@ -113,6 +114,7 @@ pub(crate) async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bo
             tool_route: crate::tools::compute_tool_route_state(&st),
             always_on_voice: crate::always_on_voice::compute_always_on_voice_status(&st, None),
             attention_queue: crate::attention::current_snapshot(&st),
+            hardware_tier,
         }
     })
     .await
@@ -3737,6 +3739,36 @@ fn collect_app_resource_usage_sync(
         total_cpu_percent,
         total_rss_bytes,
     }
+}
+
+pub(crate) fn build_hardware_tier_report_for_settings(
+    settings: &AppSettings,
+) -> shared_types::HardwareTierReport {
+    let mut report = hardware_tier::cached_hardware_tier();
+    let setting_warnings = hardware_tier::evaluate_settings_warnings(settings, &report);
+    report.warnings.extend(setting_warnings);
+    report
+}
+
+#[tauri::command]
+pub(crate) async fn get_hardware_tier(
+    state: State<'_, AppState>,
+) -> Result<shared_types::HardwareTierReport, String> {
+    let settings = state.settings.read().clone();
+    tokio::task::spawn_blocking(move || build_hardware_tier_report_for_settings(&settings))
+        .await
+        .map_err(|e| format!("hardware tier worker error: {e}"))
+}
+
+#[tauri::command]
+pub(crate) async fn apply_hardware_tier_defaults(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<AppSettings, String> {
+    let report = hardware_tier::cached_hardware_tier();
+    let mut next = state.settings.read().clone();
+    hardware_tier::apply_recommended_defaults(&mut next, &report);
+    update_settings(app, state, next).await
 }
 
 #[tauri::command]

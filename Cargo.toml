@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/shared-types",
+    "crates/hardware-tier",
     "crates/hud-sdk",
     "crates/dictation-core",
     "crates/call-core",
@@ -22,6 +23,7 @@ members = [
 # (it is only linked when `--features dev-dylib` is enabled for local `pnpm dev` / `cargo t-fast`).
 default-members = [
     "crates/shared-types",
+    "crates/hardware-tier",
     "crates/hud-sdk",
     "crates/dictation-core",
     "crates/call-core",

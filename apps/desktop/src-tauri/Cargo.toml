@@ -43,6 +43,7 @@ desktop-core = { path = "../../../crates/desktop-core" }
 dictation-core = { path = "../../../crates/dictation-core" }
 dirs = { workspace = true }
 embedded-llm = { path = "../../../crates/embedded-llm" }
+hardware-tier = { path = "../../../crates/hardware-tier" }
 hud-dev-dylib = { path = "../../../crates/hud-dev-dylib", optional = true }
 hud-devtools = { path = "../../../crates/hud-devtools" }
 hud-mcp-installer = { path = "../../../crates/hud-mcp-installer" }

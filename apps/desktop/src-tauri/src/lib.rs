@@ -169,6 +169,7 @@ pub(crate) type ReturnFocusTarget = (u32, Option<String>);
 pub struct AppState {
     pub settings: Arc<RwLock<AppSettings>>,
     pub store: Arc<ContextStore>,
+    pub(crate) capture_single_flight: Arc<crate::prompt_routing::CaptureSingleFlight>,
     pub voice_dataset: Arc<VoiceDatasetStore>,
     pub user_profile: Arc<desktop_core::user_profile::UserProfileStore>,
     pub personal_lora: Arc<personal_lora::PersonalLoraManager>,
@@ -961,23 +962,71 @@ impl Drop for DictationPriorityGuard {
     }
 }
 
+const DEFAULT_TERMINAL_LOG_FILTER: &str = "warn,whisper_rs::ggml_logging_hook=error";
+const DEFAULT_RING_LOG_FILTER: &str =
+    "info,whisper_rs=warn,whisper_rs::ggml_logging_hook=error,ort=warn,hyper=warn,h2=warn,reqwest=warn,rustls=warn";
+
+/// Resolves `(terminal_filter, ring_filter)` specs for `tracing_subscriber`.
+///
+/// By default, terminal stdout (`pnpm dev`) stays quiet at `warn` while the in-RAM `LogRingLayer`
+/// (snapshotted into Dev Flight Recorder flags/crashes and live MCP `get_recent_runtime_logs`)
+/// retains high-signal `info`+ state transitions. Setting `RUST_LOG` overrides both; setting
+/// `BUGLE_LOG_RING` overrides the ring independently.
+pub(crate) fn resolve_tracing_filter_specs(
+    rust_log: Option<&str>,
+    ring_log: Option<&str>,
+) -> (String, String) {
+    let rust_log = rust_log.map(str::trim).filter(|s| !s.is_empty());
+    let ring_log = ring_log.map(str::trim).filter(|s| !s.is_empty());
+    let terminal = rust_log
+        .unwrap_or(DEFAULT_TERMINAL_LOG_FILTER)
+        .to_string();
+    let ring = ring_log
+        .or(rust_log)
+        .unwrap_or(DEFAULT_RING_LOG_FILTER)
+        .to_string();
+    (terminal, ring)
+}
+
+/// Marks a local Bugle data/cache directory with `.metadata_never_index` on macOS so Spotlight
+/// (`mds_stores`) does not wake up indexing high-churn Dashcam SQLite WAL, JPEGs, or WAV clips.
+#[cfg(target_os = "macos")]
+pub(crate) fn ensure_spotlight_excluded(dir: &std::path::Path) {
+    if std::fs::create_dir_all(dir).is_ok() {
+        let marker = dir.join(".metadata_never_index");
+        if !marker.exists() {
+            let _ = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&marker);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let reattached_debug_sandbox = settings_io::apply_debug_sandbox_home_if_active();
 
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer;
+
+    let (terminal_spec, ring_spec) = resolve_tracing_filter_specs(
+        std::env::var("RUST_LOG").ok().as_deref(),
+        std::env::var("BUGLE_LOG_RING").ok().as_deref(),
+    );
+    let terminal_filter = tracing_subscriber::EnvFilter::try_new(&terminal_spec)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_TERMINAL_LOG_FILTER));
+    let ring_filter = tracing_subscriber::EnvFilter::try_new(&ring_spec)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_RING_LOG_FILTER));
 
     let _ = tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-            // Keep terminal + Dev Flight Recorder logs clean and scannable by default:
-            // suppress per-chunk whisper.cpp / Silero VAD / ggml Metal C logs and chatty
-            // third-party crates. Opt in to verbose pass-by-pass logs with RUST_LOG.
-            "info,whisper_rs=warn,whisper_rs::ggml_logging_hook=error,ort=warn,hyper=warn,h2=warn,reqwest=warn,rustls=warn"
-                .into()
-        }))
-        .with(tracing_subscriber::fmt::layer().compact())
-        .with(LogRingLayer)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .compact()
+                .with_filter(terminal_filter),
+        )
+        .with(LogRingLayer.with_filter(ring_filter))
         .try_init();
 
     // Install synchronous Rust panic hook immediately so any panic persists a redacted crash
@@ -1059,6 +1108,16 @@ pub fn run() {
     // user's own enrolled Voice Lock profile (`__owner_me__`).
     let initial_owner_voiceprint = voiceprints.load_owner(call_embedder.backend_id());
 
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(data_root) = dirs::data_local_dir().or_else(dirs::config_dir) {
+            ensure_spotlight_excluded(&data_root.join(shared_types::brand::APP_SLUG));
+        }
+        if let Some(cache_root) = dirs::cache_dir() {
+            ensure_spotlight_excluded(&cache_root.join(shared_types::brand::APP_SLUG));
+        }
+    }
+
     let persistent_store = Arc::new(ContextStore::open_persistent_default().unwrap_or_else(|err| {
         tracing::warn!(%err, "failed to open persistent SQLite Dashcam store; falling back to in-memory");
         ContextStore::default()
@@ -1123,6 +1182,7 @@ pub fn run() {
     let app_state = AppState {
         settings: Arc::new(RwLock::new(settings)),
         store: persistent_store.clone(),
+        capture_single_flight: Arc::new(crate::prompt_routing::CaptureSingleFlight::default()),
         voice_dataset: Arc::new(VoiceDatasetStore::default()),
         user_profile: Arc::new(desktop_core::user_profile::UserProfileStore::new(
             desktop_core::my_data::hud_data_root_dir(),
@@ -1533,6 +1593,8 @@ pub fn run() {
             commands::get_pipeline_perf_stats,
             commands::reset_pipeline_perf_stats,
             commands::get_app_resource_usage,
+            commands::get_hardware_tier,
+            commands::apply_hardware_tier_defaults,
             commands::unload_local_ai_worker,
             commands::install_mcp_client,
             commands::uninstall_mcp_client,

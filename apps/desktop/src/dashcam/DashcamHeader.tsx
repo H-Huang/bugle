@@ -1,18 +1,14 @@
 import {
   memo,
-  useCallback,
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
 } from "react";
 import { BRAND } from "../lib/brand";
 import {
-  Bookmark,
   Camera,
   ChevronDown,
   ChevronUp,
-  Circle,
   Ghost,
   GripVertical,
   Headphones,
@@ -25,7 +21,6 @@ import {
   Pause,
   Play,
   Settings,
-  Square,
 } from "lucide-react";
 import {
   getAudioLevel,
@@ -108,17 +103,11 @@ export interface DashcamToolRailProps {
     modeCall: string;
     toggleVoiceMute: string;
     toggleQueue?: string;
-    saveClip: string;
   };
-  saveMenuOpen?: boolean;
-  onSaveMenuOpenChange?: (open: boolean) => void;
   onToggleDictateTool: () => void;
   onToggleAlwaysOnMute?: () => void;
   onToggleTranscriptTool: () => void;
   onToggleAttentionTool?: () => void;
-  onSaveRetroactiveClip: (lastMinutes: number) => Promise<void>;
-  onStartDashcamSession: () => Promise<void>;
-  onStopDashcamSession: () => Promise<void>;
 }
 
 function formatSessionElapsed(startedAtIso?: string | null): string {
@@ -129,14 +118,6 @@ function formatSessionElapsed(startedAtIso?: string | null): string {
   const mins = Math.floor(secs / 60);
   const rem = secs % 60;
   return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
-}
-
-function formatMb(bytes: number): string {
-  if (!bytes || bytes <= 0) return "0 MB";
-  const mb = bytes / (1024 * 1024);
-  return mb < 1
-    ? `${Math.max(1, Math.round(bytes / 1024))} KB`
-    : `${mb.toFixed(1)} MB`;
 }
 
 const PinnedSessionElapsedText = memo(function PinnedSessionElapsedText({
@@ -179,43 +160,16 @@ export const DashcamToolRail = memo(function DashcamToolRail({
   callSpeechActive,
   shortcutBadgesVisible,
   hotkeyLabels,
-  saveMenuOpen: controlledSaveMenuOpen,
-  onSaveMenuOpenChange,
   onToggleDictateTool,
   onToggleAlwaysOnMute,
   onToggleTranscriptTool,
   onToggleAttentionTool,
-  onSaveRetroactiveClip,
-  onStartDashcamSession,
-  onStopDashcamSession,
 }: DashcamToolRailProps) {
-  const [uncontrolledSaveMenuOpen, setUncontrolledSaveMenuOpen] = useState(false);
-  const saveMenuOpen = controlledSaveMenuOpen ?? uncontrolledSaveMenuOpen;
-  const onSaveMenuOpenChangeRef = useRef(onSaveMenuOpenChange);
-  onSaveMenuOpenChangeRef.current = onSaveMenuOpenChange;
-  const saveMenuOpenRef = useRef(saveMenuOpen);
-  saveMenuOpenRef.current = saveMenuOpen;
-  const setSaveMenuOpen = useCallback(
-    (next: boolean | ((prev: boolean) => boolean)) => {
-      const resolved =
-        typeof next === "function" ? next(saveMenuOpenRef.current) : next;
-      if (onSaveMenuOpenChangeRef.current) {
-        onSaveMenuOpenChangeRef.current(resolved);
-      } else {
-        setUncontrolledSaveMenuOpen(resolved);
-      }
-    },
-    []
-  );
-  const [savingClip, setSavingClip] = useState(false);
   const [callAudioHot, setCallAudioHot] = useState(false);
   const callAudioHotRef = useRef(false);
-  const saveMenuRef = useRef<HTMLDivElement | null>(null);
   const callAudioHoldTimerRef = useRef<number | null>(null);
 
   const dashcamPaused = Boolean(dashcamStatus?.paused ?? false);
-  const pinnedSessionActive = Boolean(dashcamStatus?.activeSessionId);
-  const activeSessionStartedAt = dashcamStatus?.activeSessionStartedAt;
 
   useEffect(() => {
     const onLevel = (level: number) => {
@@ -251,89 +205,6 @@ export const DashcamToolRail = memo(function DashcamToolRail({
   }, []);
 
   const conversationActive = !dashcamPaused && (callSpeechActive || callAudioHot);
-
-  const savePopoverRef = useRef<HTMLDivElement | null>(null);
-  const [savePopoverPos, setSavePopoverPos] = useState<{
-    top: number;
-    left: number;
-  } | null>(null);
-
-  useLayoutEffect(() => {
-    if (!saveMenuOpen) {
-      setSavePopoverPos(null);
-      return;
-    }
-    const updatePopoverPosition = () => {
-      const anchor = saveMenuRef.current;
-      if (!anchor) return;
-      const rect = anchor.getBoundingClientRect();
-      const popRect = savePopoverRef.current?.getBoundingClientRect();
-      const popHeight = popRect && popRect.height > 0 ? popRect.height : 244;
-      const popWidth = popRect && popRect.width > 0 ? popRect.width : 208;
-      const margin = 8;
-      const maxTop = Math.max(margin, window.innerHeight - popHeight - margin);
-      const top = Math.max(margin, Math.min(rect.top, maxTop));
-      const maxLeft = Math.max(margin, window.innerWidth - popWidth - margin);
-      const left = Math.max(margin, Math.min(rect.right + 6, maxLeft));
-      setSavePopoverPos({ top: Math.round(top), left: Math.round(left) });
-    };
-    updatePopoverPosition();
-    window.addEventListener("resize", updatePopoverPosition);
-    return () => {
-      window.removeEventListener("resize", updatePopoverPosition);
-    };
-  }, [saveMenuOpen, pinnedSessionActive, Boolean(dashcamStatus)]);
-
-  useEffect(() => {
-    if (!saveMenuOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (
-        saveMenuRef.current &&
-        !saveMenuRef.current.contains(e.target as Node)
-      ) {
-        setSaveMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setSaveMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [saveMenuOpen, setSaveMenuOpen]);
-
-  const handleClipMinutes = async (mins: number) => {
-    if (savingClip) return;
-    setSavingClip(true);
-    setSaveMenuOpen(false);
-    try {
-      await onSaveRetroactiveClip(mins);
-    } finally {
-      setSavingClip(false);
-    }
-  };
-
-  const handleSessionToggle = async () => {
-    if (savingClip) return;
-    setSavingClip(true);
-    setSaveMenuOpen(false);
-    try {
-      if (pinnedSessionActive) {
-        await onStopDashcamSession();
-      } else {
-        await onStartDashcamSession();
-      }
-    } finally {
-      setSavingClip(false);
-    }
-  };
 
   const utilityTileBase =
     "relative flex w-full flex-col items-center justify-center gap-0.5 rounded-xl border px-1 py-1.5 text-[8.5px] font-medium leading-tight shadow-md transition";
@@ -603,123 +474,6 @@ export const DashcamToolRail = memo(function DashcamToolRail({
           ) : null}
         </button>
       )}
-
-      {/* Secondary Utility: Save Clip / Pin Session */}
-      <div ref={saveMenuRef} className="relative">
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => setSaveMenuOpen((v) => !v)}
-          aria-expanded={saveMenuOpen}
-          aria-label="Save Dashcam clip or session"
-          title={`Save retroactive clip (last 5m/15m/30m) or Start/Stop a pinned session (${hotkeyLabels.saveClip})`}
-          className={`${utilityTileBase} ${
-            pinnedSessionActive
-              ? "border-rose-400/45 bg-[#201016]/[0.96] text-rose-100 shadow-rose-950/30"
-              : saveMenuOpen
-                ? "border-sky-400/45 bg-[#0e1a28]/[0.96] text-sky-100"
-                : "border-white/8 bg-[#0c0f16]/[0.85] text-slate-500 hover:border-sky-400/30 hover:text-sky-100"
-          }`}
-        >
-          {savingClip ? (
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-          ) : pinnedSessionActive ? (
-            <Square className="h-3 w-3 shrink-0 fill-rose-300 text-rose-300" />
-          ) : (
-            <Bookmark className="h-3.5 w-3.5 shrink-0" />
-          )}
-          <span className="max-w-full truncate font-mono text-[8px]">
-            {pinnedSessionActive ? (
-              <PinnedSessionElapsedText startedAt={activeSessionStartedAt} />
-            ) : (
-              "Save"
-            )}
-          </span>
-          {shortcutBadgesVisible && (
-            <Keycap
-              label={hotkeyLabels.saveClip}
-              size="xs"
-              tone="sky"
-              className="mt-0.5"
-            />
-          )}
-        </button>
-
-        {saveMenuOpen && (
-          <div
-            ref={savePopoverRef}
-            data-testid="dashcam-save-popover"
-            style={
-              savePopoverPos
-                ? { top: savePopoverPos.top, left: savePopoverPos.left }
-                : undefined
-            }
-            className={`${
-              savePopoverPos ? "fixed" : "absolute left-full top-0 ml-1.5"
-            } hud-scroll z-50 max-h-[calc(100vh-16px)] w-52 overflow-y-auto rounded-xl border border-white/15 bg-[#121722] p-1.5 text-[11px] shadow-2xl`}
-          >
-            <div className="px-2 py-1 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
-              Retroactive Dashcam Save
-            </div>
-            {[5, 15, 30].map((mins) => (
-              <button
-                key={mins}
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => void handleClipMinutes(mins)}
-                className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-slate-200 transition hover:bg-sky-500/20 hover:text-white"
-              >
-                <span>Save last {mins} min</span>
-                <span className="font-mono text-[9.5px] text-slate-400">
-                  {mins}m
-                </span>
-              </button>
-            ))}
-
-            <div className="my-1 border-t border-white/10" />
-
-            <div className="px-2 py-1 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
-              Explicit Session
-            </div>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => void handleSessionToggle()}
-              className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left font-medium transition ${
-                pinnedSessionActive
-                  ? "bg-rose-500/20 text-rose-100 hover:bg-rose-500/30"
-                  : "text-emerald-200 hover:bg-emerald-500/20 hover:text-emerald-50"
-              }`}
-            >
-              <span className="inline-flex items-center gap-1.5">
-                {pinnedSessionActive ? (
-                  <Square className="h-3 w-3 fill-current" />
-                ) : (
-                  <Circle className="h-3 w-3 fill-emerald-400 text-emerald-400" />
-                )}
-                <span>
-                  {pinnedSessionActive
-                    ? "Stop & Save Session"
-                    : "Start Session"}
-                </span>
-              </span>
-              {pinnedSessionActive && (
-                <span className="font-mono text-[10px]">
-                  <PinnedSessionElapsedText startedAt={activeSessionStartedAt} />
-                </span>
-              )}
-            </button>
-
-            {dashcamStatus && (
-              <div className="mt-1.5 border-t border-white/10 px-2 pt-1.5 text-[9.5px] text-slate-400">
-                Ring: {dashcamStatus.snapshotCount} snaps ·{" "}
-                {dashcamStatus.transcriptCount} lines ·{" "}
-                {formatMb(dashcamStatus.diskBytes)}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
     </div>
   );
 });

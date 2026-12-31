@@ -226,14 +226,10 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
           modeInput: "⌥1",
           modeCall: "⌥3",
           toggleVoiceMute: "⌥⇧M",
-          saveClip: "⌥⇧S",
         }}
         onToggleDictateTool={vi.fn()}
         onToggleTranscriptTool={vi.fn()}
         onToggleAttentionTool={onToggleAttentionTool}
-        onSaveRetroactiveClip={vi.fn().mockResolvedValue(undefined)}
-        onStartDashcamSession={vi.fn().mockResolvedValue(undefined)}
-        onStopDashcamSession={vi.fn().mockResolvedValue(undefined)}
       />
     );
 
@@ -262,14 +258,10 @@ describe("DashcamToolRail Queue tab & AttentionQueueDrawer", () => {
           modeInput: "⌥1",
           modeCall: "⌥3",
           toggleVoiceMute: "⌥⇧M",
-          saveClip: "⌥⇧S",
         }}
         onToggleDictateTool={vi.fn()}
         onToggleTranscriptTool={vi.fn()}
         onToggleAttentionTool={onToggleAttentionTool}
-        onSaveRetroactiveClip={vi.fn().mockResolvedValue(undefined)}
-        onStartDashcamSession={vi.fn().mockResolvedValue(undefined)}
-        onStopDashcamSession={vi.fn().mockResolvedValue(undefined)}
       />
     );
 

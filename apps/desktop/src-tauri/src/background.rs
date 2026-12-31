@@ -329,10 +329,15 @@ pub(crate) fn spawn_idle_model_evictor(state: AppState) {
                 || state.anchor_pill_dictation.lock().is_some()
                 || state.prompt_bar_dictation.lock().is_some()
                 || state.ask_keyword_listener.lock().is_some();
+            let tier_evict = std::time::Duration::from_secs(
+                hardware_tier::cached_hardware_tier()
+                    .recommendation
+                    .stt_idle_evict_secs,
+            );
             let whisper_evict_after = if keep_fast_streaming {
-                ARMED_WHISPER_EVICT_AFTER
+                tier_evict.max(ARMED_WHISPER_EVICT_AFTER)
             } else {
-                IDLE_EVICT_AFTER
+                tier_evict.min(IDLE_EVICT_AFTER)
             };
 
             let _ = tokio::task::spawn_blocking(move || {

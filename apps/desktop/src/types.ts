@@ -831,6 +831,53 @@ export interface AppResourceUsage {
   totalRssBytes: number;
 }
 
+export type HardwareTierId = "voiceLite" | "voiceCore" | "balanced" | "pro";
+
+export type GpuAccelerationClass =
+  | "appleSiliconUnified"
+  | "discreteGpu"
+  | "cpuOnly";
+
+export interface HardwareProfile {
+  os: string;
+  arch: string;
+  totalRamBytes: number;
+  totalRamGb: number;
+  logicalCores: number;
+  physicalCores: number;
+  gpuClass: GpuAccelerationClass;
+  appleSilicon: boolean;
+  freeDiskBytes: number;
+  freeDiskGb: number;
+  chipName?: string | null;
+}
+
+export interface HardwareFeatureRecommendation {
+  sttModelId: string;
+  sttLabel: string;
+  sttStreamingModelId: string;
+  localLlmDefaultEnabled: boolean;
+  localLlmOptInSupported: boolean;
+  recommendedLocalLlmId: string;
+  localLlmGuidance: string;
+  watchingDefaultEnabled: boolean;
+  ocrDefaultEnabled: boolean;
+  watchIntervalMs: number;
+  dashcamMaxStorageMb: number;
+  sttIdleEvictSecs: number;
+  voiceLoraSupported: boolean;
+}
+
+export interface HardwareTierReport {
+  tier: HardwareTierId;
+  tierNumber: number;
+  tierLabel: string;
+  summary: string;
+  profile: HardwareProfile;
+  recommendation: HardwareFeatureRecommendation;
+  warnings: string[];
+}
+
 export type UpdateChannel = "stable" | "beta" | "nightly";
 
 export interface UpdaterSettings {
@@ -1091,6 +1138,7 @@ export interface BootstrapState {
   toolRoute?: ToolRouteState | null;
   alwaysOnVoice?: AlwaysOnVoiceStatus | null;
   attentionQueue?: AttentionQueueSnapshot | null;
+  hardwareTier?: HardwareTierReport | null;
 }
 
 export interface SaveTranscriptSectionInput {

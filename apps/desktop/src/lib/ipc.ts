@@ -34,6 +34,7 @@ import type {
   AnchorPillVoiceEvent,
   AppReleaseInfo,
   AppResourceUsage,
+  HardwareTierReport,
   AppSettings,
   AttentionItem,
   AttentionQueueSnapshot,
@@ -743,6 +744,9 @@ export const api = {
   resetPipelinePerfStats: () => invoke<void>("reset_pipeline_perf_stats"),
   getAppResourceUsage: () =>
     invoke<AppResourceUsage>("get_app_resource_usage"),
+  getHardwareTier: () => invoke<HardwareTierReport>("get_hardware_tier"),
+  applyHardwareTierDefaults: () =>
+    invoke<AppSettings>("apply_hardware_tier_defaults"),
   unloadLocalAiWorker: () =>
     invoke<AppResourceUsage>("unload_local_ai_worker"),
   installMcpClient: (clientId: string, includeRule = false) =>
