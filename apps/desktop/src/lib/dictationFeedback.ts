@@ -2,6 +2,7 @@ export const POSITIVE_FEEDBACK_TAG = "good" as const;
 
 export type DictationFeedbackTag =
   | "too_fast"
+  | "didnt_submit"
   | "wrong_words"
   | "didnt_hear";
 
@@ -17,6 +18,12 @@ export const DICTATION_FEEDBACK_OPTIONS: readonly DictationFeedbackOption[] = [
     id: "too_fast",
     label: "Sent too early",
     hint: "Auto-submitted before I finished speaking",
+    postSubmitQuick: true,
+  },
+  {
+    id: "didnt_submit",
+    label: "Didn't send",
+    hint: "Auto-submit didn't fire or failed to send the message",
     postSubmitQuick: true,
   },
   {
@@ -40,7 +47,7 @@ const LABEL_BY_ID: Record<string, string> = {
   [POSITIVE_FEEDBACK_TAG]: "Good",
   slow_submit: "Slow submit",
   too_slow: "Slow submit",
-  didnt_submit: "Didn't submit",
+  didnt_send: "Didn't send",
   slow_typing: "Slow typing",
   ...Object.fromEntries(
     DICTATION_FEEDBACK_OPTIONS.map((opt) => [opt.id, opt.label])

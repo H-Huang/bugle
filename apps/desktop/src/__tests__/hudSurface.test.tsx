@@ -384,7 +384,7 @@ describe("getFollowupQuestions & AmbientSuggestionStrip", () => {
       })
     ).toEqual({
       hasBody: true,
-      width: 430,
+      width: 460,
       height: 72,
     });
 

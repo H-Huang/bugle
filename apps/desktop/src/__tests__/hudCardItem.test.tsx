@@ -749,16 +749,18 @@ describe("HudCardItem Ask HUD visibility", () => {
       screen.getByRole("button", { name: "Thumbs up dictation" })
     ).toHaveAttribute("aria-pressed", "true");
 
-    // Clicking Thumbs Down opens the composer with 3 focused chips and forwards selected tags + note.
+    // Clicking Thumbs Down opens the composer with 4 focused chips and forwards selected tags + note.
     onFlagDrop.mockClear();
     fireEvent.click(downBtn);
 
     const chips = await screen.findByTestId("dictation-feedback-chips");
     expect(chips).toHaveTextContent("Sent too early");
+    expect(chips).toHaveTextContent("Didn't send");
     expect(chips).toHaveTextContent("Wrong words");
     expect(chips).toHaveTextContent("Didn't hear me");
     expect(chips).not.toHaveTextContent("Slow submit");
 
+    fireEvent.click(screen.getByRole("button", { name: "Didn't send" }));
     fireEvent.click(screen.getByRole("button", { name: "Didn't hear me" }));
     fireEvent.click(screen.getByRole("button", { name: "Wrong words" }));
     fireEvent.change(screen.getByLabelText("Describe what went wrong"), {
@@ -771,7 +773,7 @@ describe("HudCardItem Ask HUD visibility", () => {
         cardId: "dict-submitted-1",
         expectedNote: "missed start of sentence",
         correctedText: null,
-        feedbackTags: ["didnt_hear", "wrong_words"],
+        feedbackTags: ["didnt_submit", "didnt_hear", "wrong_words"],
       })
     );
 
@@ -783,7 +785,7 @@ describe("HudCardItem Ask HUD visibility", () => {
           metadata: {
             ...submittedCard.metadata,
             dictationFlaggedPath: "/tmp/drop-1.json",
-            dictationFlaggedTags: ["didnt_hear", "wrong_words"],
+            dictationFlaggedTags: ["didnt_submit", "didnt_hear", "wrong_words"],
             dictationFeedbackSentiment: "down",
             dictationFlaggedAudioSecs: 3.2,
           },
@@ -795,7 +797,7 @@ describe("HudCardItem Ask HUD visibility", () => {
       />
     );
     expect(
-      screen.getByText(/Reported · Didn't hear me, Wrong words · 3\.2s/)
+      screen.getByText(/Reported · Didn't send, Didn't hear me, Wrong words · 3\.2s/)
     ).toBeInTheDocument();
   });
 

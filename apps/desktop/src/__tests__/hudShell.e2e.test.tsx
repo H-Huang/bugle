@@ -1026,6 +1026,12 @@ describe("HUD Shell & Dashcam End-to-End UI Workflows", () => {
       screen.queryByRole("button", { name: "Thumbs down or edit dictation" })
     ).not.toBeInTheDocument();
 
+    // Expanding Thumbs down exposes the quick feedback chips including "Didn't send"
+    await user.click(screen.getByRole("button", { name: "Thumbs down submission" }));
+    expect(
+      screen.getByRole("button", { name: "Didn't send" })
+    ).toBeInTheDocument();
+
     // Dismissing the post-submit strip restores the single thumbs pair on the lingering dictation strip
     await user.click(screen.getByRole("button", { name: "Dismiss feedback" }));
     expect(

@@ -231,7 +231,7 @@ export function computeCompactHudMetrics(
     width = Math.max(width, 340);
   }
   if (input.showSubmitFeedbackStrip) {
-    width = Math.max(width, input.submitFeedbackExpanded ? 430 : 360);
+    width = Math.max(width, input.submitFeedbackExpanded ? 460 : 360);
   }
   if (showAutoNextToast) {
     width = Math.max(width, 380);

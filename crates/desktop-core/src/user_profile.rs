@@ -916,17 +916,10 @@ pub fn compute_adaptive_profile(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if note.contains("[too_fast]") || note.contains("too fast") || note.contains("cut off")
-                {
+                if is_too_fast_flag_note(&note) {
                     too_fast_flags += 1;
                 }
-                if note.contains("didnt send")
-                    || note.contains("didn't send")
-                    || note.contains("did not auto send")
-                    || note.contains("didn't auto send")
-                    || note.contains("smart turn")
-                    || note.contains("[slow_submit]")
-                {
+                if is_missed_submit_flag_note(&note) {
                     missed_submit_flags += 1;
                 }
             }
@@ -1071,6 +1064,36 @@ pub fn compute_adaptive_profile(
         cadence,
         overrides,
     }
+}
+
+/// Returns `true` when `note_lower` starts with a `[tag1, tag2]` prefix produced by
+/// `format_feedback_note` containing `expected`.
+fn flag_note_has_tag(note_lower: &str, expected: &str) -> bool {
+    let Some(rest) = note_lower.trim_start().strip_prefix('[') else {
+        return false;
+    };
+    let Some(end) = rest.find(']') else {
+        return false;
+    };
+    rest[..end].split(',').any(|tag| tag.trim() == expected)
+}
+
+fn is_too_fast_flag_note(note_lower: &str) -> bool {
+    flag_note_has_tag(note_lower, "too_fast")
+        || note_lower.contains("too fast")
+        || note_lower.contains("cut off")
+}
+
+fn is_missed_submit_flag_note(note_lower: &str) -> bool {
+    flag_note_has_tag(note_lower, "didnt_submit")
+        || flag_note_has_tag(note_lower, "didnt_send")
+        || flag_note_has_tag(note_lower, "slow_submit")
+        || note_lower.contains("didnt send")
+        || note_lower.contains("didn't send")
+        || note_lower.contains("did not send")
+        || note_lower.contains("did not auto send")
+        || note_lower.contains("didn't auto send")
+        || note_lower.contains("smart turn")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1652,5 +1675,19 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flag_note_tag_classification_handles_single_and_multi_tag_notes() {
+        assert!(is_too_fast_flag_note("[too_fast]"));
+        assert!(is_too_fast_flag_note("[too_fast, wrong_words] cut off mid-sentence"));
+        assert!(!is_too_fast_flag_note("[didnt_submit, wrong_words]"));
+
+        assert!(is_missed_submit_flag_note("[didnt_submit]"));
+        assert!(is_missed_submit_flag_note("[didnt_submit, wrong_words]"));
+        assert!(is_missed_submit_flag_note("[didnt_send]"));
+        assert!(is_missed_submit_flag_note("[slow_submit, didnt_hear]"));
+        assert!(is_missed_submit_flag_note("it did not send in the terminal"));
+        assert!(!is_missed_submit_flag_note("[wrong_words] typo in command"));
     }
 }
