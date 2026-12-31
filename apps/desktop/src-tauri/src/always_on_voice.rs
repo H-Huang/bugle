@@ -42,9 +42,19 @@ const STANDBY_WAKE_MIN_SAMPLES: usize = 4_800;
 /// wake-word probe when no editable text input is focused.
 const WAKE_WORD_PROBE_MIN_SAMPLES: usize = 8_000;
 
-/// Sample threshold (~1.3 s) for a single follow-up wake-word probe (e.g. `"Hey Bugle"` or soft
-/// leading pause) before silently ignoring the rest of a non-wake-word speech epoch.
-const WAKE_WORD_PROBE_FINAL_SAMPLES: usize = 20_800;
+/// Sample threshold (~1.55 s including 0.75 s pre-roll) for a single follow-up wake-word probe
+/// (e.g. `"Hey Bugle"` or soft leading pause) before silently ignoring the rest of a
+/// non-wake-word speech epoch.
+const WAKE_WORD_PROBE_FINAL_SAMPLES: usize = 24_800;
+
+/// Minimum fresh 16 kHz audio samples (~200 ms) to wait before re-probing a standby speech epoch
+/// whose earlier opening failed the Always-On wake gate (e.g. mouse click, inhale, or soft opening
+/// syllable before sustained speech arrived in the same VAD epoch).
+const WAKE_GATE_RETRY_DELTA_SAMPLES: usize = 3_200;
+
+/// Minimum buffered 16 kHz samples (~1.25 s including 0.75 s pre-roll = ~0.5 s post-onset) before
+/// logging a once-per-epoch info line when the standby wake gate rejects non-speech noise.
+const WAKE_GATE_REJECT_LOG_MIN_SAMPLES: usize = 20_000;
 
 /// Maximum opening window (~2.5 s) inspected by a standby wake-word Whisper probe.
 const WAKE_WORD_PROBE_MAX_SAMPLES: usize = 40_000;
@@ -1241,6 +1251,59 @@ pub(crate) fn should_skip_checked_wake_epoch(
     epoch == last_checked_epoch && current_sig == last_checked_sig
 }
 
+/// Returns `true` when a standby epoch that recently failed the wake gate (RMS / Silero
+/// continuity) should wait for `WAKE_GATE_RETRY_DELTA_SAMPLES` (~200 ms) of fresh audio before
+/// re-evaluating, rather than permanently blacklisting the epoch (which would swallow real speech
+/// that starts within `< 440 ms` of a mouse click, inhale, or soft opening syllable).
+pub(crate) fn should_skip_wake_gate_retry(
+    epoch: u64,
+    active_samples: usize,
+    current_sig: WakeCheckSignature,
+    last_reject_epoch: u64,
+    last_reject_samples: usize,
+    last_reject_sig: WakeCheckSignature,
+) -> bool {
+    epoch == last_reject_epoch
+        && current_sig == last_reject_sig
+        && active_samples < last_reject_samples.saturating_add(WAKE_GATE_RETRY_DELTA_SAMPLES)
+}
+
+const PAUSED_SKIP_LOG_COOLDOWN_MS: u64 = 30_000;
+
+/// Rate-limits repeated `"always-on skipped standby speech epoch while paused"` `INFO` logs when
+/// the same `(reason, app)` guard stays active (e.g. during a 30-minute meeting or AFK stretch).
+/// Always logs immediately on the first occurrence or whenever `(reason, app)` changes, and
+/// surfaces a `suppressed` count on periodic summaries so `LogRingLayer` keeps full signal.
+#[derive(Debug, Default)]
+pub(crate) struct PausedSkipLogGate {
+    last_reason: String,
+    last_app: String,
+    last_logged_ms: Option<u64>,
+    suppressed: u32,
+}
+
+impl PausedSkipLogGate {
+    pub(crate) fn decide(&mut self, reason: &str, app: &str, now_ms: u64) -> Option<u32> {
+        let same_key = self.last_reason == reason && self.last_app == app;
+        let elapsed_ok = self
+            .last_logged_ms
+            .is_none_or(|prev| now_ms.saturating_sub(prev) >= PAUSED_SKIP_LOG_COOLDOWN_MS);
+        if !same_key || elapsed_ok {
+            let suppressed = if same_key { self.suppressed } else { 0 };
+            self.last_reason.clear();
+            self.last_reason.push_str(reason);
+            self.last_app.clear();
+            self.last_app.push_str(app);
+            self.last_logged_ms = Some(now_ms);
+            self.suppressed = 0;
+            Some(suppressed)
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
+
 /// Background standby watcher:
 /// - Tracks status transitions cleanly for the HUD pill (no polling spam).
 /// - On Silero-verified speech onset while focused on an eligible editable text input,
@@ -1252,6 +1315,11 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
         let mut last_status_computed_at: Option<std::time::Instant> = None;
         let mut last_checked_epoch: u64 = 0;
         let mut last_checked_window_sig = WakeCheckSignature::default();
+        let mut last_gate_reject_epoch: u64 = 0;
+        let mut last_gate_reject_samples: usize = 0;
+        let mut last_gate_reject_sig = WakeCheckSignature::default();
+        let mut last_gate_reject_logged_epoch: u64 = 0;
+        let mut paused_skip_log_gate = PausedSkipLogGate::default();
         let mut last_wake_probe_epoch: u64 = 0;
         let mut consecutive_wake_vp_rejects: u8 = 0;
         let mut last_wake_vp_reject_at: Option<std::time::Instant> = None;
@@ -1333,6 +1401,13 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 last_checked_epoch,
                 cached_sig,
                 last_checked_window_sig,
+            ) || should_skip_wake_gate_retry(
+                epoch,
+                active_samples,
+                cached_sig,
+                last_gate_reject_epoch,
+                last_gate_reject_samples,
+                last_gate_reject_sig,
             ) {
                 continue;
             }
@@ -1367,13 +1442,29 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 // Log once per blacklisted epoch when speech was skipped due to a pause guard
                 // (AFK, room cooldown, active meeting, Privacy Guard) so missed wakes are visible.
                 if live_status.reason.starts_with("Paused") {
-                    tracing::info!(
-                        epoch,
-                        app = %live_win.app_name,
-                        reason = %live_status.reason,
-                        active_samples,
-                        "always-on skipped standby speech epoch while paused"
-                    );
+                    let now_ms = state.app_boot_instant.elapsed().as_millis() as u64;
+                    if let Some(suppressed) = paused_skip_log_gate.decide(
+                        &live_status.reason,
+                        &live_win.app_name,
+                        now_ms,
+                    ) {
+                        tracing::info!(
+                            epoch,
+                            app = %live_win.app_name,
+                            reason = %live_status.reason,
+                            active_samples,
+                            suppressed,
+                            "always-on skipped standby speech epoch while paused"
+                        );
+                    } else {
+                        tracing::debug!(
+                            epoch,
+                            app = %live_win.app_name,
+                            reason = %live_status.reason,
+                            active_samples,
+                            "always-on skipped standby speech epoch while paused (throttled)"
+                        );
+                    }
                 }
                 last_checked_epoch = epoch;
                 last_checked_window_sig = live_sig;
@@ -1490,9 +1581,17 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                 learned_speech_rms,
             ) = gate_res;
             if let Err(reject_reason) = gate_outcome {
-                // Only defer until more samples arrive if it's a very short transient; once we've
-                // inspected >0.8s of non-speech in this epoch, log once and ignore the epoch.
-                if active_samples >= 12_800 {
+                // Do NOT permanently blacklist `epoch` on a wake-gate rejection: a mouse click,
+                // inhale, keypress, or soft opening syllable followed within < 440 ms by real
+                // speech shares the same VAD epoch. Pace retries by ~200 ms of fresh audio (~1 ms
+                // CPU Silero, 0% GPU) and log at most once per epoch once sustained non-speech
+                // accumulates.
+                last_gate_reject_epoch = epoch;
+                last_gate_reject_samples = active_samples;
+                last_gate_reject_sig = live_sig;
+                if active_samples >= WAKE_GATE_REJECT_LOG_MIN_SAMPLES
+                    && last_gate_reject_logged_epoch != epoch
+                {
                     tracing::info!(
                         epoch,
                         reason = reject_reason.as_str(),
@@ -1502,10 +1601,9 @@ pub fn spawn_always_on_voice_watcher(state: AppState) {
                         learned_speech_rms = ?learned_speech_rms,
                         strict_bleed_guard,
                         app = %live_win.app_name,
-                        "always-on wake gate rejected standby speech epoch"
+                        "always-on wake gate rejected standby speech epoch (will retry on fresh audio)"
                     );
-                    last_checked_epoch = epoch;
-                    last_checked_window_sig = live_sig;
+                    last_gate_reject_logged_epoch = epoch;
                 }
                 continue;
             }
@@ -2086,6 +2184,71 @@ mod tests {
         assert!(!should_skip_checked_wake_epoch(42, 42, armed_sig, paused_sig));
         // Advancing to a new speech epoch always re-evaluates even with identical focus.
         assert!(!should_skip_checked_wake_epoch(43, 42, armed_sig, armed_sig));
+    }
+
+    #[test]
+    fn wake_gate_retry_paces_same_epoch_without_blacklisting_following_speech() {
+        let armed_sig = WakeCheckSignature {
+            pid: Some(1234),
+            editable: Some(true),
+            prompt_bar_focused: false,
+            armed: true,
+        };
+        let other_sig = WakeCheckSignature {
+            pid: Some(5678),
+            ..armed_sig
+        };
+        // Reject at 14_000 samples (e.g. click/inhale/soft onset right after preroll).
+        // Within < WAKE_GATE_RETRY_DELTA_SAMPLES (3_200 = 200 ms), skip polling spam.
+        assert!(should_skip_wake_gate_retry(
+            7, 14_000, armed_sig, 7, 14_000, armed_sig
+        ));
+        assert!(should_skip_wake_gate_retry(
+            7, 15_500, armed_sig, 7, 14_000, armed_sig
+        ));
+        assert!(should_skip_wake_gate_retry(
+            7, 17_199, armed_sig, 7, 14_000, armed_sig
+        ));
+        // Once >= 200 ms of fresh audio arrives in the SAME epoch, MUST re-evaluate so real
+        // speech following a click/inhale or soft opening syllable wakes instead of being dropped.
+        assert!(!should_skip_wake_gate_retry(
+            7, 17_200, armed_sig, 7, 14_000, armed_sig
+        ));
+        assert!(!should_skip_wake_gate_retry(
+            7, 24_000, armed_sig, 7, 14_000, armed_sig
+        ));
+        // Changing focus/armed signature or advancing to a new epoch always retries immediately.
+        assert!(!should_skip_wake_gate_retry(
+            7, 14_500, other_sig, 7, 14_000, armed_sig
+        ));
+        assert!(!should_skip_wake_gate_retry(
+            8, 14_500, armed_sig, 7, 14_000, armed_sig
+        ));
+    }
+
+    #[test]
+    fn paused_skip_log_gate_throttles_same_guard_and_surfaces_transitions_immediately() {
+        let mut gate = PausedSkipLogGate::default();
+        // First occurrence logs immediately with 0 suppressed.
+        assert_eq!(gate.decide("Paused · Active meeting", "Zoom", 1_000), Some(0));
+        // Repeated epochs under the exact same guard within 30 s are suppressed & counted.
+        assert_eq!(gate.decide("Paused · Active meeting", "Zoom", 5_000), None);
+        assert_eq!(gate.decide("Paused · Active meeting", "Zoom", 20_000), None);
+        // Once 30 s elapses, emits periodic summary with suppressed=2.
+        assert_eq!(
+            gate.decide("Paused · Active meeting", "Zoom", 31_000),
+            Some(2)
+        );
+        // Switching pause reason or focused app surfaces immediately with suppressed=0.
+        assert_eq!(gate.decide("Paused · Active meeting", "Zoom", 35_000), None);
+        assert_eq!(
+            gate.decide("Paused · Privacy Guard", "Zoom", 36_000),
+            Some(0)
+        );
+        assert_eq!(
+            gate.decide("Paused · Privacy Guard", "Notes", 37_000),
+            Some(0)
+        );
     }
 
     #[test]

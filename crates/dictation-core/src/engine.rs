@@ -30,6 +30,11 @@ pub const MAX_ROLLOVER_CARRYOVER_SAMPLES: usize = 16_000 * 10; // cap carry-over
 pub const MIN_LIVE_WINDOW_SAMPLES: usize = 4_000; // 250ms minimum speech window
 pub const MAX_LIVE_BACKSPACES: usize = 20;
 pub const MAX_LIVE_SINGLE_WORD_BACKSPACES: usize = 40;
+/// Minimum live backspace span that counts as a deep interior rewrite (past the active trailing
+/// word) and arms `live_rewrite_lock_chars` over the rewritten word so an oscillating ASR pair
+/// (e.g. `"LM"` <-> `"LLM"`, `"kinda"` <-> `"kind of"`, `"APIG"` <-> `"APIQ"`) can be repaired
+/// at most once during live streaming rather than thrashing back and forth on every pass.
+pub const LIVE_REWRITE_LOCK_MIN_BACKSPACES: usize = 8;
 pub const MAX_FINAL_BACKSPACES: usize = 40;
 pub const MAX_FINAL_SINGLE_WORD_BACKSPACES: usize = 48;
 /// Upper bound for primary-model (`pause_polish` / final stop) in-clause repair when streaming
@@ -828,6 +833,46 @@ pub fn apply_tail_edit(already_typed: &str, backspaces: usize, insert: &str) -> 
     out
 }
 
+/// Maps common cardinal/ordinal number spellings (`"two"` <-> `"2"`, `"first"` <-> `"1st"`) to
+/// a canonical token so `stabilize_prefix_words` prevents live streaming from thrashing backspaces
+/// solely when ASR alternates between spelled-out and digit representations of the same number.
+fn canonical_number_token(norm: &str) -> Option<&'static str> {
+    match norm {
+        "0" | "zero" => Some("0"),
+        "1" | "one" => Some("1"),
+        "2" | "two" => Some("2"),
+        "3" | "three" => Some("3"),
+        "4" | "four" => Some("4"),
+        "5" | "five" => Some("5"),
+        "6" | "six" => Some("6"),
+        "7" | "seven" => Some("7"),
+        "8" | "eight" => Some("8"),
+        "9" | "nine" => Some("9"),
+        "10" | "ten" => Some("10"),
+        "11" | "eleven" => Some("11"),
+        "12" | "twelve" => Some("12"),
+        "13" | "thirteen" => Some("13"),
+        "14" | "fourteen" => Some("14"),
+        "15" | "fifteen" => Some("15"),
+        "16" | "sixteen" => Some("16"),
+        "17" | "seventeen" => Some("17"),
+        "18" | "eighteen" => Some("18"),
+        "19" | "nineteen" => Some("19"),
+        "20" | "twenty" => Some("20"),
+        "1st" | "first" => Some("1st"),
+        "2nd" | "second" => Some("2nd"),
+        "3rd" | "third" => Some("3rd"),
+        "4th" | "fourth" => Some("4th"),
+        "5th" | "fifth" => Some("5th"),
+        "6th" | "sixth" => Some("6th"),
+        "7th" | "seventh" => Some("7th"),
+        "8th" | "eighth" => Some("8th"),
+        "9th" | "ninth" => Some("9th"),
+        "10th" | "tenth" => Some("10th"),
+        _ => None,
+    }
+}
+
 /// Stabilizes casing AND intermediate punctuation of `desired` against `already_typed`
 /// wherever the leading normalized words are identical (e.g. `"Hello world!"` vs
 /// `"Hello, world. Can you hear"` -> `"Hello world! Can you hear"`), preventing live streaming
@@ -852,6 +897,9 @@ pub fn stabilize_prefix_words(already_typed: &str, desired: &str) -> String {
     while ai < a_words.len() && di < d_words.len() {
         let same = if !a_norm[ai].is_empty() {
             a_norm[ai] == d_norm[di]
+                || canonical_number_token(&a_norm[ai])
+                    .zip(canonical_number_token(&d_norm[di]))
+                    .is_some_and(|(a, b)| a == b)
         } else {
             d_norm[di].is_empty() && a_words[ai] == d_words[di]
         };
@@ -1749,6 +1797,10 @@ pub struct LiveDictationEngine {
     /// `small.en` "I just ran in" vs `large-v3-turbo` "I just read it.", or "the quen" vs "the Quan").
     pub pause_polish_streaming_anchor: Vec<String>,
     pub user_edit_lock_chars: usize,
+    /// Monotonic prefix offset locked after a deep interior live rewrite (`backspaces >= 8`) so
+    /// oscillating ASR word pairs can be fixed at most once during live streaming instead of
+    /// repeatedly backspacing and retyping the same clause.
+    pub live_rewrite_lock_chars: usize,
     pub last_pause_polish_attempted_speech_sample: usize,
     pub last_pause_polished_speech_sample: usize,
     pub rollover_events: Vec<RolloverEvent>,
@@ -1793,6 +1845,7 @@ impl LiveDictationEngine {
             pause_polished_lock_chars: 0,
             pause_polish_streaming_anchor: Vec::new(),
             user_edit_lock_chars: 0,
+            live_rewrite_lock_chars: 0,
             last_pause_polish_attempted_speech_sample: 0,
             last_pause_polished_speech_sample: 0,
             rollover_events: Vec::new(),
@@ -1830,6 +1883,7 @@ impl LiveDictationEngine {
         self.pause_polished_lock_chars = 0;
         self.pause_polish_streaming_anchor.clear();
         self.user_edit_lock_chars = 0;
+        self.live_rewrite_lock_chars = 0;
         self.last_pause_polish_attempted_speech_sample = sample_count;
         self.last_pause_polished_speech_sample = sample_count;
         self.rollover_events.clear();
@@ -3265,8 +3319,22 @@ impl LiveDictationEngine {
     pub fn commit_pause_polish(&mut self, plan: &LivePassPlan, typed_ok: bool) -> String {
         if typed_ok {
             if let Some((backspaces, ref insert)) = plan.delta {
+                let prev_len = self.typed_text.chars().count();
                 self.typed_text = apply_tail_edit(&self.typed_text, backspaces, insert);
                 self.last_typed_advance_samples = self.last_transcribed_samples;
+                if backspaces >= LIVE_REWRITE_LOCK_MIN_BACKSPACES {
+                    let keep = prev_len.saturating_sub(backspaces);
+                    let rewritten_word_chars = insert
+                        .chars()
+                        .skip_while(|c| c.is_whitespace())
+                        .take_while(|c| !c.is_whitespace())
+                        .count()
+                        .max(1);
+                    let leading_ws = insert.chars().take_while(|c| c.is_whitespace()).count();
+                    let new_len = self.typed_text.chars().count();
+                    let lock_to = (keep + leading_ws + rewritten_word_chars).min(new_len);
+                    self.live_rewrite_lock_chars = self.live_rewrite_lock_chars.max(lock_to);
+                }
             }
         }
         if plan.delta.is_none() || typed_ok {
@@ -3286,6 +3354,7 @@ impl LiveDictationEngine {
             let typed_len = self.typed_text.chars().count();
             self.confirmed_sentence_lock_chars =
                 self.confirmed_sentence_lock_chars.min(typed_len);
+            self.live_rewrite_lock_chars = self.live_rewrite_lock_chars.min(typed_len);
             self.pause_polished_lock_chars = self
                 .pause_polished_lock_chars
                 .min(typed_len)
@@ -3412,14 +3481,16 @@ impl LiveDictationEngine {
             compute_safe_tail_diff_detailed(&self.typed_text, d, MAX_LIVE_BACKSPACES)
         });
         let raw_diff_was_none = detailed_diff.is_none();
-        // Guard primary-model pause-polished words and pre-user-interaction text from ever being
-        // backspaced by subsequent streaming passes, while still allowing 0-backspace suffix
-        // appends when the user continues speaking.
+        // Guard primary-model pause-polished words, pre-user-interaction text, and previously
+        // deep-rewritten interior words from ever being backspaced again by subsequent streaming
+        // passes, while still allowing 0-backspace suffix appends when the user continues speaking.
         let detailed_diff = detailed_diff.and_then(|diff| {
             let effective_lock_chars = if self.dual_model {
-                self.pause_polished_lock_chars.max(self.user_edit_lock_chars)
+                self.pause_polished_lock_chars
+                    .max(self.user_edit_lock_chars)
+                    .max(self.live_rewrite_lock_chars)
             } else {
-                self.user_edit_lock_chars
+                self.user_edit_lock_chars.max(self.live_rewrite_lock_chars)
             };
             if effective_lock_chars > 0 && diff.backspaces > 0 {
                 let typed_chars: Vec<char> = self.typed_text.chars().collect();
@@ -3650,6 +3721,44 @@ impl LiveDictationEngine {
             }
             Some(diff)
         });
+        // Single-model Pass-1 commits keep 0-ms append latency (`backspaces == 0`), including
+        // 0-backspace `LockedPrefixAnchorAppend` fallbacks above. Whenever a single-model pass
+        // still wants to fire backspaces into already-typed text (other than stripping a single
+        // provisional trailing `.`/`?`/`!` at the cursor), require 2-pass agreement
+        // (`prev_transcript` vs `curr`) so 1-pass ASR flickers ("noticed" <-> "notice",
+        // "site" <-> "size", "LM" <-> "LLM") never thrash backspaces across the editor.
+        let is_trailing_punct_strip = detailed_diff.as_ref().is_some_and(|d| {
+            d.backspaces == 1 && self.typed_text.ends_with(['.', '?', '!'])
+        });
+        let (desired, detailed_diff) = if !self.dual_model
+            && !self.prev_transcript.is_empty()
+            && detailed_diff.as_ref().is_some_and(|d| d.backspaces > 0)
+            && !is_trailing_punct_strip
+        {
+            let confirmed_desired = compute_live_target_text(
+                &self.prev_transcript,
+                curr,
+                &self.typed_text,
+                allow_pause_commit,
+            );
+            let confirmed_diff = confirmed_desired.as_deref().and_then(|d| {
+                compute_safe_tail_diff_detailed(&self.typed_text, d, MAX_LIVE_BACKSPACES)
+            });
+            let confirmed_diff = confirmed_diff.and_then(|diff| {
+                let effective_lock_chars =
+                    self.user_edit_lock_chars.max(self.live_rewrite_lock_chars);
+                if effective_lock_chars > 0 && diff.backspaces > 0 {
+                    let keep = self.typed_text.chars().count().saturating_sub(diff.backspaces);
+                    if keep < effective_lock_chars {
+                        return None;
+                    }
+                }
+                Some(diff)
+            });
+            (confirmed_desired, confirmed_diff)
+        } else {
+            (desired, detailed_diff)
+        };
         let strategy = detailed_diff.as_ref().map(|d| d.strategy);
         if matches!(strategy, Some(DiffStrategy::LockedPrefixAnchorAppend)) {
             self.locked_anchor_fallbacks += 1;
@@ -3807,8 +3916,22 @@ impl LiveDictationEngine {
     pub fn commit_pass(&mut self, plan: &LivePassPlan, typed_ok: bool) -> String {
         if typed_ok {
             if let Some((backspaces, ref insert)) = plan.delta {
+                let prev_len = self.typed_text.chars().count();
                 self.typed_text = apply_tail_edit(&self.typed_text, backspaces, insert);
                 self.last_typed_advance_samples = self.last_transcribed_samples;
+                if backspaces >= LIVE_REWRITE_LOCK_MIN_BACKSPACES {
+                    let keep = prev_len.saturating_sub(backspaces);
+                    let rewritten_word_chars = insert
+                        .chars()
+                        .skip_while(|c| c.is_whitespace())
+                        .take_while(|c| !c.is_whitespace())
+                        .count()
+                        .max(1);
+                    let leading_ws = insert.chars().take_while(|c| c.is_whitespace()).count();
+                    let new_len = self.typed_text.chars().count();
+                    let lock_to = (keep + leading_ws + rewritten_word_chars).min(new_len);
+                    self.live_rewrite_lock_chars = self.live_rewrite_lock_chars.max(lock_to);
+                }
             }
         }
 
@@ -7404,5 +7527,134 @@ mod tests {
             crisp_engine.window_start_sample,
             expected_crisp_start
         );
+    }
+
+    #[test]
+    fn stabilize_prefix_words_preserves_equivalent_digit_and_spelled_numbers() {
+        // Equivalent cardinal and ordinal surface forms must not trigger live backspaces.
+        let d1 = compute_safe_tail_diff_detailed(
+            "Select tier 2 and continue",
+            "Select tier two and continue with the setup",
+            MAX_LIVE_BACKSPACES,
+        )
+        .expect("append without rewriting '2' -> 'two'");
+        assert_eq!(d1.backspaces, 0);
+        assert_eq!(d1.insert, " with the setup");
+
+        let d2 = compute_safe_tail_diff_detailed(
+            "The first step takes five seconds",
+            "The 1st step takes 5 seconds total",
+            MAX_LIVE_BACKSPACES,
+        )
+        .expect("append without rewriting ordinals/cardinals");
+        assert_eq!(d2.backspaces, 0);
+        assert_eq!(d2.insert, " total");
+
+        // Negative guard: genuinely different numbers MUST still diff normally.
+        let d3 = compute_safe_tail_diff_detailed(
+            "Select tier 2 now",
+            "Select tier 3 now",
+            MAX_LIVE_BACKSPACES,
+        )
+        .expect("different number must still update");
+        assert!(d3.backspaces > 0);
+        assert_eq!(
+            apply_tail_edit("Select tier 2 now", d3.backspaces, &d3.insert),
+            "Select tier 3 now"
+        );
+    }
+
+    #[test]
+    fn single_model_requires_two_pass_agreement_for_rewrites_while_keeping_pass_one_appends() {
+        let mut engine = LiveDictationEngine::new(false);
+
+        // Pass 1 (3+ words) commits immediately with 0-pass latency.
+        let p1 = engine
+            .plan_pass(16_000, "I noticed the audio is available")
+            .expect("p1");
+        assert_eq!(
+            p1.delta,
+            Some((0, "I noticed the audio is".to_string())),
+            "Pass 1 forward append must stay instant"
+        );
+        engine.commit_pass(&p1, true);
+
+        // Pass 2: 1-pass flicker ("noticed" -> "notice") while continuing forward ("available now").
+        // Must NOT fire ~20 backspaces on an unconfirmed 1-pass flicker; still appends forward with 0 bs!
+        let p2 = engine
+            .plan_pass(24_000, "I notice the audio is available now")
+            .expect("p2");
+        assert_eq!(
+            p2.delta,
+            Some((0, " available".to_string())),
+            "1-pass flicker must not backspace; should anchor-append with 0 backspaces"
+        );
+        engine.commit_pass(&p2, true);
+        assert_eq!(engine.typed_text, "I noticed the audio is available");
+
+        // Pass 3: model reverts back to "noticed" and keeps speaking -> still 0 backspaces!
+        let p3 = engine
+            .plan_pass(32_000, "I noticed the audio is available now for everyone")
+            .expect("p3");
+        assert_eq!(p3.delta, Some((0, " now for".to_string())));
+        engine.commit_pass(&p3, true);
+        assert_eq!(engine.typed_text, "I noticed the audio is available now for");
+    }
+
+    #[test]
+    fn live_rewrite_lock_prevents_oscillating_deep_rewrites_while_allowing_one_repair() {
+        let mut engine = LiveDictationEngine::new(false);
+
+        let p1 = engine
+            .plan_pass(16_000, "Local model should be off by default")
+            .expect("p1");
+        engine.commit_pass(&p1, true);
+        assert_eq!(engine.typed_text, "Local model should be off by");
+
+        // 2 consecutive passes agree on repairing "model" -> "mode" (deep rewrite, bs >= 8).
+        let p2 = engine
+            .plan_pass(24_000, "Local mode should be off by default for")
+            .expect("p2");
+        engine.commit_pass(&p2, p2.delta.is_some());
+        let p3 = engine
+            .plan_pass(32_000, "Local mode should be off by default for teams")
+            .expect("p3");
+        assert!(
+            p3.delta.as_ref().is_some_and(|(bs, _)| *bs >= LIVE_REWRITE_LOCK_MIN_BACKSPACES),
+            "first 2-pass-agreed deep repair should apply once: {:?}",
+            p3.delta
+        );
+        engine.commit_pass(&p3, true);
+        assert_eq!(engine.typed_text, "Local mode should be off by default for");
+        assert!(engine.live_rewrite_lock_chars > 0);
+
+        // Now ASR oscillates back to "model" for 2 consecutive passes while continuing forward.
+        // The oscillation lock must refuse to backspace over "mode" again and instead append with 0 bs.
+        let p4 = engine
+            .plan_pass(40_000, "Local model should be off by default for teams today")
+            .expect("p4");
+        engine.commit_pass(&p4, p4.delta.is_some());
+        let p5 = engine
+            .plan_pass(48_000, "Local model should be off by default for teams today please")
+            .expect("p5");
+        assert_eq!(
+            p5.delta.as_ref().map(|(bs, _)| *bs).unwrap_or(0),
+            0,
+            "oscillating back over a previously deep-rewritten word must fire 0 backspaces: {:?}",
+            p5.delta
+        );
+        engine.commit_pass(&p5, p5.delta.is_some());
+        assert!(engine.typed_text.starts_with("Local mode should be off by default for"));
+        assert!(engine.typed_text.contains("teams"));
+
+        // Negative guard: short cursor-local tail edits (backspaces < 8) must NOT arm the deep lock.
+        let mut tail_engine = LiveDictationEngine::new(false);
+        let t1 = tail_engine.plan_pass(16_000, "Testing one two").expect("t1");
+        tail_engine.commit_pass(&t1, true);
+        let t2 = tail_engine.plan_pass(20_000, "Testing one too fast").expect("t2");
+        tail_engine.commit_pass(&t2, t2.delta.is_some());
+        let t3 = tail_engine.plan_pass(24_000, "Testing one too fast now").expect("t3");
+        tail_engine.commit_pass(&t3, t3.delta.is_some());
+        assert_eq!(tail_engine.live_rewrite_lock_chars, 0);
     }
 }

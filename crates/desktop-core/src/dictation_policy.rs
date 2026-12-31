@@ -390,10 +390,10 @@ pub fn is_active_user_input_during_pass(
         && idle_secs.is_some_and(|idle| idle < 0.40 || idle < pass_elapsed_secs + 0.05)
 }
 
-/// Maximum 16 kHz buffered audio (1.5 s, including pre-roll) to wait when Owner Voice Lock
-/// returns `None` (typically because Silero VAD stripped leading pre-roll silence and fewer than
-/// `OWNER_VERIFY_MIN_SAMPLES` (0.5 s) of voiced speech have accumulated so far).
-pub const OWNER_VERIFY_UNVERIFIED_WAIT_MAX_SAMPLES: usize = 24_000;
+/// Maximum 16 kHz buffered audio (1.75 s, including 0.75 s pre-roll) to wait when Owner Voice
+/// Lock returns `None` (typically because Silero VAD stripped leading pre-roll silence and fewer
+/// than `OWNER_VERIFY_MIN_SAMPLES` (0.5 s) of voiced speech have accumulated so far).
+pub const OWNER_VERIFY_UNVERIFIED_WAIT_MAX_SAMPLES: usize = 28_000;
 
 /// Action to take when Owner Voice Lock is active (`check_owner_vp == true`) but
 /// `verify_owner_pcm` returned `None`.

@@ -85,6 +85,10 @@ pub struct RecordAudioChunker {
     speech_buf: Vec<f32>,
     preroll: VecDeque<f32>,
     voiced_samples: usize,
+    /// Trailing contiguous unvoiced sample count at the end of `speech_buf` while capturing,
+    /// so `SpeechEnd` can carry clean post-utterance silence (never voiced audio from utterance #1)
+    /// into `preroll` for immediate follow-up speech.
+    trailing_silence_samples: usize,
     max_chunk_secs: usize,
     preroll_ms: usize,
     overlap_ms: usize,
@@ -120,6 +124,7 @@ impl RecordAudioChunker {
             speech_buf: Vec::new(),
             preroll: VecDeque::new(),
             voiced_samples: 0,
+            trailing_silence_samples: 0,
             max_chunk_secs: max_chunk_secs.max(3),
             preroll_ms,
             overlap_ms,
@@ -170,6 +175,7 @@ impl RecordAudioChunker {
         self.speech_buf.clear();
         self.preroll.clear();
         self.voiced_samples = 0;
+        self.trailing_silence_samples = 0;
     }
 
     /// Push a newly arrived PCM slice and its RMS; returns a complete speech segment if flushed.
@@ -219,6 +225,7 @@ impl RecordAudioChunker {
                     .extend(chunk.iter().copied().map(sanitize_sample));
                 // SpeechStart fires after `speech_frames_to_start` voiced frames (usually 2).
                 self.voiced_samples = chunk.len().saturating_mul(self.vad.speech_frames_to_start);
+                self.trailing_silence_samples = 0;
                 None
             }
             RecordVadEvent::SpeechEnd => {
@@ -226,12 +233,26 @@ impl RecordAudioChunker {
                     .extend(chunk.iter().copied().map(sanitize_sample));
                 if is_voiced {
                     self.voiced_samples = self.voiced_samples.saturating_add(chunk.len());
+                    self.trailing_silence_samples = 0;
+                } else {
+                    self.trailing_silence_samples =
+                        self.trailing_silence_samples.saturating_add(chunk.len());
                 }
                 self.capturing = false;
                 self.preroll.clear();
                 let voiced = self.voiced_samples;
                 self.voiced_samples = 0;
+                let trailing_silence = self.trailing_silence_samples;
+                self.trailing_silence_samples = 0;
                 let raw = std::mem::take(&mut self.speech_buf);
+                // Seed `preroll` strictly with the trailing unvoiced silence frames that ended
+                // this epoch (never any voiced speech or stale pre-utterance audio from epoch N)
+                // so speech resuming immediately after `SpeechEnd` keeps clean leading silence.
+                let keep_silence = ((trailing_silence.min(preroll_cap).min(raw.len())) / ch) * ch;
+                if keep_silence > 0 {
+                    self.preroll
+                        .extend(&raw[raw.len() - keep_silence..]);
+                }
                 if raw.len() >= min_speech_samples && voiced >= min_voiced_samples {
                     Some(raw)
                 } else {
@@ -244,6 +265,10 @@ impl RecordAudioChunker {
                         .extend(chunk.iter().copied().map(sanitize_sample));
                     if is_voiced {
                         self.voiced_samples = self.voiced_samples.saturating_add(chunk.len());
+                        self.trailing_silence_samples = 0;
+                    } else {
+                        self.trailing_silence_samples =
+                            self.trailing_silence_samples.saturating_add(chunk.len());
                     }
                     if self.speech_buf.len() >= max_speech_samples {
                         let (emitted, post_split_voiced) = self.split_at_quietest_pause(
@@ -256,6 +281,8 @@ impl RecordAudioChunker {
                         // overlap tail) so speech ending right at the split boundary cannot emit
                         // a duplicate overlap-only chunk on `SpeechEnd`.
                         self.voiced_samples = post_split_voiced;
+                        self.trailing_silence_samples =
+                            self.trailing_silence_samples.min(self.speech_buf.len());
                         return Some(emitted);
                     }
                 } else {
@@ -380,7 +407,9 @@ pub fn effective_mic_vad_threshold(base_threshold: f32, sys_rms: f32) -> f32 {
     } else {
         0.025
     }
-    .clamp(0.002, 0.25);
+    // Preserve low-gain mic adaptive standby thresholds (down to 0.0005, matching
+    // `RecordVadStateMachine`) instead of clamping them back up to 0.0020 when quiet.
+    .clamp(0.0005, 0.25);
     let sys = if sys_rms.is_finite() && sys_rms > 0.0 {
         sys_rms
     } else {
@@ -1306,9 +1335,74 @@ mod tests {
     #[test]
     fn effective_mic_vad_threshold_guards_nan_and_inf() {
         let from_nan = effective_mic_vad_threshold(f32::NAN, 0.05);
-        assert!(from_nan.is_finite() && (0.002..=0.25).contains(&from_nan));
+        assert!(from_nan.is_finite() && (0.0005..=0.25).contains(&from_nan));
         let from_inf = effective_mic_vad_threshold(f32::INFINITY, f32::NAN);
-        assert!(from_inf.is_finite() && (0.002..=0.25).contains(&from_inf));
+        assert!(from_inf.is_finite() && (0.0005..=0.25).contains(&from_inf));
+    }
+
+    #[test]
+    fn effective_mic_vad_threshold_preserves_low_gain_adaptive_floor_while_ducking_speaker_bleed() {
+        // Low-gain USB/condenser adaptive threshold (0.0010) must NOT be clamped up to 0.0020
+        // when no system audio is playing — otherwise soft 1.0–1.9 mV opening syllables drop.
+        assert!((effective_mic_vad_threshold(0.0010, 0.0) - 0.0010).abs() < 1e-6);
+        assert!((effective_mic_vad_threshold(0.0006, 0.010) - 0.0006).abs() < 1e-6);
+        // Ultra-tiny/zero inputs stay safely floored at 0.0005.
+        assert!((effective_mic_vad_threshold(0.0001, 0.0) - 0.0005).abs() < 1e-6);
+        // Active speaker playback (> 0.012) still ducks upward cleanly, capped at 2.5x.
+        let ducked = effective_mic_vad_threshold(0.0010, 0.05);
+        assert!(ducked > 0.0010 && (ducked - 0.0025).abs() < 1e-6);
+    }
+
+    #[test]
+    fn chunker_preserves_trailing_silence_preroll_across_speech_end_without_leaking_prior_speech() {
+        let mut chunker = RecordAudioChunker::with_timing(0.02, 4, 2, 11, 750, 750, 300, 1500);
+        let sr = 16_000u32;
+        let stale_marker = vec![0.11f32; 640];
+        let utt1_loud = vec![0.50f32; 640];
+        let quiet = vec![0.001f32; 640]; // 40ms frames
+        let utt2_loud = vec![0.25f32; 640];
+
+        // Seed pre-utterance #1 preroll with stale marker, then capture utterance #1.
+        for _ in 0..4 {
+            assert!(chunker.push(&stale_marker, 0.005, sr, 1).is_none());
+        }
+        for _ in 0..6 {
+            assert!(chunker.push(&utt1_loud, 0.50, sr, 1).is_none());
+        }
+        assert!(chunker.is_capturing());
+
+        // End utterance #1 with 11 silent 40ms frames (440ms of clean ambient silence).
+        let mut emitted = None;
+        for _ in 0..15 {
+            if let Some(seg) = chunker.push(&quiet, 0.001, sr, 1) {
+                emitted = Some(seg);
+                break;
+            }
+        }
+        assert!(emitted.is_some());
+        assert!(!chunker.is_capturing());
+
+        // Immediately start utterance #2 on the very next 40ms frame:
+        // must carry the 440ms (11 * 640 = 7,040 samples) of clean trailing silence as leading
+        // preroll, and must NEVER leak stale_marker (0.11) or utt1_loud (0.50).
+        assert!(chunker.push(&utt2_loud, 0.25, sr, 1).is_none());
+        assert!(chunker.push(&utt2_loud, 0.25, sr, 1).is_none());
+        assert!(chunker.is_capturing());
+        let snap = chunker.snapshot_speech();
+        assert_eq!(
+            snap.len(),
+            11 * 640 + 2 * 640,
+            "utterance #2 should keep 440ms trailing silence preroll + 80ms onset"
+        );
+        assert!(
+            snap[..11 * 640].iter().all(|&s| (s - 0.001).abs() < 1e-6),
+            "leading preroll must be clean post-utterance silence"
+        );
+        assert!(
+            snap[11 * 640..].iter().all(|&s| (s - 0.25).abs() < 1e-6),
+            "voiced onset must follow cleanly after silence preroll"
+        );
+        assert!(snap.iter().all(|&s| (s - 0.11).abs() > 0.05 && (s - 0.50).abs() > 0.1));
     }
 
     #[test]

@@ -201,6 +201,15 @@ fn slice_ptt_tail_with_total(
     (total_samples, ptt_pcm_16k[start..].to_vec())
 }
 
+/// Pre-roll duration (ms) buffered by the standby microphone VAD chunker before `SpeechStart`.
+/// 750 ms preserves soft/unvoiced opening syllables on low-gain mics without adding wake latency.
+const MIC_STANDBY_PREROLL_MS: usize = 750;
+
+/// Maximum trailing 16 kHz audio window (3.0 s) inspected by `SnapshotVadWake` so wake gate
+/// RMS/Silero checks stay O(<=3 s) and aren't polluted by stale clicks/keypresses earlier in an
+/// active standby epoch.
+const VAD_WAKE_MAX_PROBE_SAMPLES: usize = 16_000 * 3;
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_live_pcm_snapshot(
     ptt_pcm_16k: &[f32],
@@ -958,7 +967,16 @@ fn audio_thread_loop(
     let mut dev_ring_active = false;
     let mut dev_ring = DevAudioRing::new(DEV_RING_CAPACITY_SAMPLES);
     let mut base_vad_threshold: f32 = 0.025;
-    let mut vad_chunker = RecordAudioChunker::with_timing(0.025, 10, 2, 11, 500, 750, 300, 1500);
+    let mut vad_chunker = RecordAudioChunker::with_timing(
+        0.025,
+        10,
+        2,
+        11,
+        MIC_STANDBY_PREROLL_MS,
+        750,
+        300,
+        1500,
+    );
     let mut vad_hpf = HighPass16k::default();
     let mut mic_level_tracker = MicLevelTracker::new();
     let mut last_tracker_update_sample: usize = 0;
@@ -1306,6 +1324,10 @@ fn audio_thread_loop(
                     continue;
                 }
                 let mut boosted = vad_chunker.snapshot_speech();
+                if boosted.len() > VAD_WAKE_MAX_PROBE_SAMPLES {
+                    let drop_n = boosted.len() - VAD_WAKE_MAX_PROBE_SAMPLES;
+                    boosted.drain(..drop_n);
+                }
                 let noise_floor_rms = mic_level_tracker.noise_floor_rms();
                 let learned_speech_rms = mic_level_tracker.speech_rms();
                 if boosted.is_empty() {
@@ -1487,7 +1509,7 @@ fn audio_thread_loop(
                     10,
                     2,
                     11,
-                    500,
+                    MIC_STANDBY_PREROLL_MS,
                     750,
                     300,
                     1500,
