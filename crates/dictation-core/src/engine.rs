@@ -3624,7 +3624,47 @@ impl LiveDictationEngine {
                             .take_while(|c| c.is_alphanumeric())
                             .count()
                             >= 3;
+                    // Detect an in-place phonetic / word-boundary re-segmentation of the same
+                    // spoken tail (e.g. "on the NCI" -> "only in CI", "in the API" -> "only in API")
+                    // where the word-aligned replaced span and replacement share BOTH a >= 2-char
+                    // leading stem and a >= 2-char trailing stem within `MAX_LIVE_BACKSPACES`.
+                    // Unrelated sentence drops ("As well" -> "It just missed") and clause restarts
+                    // ("What do you think" -> "Um what do you") fail both edge-stem checks.
+                    let is_boundary_resplit = diff.backspaces <= MAX_LIVE_BACKSPACES && {
+                        let mut word_start = keep;
+                        while word_start > 0 && !typed_chars[word_start - 1].is_whitespace() {
+                            word_start -= 1;
+                        }
+                        let old_letters: Vec<char> = typed_chars[word_start..]
+                            .iter()
+                            .filter(|c| c.is_alphanumeric())
+                            .flat_map(|c| c.to_lowercase())
+                            .collect();
+                        let new_letters: Vec<char> = typed_chars[word_start..keep]
+                            .iter()
+                            .chain(diff.insert.chars().collect::<Vec<_>>().iter())
+                            .filter(|c| c.is_alphanumeric())
+                            .flat_map(|c| c.to_lowercase())
+                            .collect();
+                        let leading_match = old_letters
+                            .iter()
+                            .zip(new_letters.iter())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        let trailing_match = old_letters
+                            .iter()
+                            .rev()
+                            .zip(new_letters.iter().rev())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        old_letters.len() >= 5
+                            && new_letters.len() >= 5
+                            && leading_match >= 2
+                            && trailing_match >= 2
+                            && old_letters.len().abs_diff(new_letters.len()) <= 4
+                    };
                     let shares_leading_stem = mid_word_stem_extension
+                        || is_boundary_resplit
                         || deleted_words
                             .first()
                             .map(|dw| {
@@ -7656,5 +7696,84 @@ mod tests {
         let t3 = tail_engine.plan_pass(24_000, "Testing one too fast now").expect("t3");
         tail_engine.commit_pass(&t3, t3.delta.is_some());
         assert_eq!(tail_engine.live_rewrite_lock_chars, 0);
+    }
+
+    #[test]
+    fn confirmed_sentence_lock_allows_two_pass_phonetic_boundary_resplit_without_stalling() {
+        // Real single-model Parakeet TDT failure class:
+        // 3 rapid passes (~90ms each) provisionally end with "." and arm confirmed_sentence_lock_chars
+        // on a mis-segmented tail ("on the NCI." / "on the API."). On the very next 2 passes, ASR
+        // re-segments the exact same spoken sound ("only in CI." / "only in API.").
+        // Because the word-aligned replaced span and replacement share both leading ("on") and
+        // trailing ("nci"/"ci" or "api") stems within MAX_LIVE_BACKSPACES, the 2-pass-agreed
+        // repair MUST apply cleanly and subsequent spoken words MUST append with 0 stalls.
+        for (wrong, fixed, continuation) in [
+            (
+                "We can add a warning on the NCI.",
+                "We can add a warning only in CI.",
+                "We can add a warning only in CI and audit the rules.",
+            ),
+            (
+                "We can add a check on the API.",
+                "We can add a check only in API.",
+                "We can add a check only in API and log the result.",
+            ),
+        ] {
+            let mut engine = LiveDictationEngine::new(false);
+            for i in 1..=3usize {
+                let p = engine.plan_pass(i * 4_000, wrong).expect("confirm pass");
+                engine.commit_pass(&p, p.delta.is_some());
+            }
+            assert!(
+                engine.confirmed_sentence_lock_chars > 0,
+                "expected confirmed_sentence_lock_chars armed for `{wrong}`"
+            );
+
+            // Pass 4: first sighting of the corrected segmentation (single-model backspaces wait
+            // for 2-pass agreement).
+            let p4 = engine.plan_pass(16_000, fixed).expect("p4");
+            engine.commit_pass(&p4, p4.delta.is_some());
+
+            // Pass 5: 2nd agreeing pass MUST repair the mis-segmented tail in-place!
+            let p5 = engine.plan_pass(20_000, fixed).expect("p5");
+            assert!(
+                p5.delta.is_some(),
+                "2-pass-agreed boundary resplit `{wrong}` -> `{fixed}` must repair instead of stalling"
+            );
+            engine.commit_pass(&p5, true);
+            assert_eq!(
+                engine.typed_text,
+                fixed.trim_end_matches('.'),
+                "expected repaired tail for `{fixed}`"
+            );
+
+            // Pass 6: continuing speech appends smoothly with 0 backspaces and 0 stalled passes.
+            let p6 = engine.plan_pass(24_000, continuation).expect("p6");
+            engine.commit_pass(&p6, p6.delta.is_some());
+            assert_eq!(engine.stalled_new_word_passes, 0);
+            assert!(
+                engine.typed_text.contains("and"),
+                "continuation words should stream smoothly after repair, got `{}`",
+                engine.typed_text
+            );
+        }
+
+        // Negative guard: an unrelated sentence replacement after confirmed lock ("As well." ->
+        // "It just missed.") shares neither leading nor trailing stem and MUST NOT backspace.
+        let mut guard = LiveDictationEngine::new(false);
+        for i in 1..=3usize {
+            let p = guard.plan_pass(i * 4_000, "As well.").expect("guard confirm");
+            guard.commit_pass(&p, p.delta.is_some());
+        }
+        assert_eq!(guard.typed_text, "As well");
+        let g4 = guard.plan_pass(16_000, "It just missed that.").expect("g4");
+        guard.commit_pass(&g4, g4.delta.is_some());
+        let g5 = guard.plan_pass(20_000, "It just missed that.").expect("g5");
+        assert_eq!(
+            g5.delta.as_ref().map(|(bs, _)| *bs).unwrap_or(0),
+            0,
+            "unrelated sentence change must never backspace over confirmed sentence: {:?}",
+            g5.delta
+        );
     }
 }

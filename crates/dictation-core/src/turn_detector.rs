@@ -2225,6 +2225,143 @@ fn is_clause_initial_preposition_prefix(prefix: &[String]) -> bool {
     )
 }
 
+/// Returns true when `final_sentence[wh_pos..]` is a complete English degree wh-clause of the
+/// form `"how" + <fronted degree adj/adv> + <subject NP> + <copula>` (e.g. `"how fast the local
+/// server is"`, `"how many active workers there are"`, `"how accurate the new model was"`).
+/// Rejects auxiliary-inverted `"how do/can/did ... is"` questions and nested complementizers
+/// (`"how fast can we check if the build is"`) where the trailing copula still awaits a predicate.
+fn is_degree_how_copula_clause(final_sentence: &[String], wh_pos: usize) -> bool {
+    let n = final_sentence.len();
+    let span = n.saturating_sub(wh_pos);
+    if !(4..=10).contains(&span) {
+        return false;
+    }
+    let degree_word = final_sentence[wh_pos + 1].as_str();
+    if matches!(
+        degree_word,
+        "do" | "does"
+            | "did"
+            | "can"
+            | "could"
+            | "will"
+            | "would"
+            | "should"
+            | "may"
+            | "might"
+            | "must"
+            | "to"
+            | "i"
+            | "we"
+            | "you"
+            | "they"
+            | "he"
+            | "she"
+            | "it"
+            | "there"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "have"
+            | "has"
+            | "had"
+            | "not"
+            | "about"
+    ) {
+        return false;
+    }
+    // Subject NP between `"how <degree>"` and the trailing copula must contain no nested
+    // finite auxiliary/modal or subordinator/complementizer.
+    let subject_span = &final_sentence[(wh_pos + 2)..(n - 1)];
+    !subject_span.is_empty()
+        && !subject_span.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "that"
+                    | "if"
+                    | "whether"
+                    | "when"
+                    | "while"
+                    | "because"
+                    | "before"
+                    | "after"
+                    | "until"
+                    | "unless"
+                    | "do"
+                    | "does"
+                    | "did"
+                    | "can"
+                    | "could"
+                    | "will"
+                    | "would"
+                    | "should"
+                    | "may"
+                    | "might"
+                    | "must"
+                    | "is"
+                    | "are"
+                    | "was"
+                    | "were"
+                    | "have"
+                    | "has"
+                    | "had"
+            )
+        })
+}
+
+/// Detects a trailing determiner + bare prenominal modifier where the speaker paused before
+/// naming the head noun (e.g. `"Do an analysis of the latest"`, `"Check the previous"`).
+fn trailing_bare_modifier_score(
+    final_sentence: &[String],
+    ends_terminal_punct: bool,
+) -> Option<f32> {
+    let n = final_sentence.len();
+    if n < 2 {
+        return None;
+    }
+    let last = final_sentence[n - 1].as_str();
+    let prev = final_sentence[n - 2].as_str();
+    let is_det = matches!(
+        prev,
+        "the" | "a" | "an" | "this" | "that" | "these" | "those" | "my" | "your" | "our"
+            | "their" | "its" | "each" | "every" | "some" | "any"
+    );
+    if !is_det {
+        return None;
+    }
+    // Strictly prenominal adjectives that never stand alone as a finished NP after a determiner.
+    if matches!(
+        last,
+        "current"
+            | "existing"
+            | "previous"
+            | "recent"
+            | "upcoming"
+            | "new"
+            | "old"
+            | "main"
+            | "entire"
+            | "whole"
+            | "full"
+    ) {
+        return Some(0.18);
+    }
+    // Genitive/locative bare superlatives & ordinals ("of the latest", "in the next",
+    // "from the other"): hold cleanly when unpunctuated, give breathing room when punctuated,
+    // while leaving nominalized "upgrade to the latest", "pull the latest", and "is this the latest?"
+    // unaffected.
+    if n >= 3
+        && matches!(last, "latest" | "newest" | "oldest" | "next" | "other")
+        && matches!(
+            final_sentence[n - 3].as_str(),
+            "of" | "in" | "on" | "from" | "for" | "about" | "with"
+        )
+    {
+        return Some(if ends_terminal_punct { 0.42 } else { 0.18 });
+    }
+    None
+}
+
 /// Checks whether a trailing word from `AMBIGUOUS_TRAILING_WORDS` forms a genuinely complete
 /// English clause ending (embedded/direct wh-clause stranding, phrasal verb particle, preference
 /// predicate, or elliptical pro-form).
@@ -2338,11 +2475,17 @@ fn is_valid_ambiguous_ending(
             ) {
                 let is_copula = matches!(last, "is" | "are" | "was" | "were");
                 // Nominal wh-clauses & "where" + copula ("Tell me where the bug is") close cleanly;
-                // "how"/"why"/"when" only close on short copula clauses ("Tell me how it is"),
-                // never on long trailing modals ("How do we make sure the server will").
+                // degree "how" + adj/adv + subject NP + copula ("benchmark how fast the local MCP
+                // server is", "check how many active workers there are") also closes cleanly because
+                // the predicate adjective/adverb is already fronted right after "how".
+                // Other "how"/"why"/"when" clauses only close on short copula clauses ("Tell me
+                // how it is"), never on long trailing modals ("How do we make sure the server will").
                 let wh_aux_ok = is_nominal_wh
                     || (wh_word == "where" && is_copula)
-                    || (is_copula && span <= 5);
+                    || (is_copula && span <= 5)
+                    || (wh_word == "how"
+                        && is_copula
+                        && is_degree_how_copula_clause(final_sentence, wh_pos));
                 if wh_aux_ok
                     && (!is_dangling_func_word(prev)
                         || (is_nominal_wh
@@ -3515,6 +3658,17 @@ pub fn syntactic_closure_score(transcript: &str) -> f32 {
     // never let acoustic prosody alone cut off a speaker mid-clause.
     if HARD_TRAILING_INCOMPLETE_WORDS.contains(&last) {
         return 0.18;
+    }
+
+    // Trailing determiner + bare prenominal modifier waiting for its head noun:
+    // - Strictly prenominal adjectives ("the current", "the previous", "the existing", "the recent",
+    //   "the entire", "the whole") always hold as an incomplete clause (0.18).
+    // - Genitive/locative bare superlatives/ordinals ("of the latest", "in the next", "of the other")
+    //   hold when unpunctuated (0.18) and slow down with breathing room when punctuated (0.42),
+    //   while leaving nominalized forms ("upgrade to the latest", "pull the latest", "is this the latest?")
+    //   completely unaffected.
+    if let Some(score) = trailing_bare_modifier_score(&final_sentence, ends_terminal_punct) {
+        return score;
     }
 
     // Ambiguous trailing word (prepositions, auxiliaries, "like", temporal adverbs):
@@ -6037,6 +6191,135 @@ mod tests {
                 apply_sustained_silence_override(eval, 3_500).decision,
                 TurnDecision::Hold,
                 "incomplete utterance `{incomplete}` must NOT be overridden by sustained silence"
+            );
+        }
+    }
+
+    #[test]
+    fn degree_how_copula_clauses_complete_even_past_five_words_while_guarding_incomplete_how_clauses()
+    {
+        let signals = TurnContextSignals {
+            idle_keyboard_secs: 2.0,
+            speech_duration_secs: 4.5,
+            ..Default::default()
+        };
+
+        // 1. Complete degree "how <adj/adv> <NP> <copula>" clauses (span 6-9) must NOT stall
+        //    into `always_on_idle_standby` even when Smart Turn's acoustic `p_eou` is very low!
+        for complete in [
+            "Do our tests allow us to benchmark how fast the local server is?",
+            "Do our tests allow us to benchmark how fast the local server is",
+            "Check how accurate the new streaming speech model is",
+            "Tell me how many active background workers there are?",
+            "Show how much larger the debug binary bundle was",
+            "Can we measure how slow the cold cache warmup is?",
+        ] {
+            let syn = syntactic_closure_score(complete);
+            assert!(
+                syn >= 0.85,
+                "expected complete degree how-copula clause `{complete}` to score >= 0.85, got {syn}"
+            );
+            let eval = compute_adaptive_turn_score(Some(0.01), complete, &signals);
+            assert_eq!(
+                eval.suppressed_reason, None,
+                "complete degree clause `{complete}` must not be suppressed, got {eval:?}"
+            );
+            let overridden = apply_sustained_silence_override(eval, 2_500);
+            assert!(
+                matches!(overridden.decision, TurnDecision::WaitMs(_)),
+                "complete degree clause `{complete}` must submit via sustained silence, got {overridden:?}"
+            );
+        }
+
+        // 2. Negative guards: auxiliary-inverted "how do/can/did..." or nested complementizer
+        //    clauses ending in a bare copula MUST still Hold!
+        for incomplete in [
+            "How do we make sure the server is",
+            "How can we verify the worker pool is",
+            "How fast can we check if the build is",
+            "How quickly did the team notice that the queue is",
+            "How well does the parser know whether the input is",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "incomplete how-clause `{incomplete}` must Hold, got {eval:?}"
+            );
+            assert_eq!(
+                eval.suppressed_reason,
+                Some("incomplete_clause"),
+                "expected incomplete_clause for `{incomplete}`, got {eval:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_bare_prenominal_modifiers_hold_during_thinking_pause_without_blocking_nominalized_uses()
+    {
+        let signals = TurnContextSignals {
+            idle_keyboard_secs: 2.0,
+            speech_duration_secs: 2.5,
+            ..Default::default()
+        };
+
+        // 1. Unpunctuated trailing bare modifiers waiting for their head noun MUST Hold even with
+        //    high acoustic `p_eou` during a thinking pause.
+        for incomplete in [
+            "Do an analysis of the latest",
+            "Give me a summary of the newest",
+            "Look at the logs from the next",
+            "Compare the metrics with the other",
+            "Check the current",
+            "Review the previous",
+            "Fix the existing",
+            "Inspect the recent",
+            "Open the main",
+            "Read the entire",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "bare modifier `{incomplete}` must Hold, got {eval:?}"
+            );
+            assert_eq!(
+                eval.suppressed_reason,
+                Some("incomplete_clause"),
+                "expected incomplete_clause for `{incomplete}`, got {eval:?}"
+            );
+        }
+
+        // 2. Punctuated genitive superlative ("Do an analysis of the latest.") gets breathing room
+        //    (0.42 syntactic) rather than fast-sending at 0.90+, while still never hard-deadlocking
+        //    when prosody is very confident.
+        let punct_syn = syntactic_closure_score("Do an analysis of the latest.");
+        assert!(
+            (0.35..=0.50).contains(&punct_syn),
+            "punctuated genitive superlative should get soft breathing-room score, got {punct_syn}"
+        );
+
+        // 3. Negative guards: genuinely complete nominalized / predicative / headed utterances
+        //    MUST keep high syntactic scores and submit cleanly!
+        for complete in [
+            "Can we upgrade to the latest?",
+            "Can we switch to the latest",
+            "Show me the latest",
+            "Is this the latest?",
+            "Are they the same?",
+            "Do an analysis of the latest speeches",
+            "Check the current test results",
+            "Check if we can keep it current",
+        ] {
+            let syn = syntactic_closure_score(complete);
+            assert!(
+                syn >= 0.78,
+                "complete utterance `{complete}` must stay >= 0.78, got {syn}"
+            );
+            let eval = compute_adaptive_turn_score(Some(0.85), complete, &signals);
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "complete utterance `{complete}` should WaitMs, got {eval:?}"
             );
         }
     }
