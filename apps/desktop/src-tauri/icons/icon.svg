@@ -1,33 +1,44 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
   <defs>
-    <linearGradient id="obsidianTile" x1="180" y1="76" x2="844" y2="948" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#26262c"/>
-      <stop offset="48%" stop-color="#131317"/>
-      <stop offset="100%" stop-color="#060608"/>
+    <linearGradient id="midnightTile" x1="120" y1="76" x2="904" y2="948" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#182a48"/>
+      <stop offset="52%" stop-color="#0b1426"/>
+      <stop offset="100%" stop-color="#050912"/>
     </linearGradient>
-    <linearGradient id="rimHighlight" x1="20%" y1="0%" x2="80%" y2="100%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.34"/>
-      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.10"/>
-      <stop offset="70%" stop-color="#ffffff" stop-opacity="0.04"/>
-      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.14"/>
+    <radialGradient id="auroraHalo" cx="78%" cy="29%" r="42%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rimHighlight" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.46"/>
+      <stop offset="42%" stop-color="#38bdf8" stop-opacity="0.16"/>
+      <stop offset="72%" stop-color="#34d399" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.32"/>
     </linearGradient>
     <linearGradient id="satinMark" x1="15%" y1="0%" x2="85%" y2="100%">
       <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="55%" stop-color="#ededf2"/>
-      <stop offset="100%" stop-color="#c8c8d2"/>
+      <stop offset="58%" stop-color="#f1f5f9"/>
+      <stop offset="100%" stop-color="#dbeafe"/>
+    </linearGradient>
+    <linearGradient id="starAccent" x1="-11.8" y1="-11.8" x2="11.8" y2="11.8" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#34d399"/>
     </linearGradient>
     <filter id="markShadow" x="-15%" y="-15%" width="130%" height="135%">
-      <feDropShadow dx="0" dy="16" stdDeviation="16" flood-color="#000000" flood-opacity="0.65"/>
+      <feDropShadow dx="0" dy="16" stdDeviation="16" flood-color="#020817" flood-opacity="0.65"/>
     </filter>
   </defs>
-  <!-- macOS obsidian squircle -->
-  <rect x="76" y="76" width="872" height="872" rx="196" fill="url(#obsidianTile)"/>
-  <rect x="81" y="81" width="862" height="862" rx="191" stroke="url(#rimHighlight)" stroke-width="10"/>
-  <!-- Bugle Option B mark -->
+  <!-- macOS Midnight HUD squircle -->
+  <rect x="76" y="76" width="872" height="872" rx="196" fill="url(#midnightTile)"/>
+  <rect x="76" y="76" width="872" height="872" rx="196" fill="url(#auroraHalo)"/>
+  <rect x="81" y="81" width="862" height="862" rx="191" stroke="url(#rimHighlight)" stroke-width="11"/>
+  <!-- Bugle + upright 4-point AI star -->
   <g filter="url(#markShadow)">
-    <g transform="translate(152 142) scale(7.4) translate(2 0) rotate(-26 48 52)">
+    <g transform="translate(152 142) scale(7.4) rotate(-26 48 52)">
       <path fill-rule="evenodd" clip-rule="evenodd" d="M12 46.8C28 45.8 46 43.2 66.5 26.2C68.8 24.3 72.2 25.8 72.2 28.8V65.2C72.2 68.2 68.8 69.7 66.5 67.8C61.2 63.4 56.2 60.2 51.4 58.0C50.0 69.6 41.2 77.2 30.8 77.2C20.6 77.2 13.8 69.8 14.2 59.6C14.3 57.6 14.8 55.6 15.6 54.0L12 53.6C9.6 53.3 9.6 47.0 12 46.8ZM44.0 56.0C36.6 54.8 29.0 54.4 22.8 54.2C21.8 56.0 21.2 57.8 21.2 60.0C21.2 65.8 25.4 69.8 31.2 69.8C37.8 69.8 43.0 64.2 44.0 56.0Z" fill="url(#satinMark)"/>
-      <circle cx="84.5" cy="47.0" r="4.8" fill="url(#satinMark)"/>
+      <g transform="translate(88.2 45.8) rotate(26)">
+        <path d="M0 -11.8 C1 -3.6 3.6 -1 11.8 0 C3.6 1 1 3.6 0 11.8 C-1 3.6 -3.6 1 -11.8 0 C-3.6 -1 -1 -3.6 0 -11.8 Z" fill="url(#starAccent)"/>
+      </g>
     </g>
   </g>
 </svg>

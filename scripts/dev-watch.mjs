@@ -1158,9 +1158,19 @@ function isIgnoredRustPath(relPath) {
     base.startsWith(".") ||
     base.endsWith("~") ||
     base.endsWith(".swp") ||
-    base.endsWith(".tmp") ||
-    /\.(md|txt|log|wav|mp3|m4a|flac|png|jpg|jpeg|webp|svg)$/i.test(base)
+    base.endsWith(".tmp")
   ) {
+    return true;
+  }
+  // App icons in src-tauri/icons/ are embedded into the binary via include_bytes!
+  // and tauri_build::build(), so updating them must trigger a Rust rebuild.
+  if (
+    norm.includes("apps/desktop/src-tauri/icons/") &&
+    /\.(png|icns|ico)$/i.test(base)
+  ) {
+    return false;
+  }
+  if (/\.(md|txt|log|wav|mp3|m4a|flac|png|jpg|jpeg|webp|svg)$/i.test(base)) {
     return true;
   }
   return !/\.(rs|toml|lock|m|mm|c|cc|cpp|h|hpp|json)$/i.test(base);

@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=icons");
     // Skip Apple ld's expensive O(N) ICF/string deduplication pass in macOS debug builds
     // (~35-40% faster incremental binary & test linking without touching third-party dep caches or release).
     #[cfg(target_os = "macos")]
