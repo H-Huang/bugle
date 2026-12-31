@@ -2448,6 +2448,10 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
             dev_runtime_logs_cb,
             runtime_status_cb,
         )
+        .with_dev_tools_enabled_callback({
+            let st = state.clone();
+            Arc::new(move || effective_dev_recorder_enabled(&st.settings.read().dev_recorder))
+        })
         .with_foreground_busy_callback(Arc::new(move || busy_state.foreground_busy_reasons()))
         .with_clips_dir(state.mcp_clips_dir.clone())
         .with_mcp_usage(state.mcp_usage.clone())
@@ -2487,6 +2491,15 @@ pub(crate) fn sync_local_mcp_server(state: &AppState) {
     };
     if should_resync_tools {
         state.tool_supervisor.sync_with_registry(state);
+        tauri::async_runtime::spawn_blocking(|| {
+            let refreshed = crate::mcp_installer::refresh_outdated_mcp_rules();
+            if !refreshed.is_empty() {
+                tracing::info!(
+                    ?refreshed,
+                    "auto-refreshed managed MCP auto-context rules on startup"
+                );
+            }
+        });
     }
 }
 

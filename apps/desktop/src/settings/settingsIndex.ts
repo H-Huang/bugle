@@ -243,7 +243,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     tabLabel: "Agents & MCP",
     title: "Coding agent integrations (MCP + Auto-Rule)",
     description: `Toggle ${BRAND.name} MCP and auto-context rules for Antigravity, Claude Code, Codex, Cursor`,
-    keywords: ["mcp", "antigravity", "claude", "codex", "cursor", "rule", "orca", "agent", "wire"],
+    keywords: ["mcp", "antigravity", "claude", "codex", "cursor", "vscode", "windsurf", "zed", "opencode", "rule", "orca", "agent", "wire"],
   },
   {
     id: "agents-routing",

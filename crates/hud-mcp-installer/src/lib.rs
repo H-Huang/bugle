@@ -73,8 +73,70 @@ pub struct McpInstallResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigFormat {
+    /// Standard `{ "mcpServers": { "bugle": { "command": "...", "env": { "BUGLE_PORT": "..." } } } }`
     JsonMcpServers,
+    /// VS Code `{ "servers": { "bugle": { "type": "stdio", "command": "...", "env": { "BUGLE_PORT": "..." } } } }`
+    JsonVsCodeServers,
+    /// Zed `{ "context_servers": { "bugle": { "command": "...", "args": [], "env": { "BUGLE_PORT": "..." } } } }`
+    JsonZedContextServers,
+    /// OpenCode `{ "mcp": { "bugle": { "type": "local", "command": ["..."], "environment": { "BUGLE_PORT": "..." }, "enabled": true } } }`
+    JsonOpenCodeMcp,
+    /// Codex TOML `[mcp_servers.bugle]`
     CodexToml,
+}
+
+impl ConfigFormat {
+    fn json_servers_key(self) -> Option<&'static str> {
+        match self {
+            Self::JsonMcpServers => Some("mcpServers"),
+            Self::JsonVsCodeServers => Some("servers"),
+            Self::JsonZedContextServers => Some("context_servers"),
+            Self::JsonOpenCodeMcp => Some("mcp"),
+            Self::CodexToml => None,
+        }
+    }
+
+    fn json_env_key(self) -> &'static str {
+        match self {
+            Self::JsonOpenCodeMcp => "environment",
+            _ => "env",
+        }
+    }
+
+    fn build_json_entry(self, binary_path: &str, port: u16) -> Value {
+        let port_str = port.to_string();
+        match self {
+            Self::JsonMcpServers => json!({
+                "command": binary_path,
+                "env": {
+                    "BUGLE_PORT": port_str
+                }
+            }),
+            Self::JsonVsCodeServers => json!({
+                "type": "stdio",
+                "command": binary_path,
+                "env": {
+                    "BUGLE_PORT": port_str
+                }
+            }),
+            Self::JsonZedContextServers => json!({
+                "command": binary_path,
+                "args": [],
+                "env": {
+                    "BUGLE_PORT": port_str
+                }
+            }),
+            Self::JsonOpenCodeMcp => json!({
+                "type": "local",
+                "command": [binary_path],
+                "environment": {
+                    "BUGLE_PORT": port_str
+                },
+                "enabled": true
+            }),
+            Self::CodexToml => Value::Null,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +212,32 @@ fn known_clients() -> Vec<ClientSpec> {
             .join("Claude")
     };
 
+    let vscode_user_dir = if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join("Code")
+            .join("User")
+    } else if cfg!(target_os = "windows") {
+        dirs::config_dir()
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+            .join("Code")
+            .join("User")
+    } else {
+        dirs::config_dir()
+            .unwrap_or_else(|| home.join(".config"))
+            .join("Code")
+            .join("User")
+    };
+
+    let xdg_config_dir = if cfg!(target_os = "windows") {
+        dirs::config_dir().unwrap_or_else(|| home.join(".config"))
+    } else {
+        home.join(".config")
+    };
+    let zed_dir = xdg_config_dir.join("zed");
+    let opencode_dir = xdg_config_dir.join("opencode");
+    let windsurf_dir = home.join(".codeium").join("windsurf");
+
     vec![
         ClientSpec {
             id: "antigravity",
@@ -216,6 +304,48 @@ fn known_clients() -> Vec<ClientSpec> {
             detect_dir: claude_desktop_dir,
             rule_spec: None,
             restart_hint: "Restart Claude Desktop to activate.",
+        },
+        ClientSpec {
+            id: "vscode",
+            name: "VS Code",
+            config_path: vscode_user_dir.join("mcp.json"),
+            config_format: ConfigFormat::JsonVsCodeServers,
+            detect_dir: vscode_user_dir,
+            rule_spec: None,
+            restart_hint: "Reload VS Code (or click Start in MCP: List Servers) to activate.",
+        },
+        ClientSpec {
+            id: "windsurf",
+            name: "Windsurf",
+            config_path: windsurf_dir.join("mcp_config.json"),
+            config_format: ConfigFormat::JsonMcpServers,
+            detect_dir: windsurf_dir.clone(),
+            rule_spec: Some((
+                windsurf_dir.join("memories").join("global_rules.md"),
+                RuleKind::FencedMarkdownBlock,
+            )),
+            restart_hint: "Refresh MCP servers in Windsurf Settings → Cascade → MCP to activate.",
+        },
+        ClientSpec {
+            id: "zed",
+            name: "Zed",
+            config_path: zed_dir.join("settings.json"),
+            config_format: ConfigFormat::JsonZedContextServers,
+            detect_dir: zed_dir,
+            rule_spec: None,
+            restart_hint: "Zed hot-reloads context_servers automatically; open Agent Panel to use.",
+        },
+        ClientSpec {
+            id: "opencode",
+            name: "OpenCode",
+            config_path: opencode_dir.join("opencode.json"),
+            config_format: ConfigFormat::JsonOpenCodeMcp,
+            detect_dir: opencode_dir.clone(),
+            rule_spec: Some((
+                opencode_dir.join("AGENTS.md"),
+                RuleKind::FencedMarkdownBlock,
+            )),
+            restart_hint: "Start a new OpenCode session to activate.",
         },
     ]
 }
@@ -328,12 +458,16 @@ fn inspect_client_spec(
 ) -> McpClientStatus {
     let detected = spec.config_path.is_file() || spec.detect_dir.is_dir();
     let (configured, config_needs_update) = match spec.config_format {
-        ConfigFormat::JsonMcpServers => {
-            inspect_existing_json_mcp_entry(&spec.config_path, port, binary_path, binary_available)
-        }
         ConfigFormat::CodexToml => {
             inspect_existing_codex_toml_entry(&spec.config_path, port, binary_path, binary_available)
         }
+        json_format => inspect_existing_json_entry(
+            &spec.config_path,
+            json_format,
+            port,
+            binary_path,
+            binary_available,
+        ),
     };
 
     let (rule_path, rule_installed, rule_needs_update) = match spec.rule_spec.as_ref() {
@@ -364,19 +498,48 @@ fn inspect_client_spec(
     }
 }
 
-fn inspect_existing_json_mcp_entry(
+fn extract_json_entry_command(entry: &Map<String, Value>) -> &str {
+    if let Some(s) = entry.get("command").and_then(Value::as_str) {
+        return s.trim();
+    }
+    // OpenCode uses `"command": ["/path/to/bugle-mcp", ...]`
+    if let Some(first) = entry
+        .get("command")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+    {
+        return first.trim();
+    }
+    // Older Zed schema nested `{ "command": { "path": "..." } }`
+    if let Some(path_str) = entry
+        .get("command")
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("path"))
+        .and_then(Value::as_str)
+    {
+        return path_str.trim();
+    }
+    ""
+}
+
+fn inspect_existing_json_entry(
     config_path: &Path,
+    format: ConfigFormat,
     port: u16,
     expected_binary_path: &str,
     binary_available: bool,
 ) -> (bool, bool) {
+    let Some(servers_key) = format.json_servers_key() else {
+        return (false, false);
+    };
     let Ok(raw) = std::fs::read_to_string(config_path) else {
         return (false, false);
     };
     let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
         return (false, false);
     };
-    let Some(servers) = parsed.get("mcpServers").and_then(Value::as_object) else {
+    let Some(servers) = parsed.get(servers_key).and_then(Value::as_object) else {
         return (false, false);
     };
     let has_legacy = brand::LEGACY_SLUGS.iter().any(|slug| {
@@ -384,11 +547,7 @@ fn inspect_existing_json_mcp_entry(
             .get(*slug)
             .and_then(Value::as_object)
             .is_some_and(|e| {
-                let c = e
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
+                let c = extract_json_entry_command(e);
                 let u = e
                     .get("url")
                     .and_then(Value::as_str)
@@ -408,11 +567,7 @@ fn inspect_existing_json_mcp_entry(
         };
     };
 
-    let cmd = entry
-        .get("command")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
+    let cmd = extract_json_entry_command(entry);
     let url = entry
         .get("url")
         .and_then(Value::as_str)
@@ -427,8 +582,10 @@ fn inspect_existing_json_mcp_entry(
     }
 
     let expected_port = port.to_string();
+    let env_key = format.json_env_key();
     let configured_port = entry
-        .get("env")
+        .get(env_key)
+        .or_else(|| entry.get("env"))
         .and_then(Value::as_object)
         .and_then(|e| e.get("BUGLE_PORT").or_else(|| e.get("COMPUTER_HUD_PORT")))
         .and_then(Value::as_str)
@@ -441,6 +598,22 @@ fn inspect_existing_json_mcp_entry(
         && !Path::new(cmd).is_file();
 
     (true, port_mismatch || cmd_missing_on_disk || has_legacy)
+}
+
+#[cfg(test)]
+fn inspect_existing_json_mcp_entry(
+    config_path: &Path,
+    port: u16,
+    expected_binary_path: &str,
+    binary_available: bool,
+) -> (bool, bool) {
+    inspect_existing_json_entry(
+        config_path,
+        ConfigFormat::JsonMcpServers,
+        port,
+        expected_binary_path,
+        binary_available,
+    )
 }
 
 /// Strips a trailing `# ...` TOML comment while respecting single/double quoted strings
@@ -769,13 +942,18 @@ pub fn remove_codex_toml_mcp_entry(config_path: &Path) -> Result<(), String> {
     atomic_write_file(config_path, next.as_bytes(), existing_perms)
 }
 
-/// Atomically merges `mcpServers["computer-hud"]` into a client's JSON config file while
+/// Atomically merges the Bugle MCP server entry into a client's JSON config file using the
+/// client's native schema (`mcpServers`, `servers`, `context_servers`, or `mcp`) while
 /// preserving every other key, server entry, and Unix file permission mode.
-pub fn upsert_mcp_entry_in_file(
+fn upsert_json_mcp_entry_in_file(
     config_path: &Path,
+    format: ConfigFormat,
     binary_path: &str,
     port: u16,
 ) -> Result<(), String> {
+    let servers_key = format
+        .json_servers_key()
+        .ok_or_else(|| "Cannot write non-JSON MCP format as JSON".to_string())?;
     let existing_perms = std::fs::metadata(config_path).ok().map(|m| m.permissions());
 
     let mut root: Value = if config_path.is_file() {
@@ -802,15 +980,15 @@ pub fn upsert_mcp_entry_in_file(
         )
     })?;
 
-    if !root_obj.contains_key("mcpServers") {
-        root_obj.insert("mcpServers".to_string(), Value::Object(Map::new()));
+    if !root_obj.contains_key(servers_key) {
+        root_obj.insert(servers_key.to_string(), Value::Object(Map::new()));
     }
     let servers_obj = root_obj
-        .get_mut("mcpServers")
+        .get_mut(servers_key)
         .and_then(Value::as_object_mut)
         .ok_or_else(|| {
             format!(
-                "Existing config {} has a non-object `mcpServers` field (left untouched)",
+                "Existing config {} has a non-object `{servers_key}` field (left untouched)",
                 config_path.display()
             )
         })?;
@@ -822,12 +1000,7 @@ pub fn upsert_mcp_entry_in_file(
     }
     servers_obj.insert(
         brand::MCP_SERVER_NAME.to_string(),
-        json!({
-            "command": binary_path,
-            "env": {
-                "BUGLE_PORT": port.to_string()
-            }
-        }),
+        format.build_json_entry(binary_path, port),
     );
 
     let serialized = serde_json::to_string_pretty(&root)
@@ -837,8 +1010,20 @@ pub fn upsert_mcp_entry_in_file(
     atomic_write_file(config_path, serialized.as_bytes(), existing_perms)
 }
 
-/// Atomically removes ONLY `mcpServers["computer-hud"]` from a client's JSON config file.
-pub fn remove_mcp_entry_from_file(config_path: &Path) -> Result<(), String> {
+/// Atomically merges `mcpServers["bugle"]` into a client's JSON config file while
+/// preserving every other key, server entry, and Unix file permission mode.
+pub fn upsert_mcp_entry_in_file(
+    config_path: &Path,
+    binary_path: &str,
+    port: u16,
+) -> Result<(), String> {
+    upsert_json_mcp_entry_in_file(config_path, ConfigFormat::JsonMcpServers, binary_path, port)
+}
+
+fn remove_json_mcp_entry_from_file(config_path: &Path, format: ConfigFormat) -> Result<(), String> {
+    let Some(servers_key) = format.json_servers_key() else {
+        return Ok(());
+    };
     if !config_path.is_file() {
         return Ok(());
     }
@@ -856,7 +1041,7 @@ pub fn remove_mcp_entry_from_file(config_path: &Path) -> Result<(), String> {
     })?;
     let Some(servers_obj) = root
         .as_object_mut()
-        .and_then(|o| o.get_mut("mcpServers"))
+        .and_then(|o| o.get_mut(servers_key))
         .and_then(Value::as_object_mut)
     else {
         return Ok(());
@@ -875,6 +1060,11 @@ pub fn remove_mcp_entry_from_file(config_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to serialize MCP config JSON: {e}"))?
         + "\n";
     atomic_write_file(config_path, serialized.as_bytes(), existing_perms)
+}
+
+/// Atomically removes ONLY `mcpServers["bugle"]` from a client's JSON config file.
+pub fn remove_mcp_entry_from_file(config_path: &Path) -> Result<(), String> {
+    remove_json_mcp_entry_from_file(config_path, ConfigFormat::JsonMcpServers)
 }
 
 fn render_rule_payload(kind: RuleKind) -> String {
@@ -1095,11 +1285,11 @@ pub fn install_mcp_for_client(
 
     let (binary_path, binary_available) = resolve_mcp_binary_path();
     match spec.config_format {
-        ConfigFormat::JsonMcpServers => {
-            upsert_mcp_entry_in_file(&spec.config_path, &binary_path, port)?;
-        }
         ConfigFormat::CodexToml => {
             upsert_codex_toml_mcp_entry(&spec.config_path, &binary_path, port)?;
+        }
+        json_format => {
+            upsert_json_mcp_entry_in_file(&spec.config_path, json_format, &binary_path, port)?;
         }
     }
 
@@ -1146,8 +1336,8 @@ pub fn uninstall_mcp_for_client(client_id: &str, port: u16) -> Result<McpInstall
         .ok_or_else(|| format!("Unknown MCP client '{client_id}'"))?;
 
     match spec.config_format {
-        ConfigFormat::JsonMcpServers => remove_mcp_entry_from_file(&spec.config_path)?,
         ConfigFormat::CodexToml => remove_codex_toml_mcp_entry(&spec.config_path)?,
+        json_format => remove_json_mcp_entry_from_file(&spec.config_path, json_format)?,
     }
 
     let (binary_path, binary_available) = resolve_mcp_binary_path();
@@ -1193,6 +1383,28 @@ pub fn set_mcp_rule_for_client(
         client: status,
         message,
     })
+}
+
+fn refresh_outdated_rules_for_specs(specs: &[ClientSpec]) -> Vec<String> {
+    let mut refreshed = Vec::new();
+    for spec in specs {
+        let Some((rule_path, kind)) = spec.rule_spec.as_ref() else {
+            continue;
+        };
+        let (installed, needs_update) = inspect_rule_status(rule_path, *kind);
+        if installed && needs_update && apply_rule_for_path(rule_path, *kind, true).is_ok() {
+            refreshed.push(spec.id.to_string());
+        }
+    }
+    refreshed
+}
+
+/// Silently refreshes any *already-installed* managed MCP rule/skill files whose content drifted
+/// after a Bugle upgrade (for example when new MCP tool parameters are added).
+/// Never creates rule files for clients that do not already have a Bugle rule installed.
+/// Returns the IDs of clients whose rule files were refreshed.
+pub fn refresh_outdated_mcp_rules() -> Vec<String> {
+    refresh_outdated_rules_for_specs(&known_clients())
 }
 
 #[cfg(test)]
@@ -1610,6 +1822,223 @@ trust_level = "untrusted"
             "atomic_write_file must not replace dotfile symlink with a regular file"
         );
         assert_eq!(std::fs::read_to_string(&real_file).unwrap(), "# Updated\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vscode_zed_and_opencode_json_formats_roundtrip_and_preserve_sibling_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugle-multi-format-mcp-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. VS Code: `servers` + `type: "stdio"`
+        let vscode_cfg = dir.join("vscode-mcp.json");
+        std::fs::write(
+            &vscode_cfg,
+            r#"{ "inputs": [], "servers": { "other": { "command": "npx" } } }"#,
+        )
+        .unwrap();
+        upsert_json_mcp_entry_in_file(
+            &vscode_cfg,
+            ConfigFormat::JsonVsCodeServers,
+            "/opt/bugle-mcp",
+            39175,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_existing_json_entry(
+                &vscode_cfg,
+                ConfigFormat::JsonVsCodeServers,
+                39175,
+                "/opt/bugle-mcp",
+                false
+            ),
+            (true, false)
+        );
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&vscode_cfg).unwrap()).unwrap();
+        assert_eq!(parsed["servers"]["bugle"]["type"], "stdio");
+        assert_eq!(parsed["servers"]["bugle"]["command"], "/opt/bugle-mcp");
+        assert_eq!(parsed["servers"]["bugle"]["env"]["BUGLE_PORT"], "39175");
+        assert_eq!(parsed["servers"]["other"]["command"], "npx");
+        remove_json_mcp_entry_from_file(&vscode_cfg, ConfigFormat::JsonVsCodeServers).unwrap();
+        assert_eq!(
+            inspect_existing_json_entry(
+                &vscode_cfg,
+                ConfigFormat::JsonVsCodeServers,
+                39175,
+                "/opt/bugle-mcp",
+                false
+            ),
+            (false, false)
+        );
+
+        // 2. Zed: `context_servers` + `args: []`
+        let zed_cfg = dir.join("zed-settings.json");
+        std::fs::write(&zed_cfg, r#"{ "theme": "One Dark" }"#).unwrap();
+        upsert_json_mcp_entry_in_file(
+            &zed_cfg,
+            ConfigFormat::JsonZedContextServers,
+            "/opt/bugle-mcp",
+            39175,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_existing_json_entry(
+                &zed_cfg,
+                ConfigFormat::JsonZedContextServers,
+                39175,
+                "/opt/bugle-mcp",
+                false
+            ),
+            (true, false)
+        );
+        let zed_parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&zed_cfg).unwrap()).unwrap();
+        assert_eq!(zed_parsed["theme"], "One Dark");
+        assert_eq!(
+            zed_parsed["context_servers"]["bugle"]["command"],
+            "/opt/bugle-mcp"
+        );
+        assert_eq!(zed_parsed["context_servers"]["bugle"]["args"], json!([]));
+        remove_json_mcp_entry_from_file(&zed_cfg, ConfigFormat::JsonZedContextServers).unwrap();
+        assert_eq!(
+            inspect_existing_json_entry(
+                &zed_cfg,
+                ConfigFormat::JsonZedContextServers,
+                39175,
+                "/opt/bugle-mcp",
+                false
+            ),
+            (false, false)
+        );
+
+        // 3. OpenCode: `mcp` + `type: "local"` + array `command` + `environment`
+        let oc_cfg = dir.join("opencode.json");
+        std::fs::write(&oc_cfg, r#"{ "model": "anthropic/claude" }"#).unwrap();
+        upsert_json_mcp_entry_in_file(
+            &oc_cfg,
+            ConfigFormat::JsonOpenCodeMcp,
+            "/opt/bugle-mcp",
+            39175,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_existing_json_entry(
+                &oc_cfg,
+                ConfigFormat::JsonOpenCodeMcp,
+                39175,
+                "/opt/bugle-mcp",
+                false
+            ),
+            (true, false)
+        );
+        // Port drift is detected cleanly for OpenCode's `environment` object too.
+        assert_eq!(
+            inspect_existing_json_entry(
+                &oc_cfg,
+                ConfigFormat::JsonOpenCodeMcp,
+                40000,
+                "/opt/bugle-mcp",
+                false
+            ),
+            (true, true)
+        );
+        let oc_parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&oc_cfg).unwrap()).unwrap();
+        assert_eq!(oc_parsed["model"], "anthropic/claude");
+        assert_eq!(oc_parsed["mcp"]["bugle"]["type"], "local");
+        assert_eq!(
+            oc_parsed["mcp"]["bugle"]["command"],
+            json!(["/opt/bugle-mcp"])
+        );
+        assert_eq!(
+            oc_parsed["mcp"]["bugle"]["environment"]["BUGLE_PORT"],
+            "39175"
+        );
+        assert_eq!(oc_parsed["mcp"]["bugle"]["enabled"], true);
+        remove_json_mcp_entry_from_file(&oc_cfg, ConfigFormat::JsonOpenCodeMcp).unwrap();
+        assert_eq!(
+            inspect_existing_json_entry(
+                &oc_cfg,
+                ConfigFormat::JsonOpenCodeMcp,
+                39175,
+                "/opt/bugle-mcp",
+                false
+            ),
+            (false, false)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_outdated_rules_updates_stale_installed_rules_and_skips_uninstalled_clients() {
+        let dir = std::env::temp_dir().join(format!(
+            "bugle-rule-refresh-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stale_skill = dir.join("skills").join("bugle").join("SKILL.md");
+        std::fs::create_dir_all(stale_skill.parent().unwrap()).unwrap();
+        std::fs::write(&stale_skill, "# Old Bugle Skill\n").unwrap();
+
+        let stale_claude = dir.join("CLAUDE.md");
+        std::fs::write(
+            &stale_claude,
+            "# User Rules\n\n<!-- bugle-mcp:start -->\nold body\n<!-- bugle-mcp:end -->\n",
+        )
+        .unwrap();
+
+        let uninstalled_windsurf = dir.join("windsurf").join("global_rules.md");
+
+        let specs = vec![
+            ClientSpec {
+                id: "antigravity",
+                name: "Antigravity",
+                config_path: dir.join("mcp_config.json"),
+                config_format: ConfigFormat::JsonMcpServers,
+                detect_dir: dir.clone(),
+                rule_spec: Some((stale_skill.clone(), RuleKind::AntigravitySkillFile)),
+                restart_hint: "",
+            },
+            ClientSpec {
+                id: "claude-code",
+                name: "Claude Code",
+                config_path: dir.join("claude.json"),
+                config_format: ConfigFormat::JsonMcpServers,
+                detect_dir: dir.clone(),
+                rule_spec: Some((stale_claude.clone(), RuleKind::FencedMarkdownBlock)),
+                restart_hint: "",
+            },
+            ClientSpec {
+                id: "windsurf",
+                name: "Windsurf",
+                config_path: dir.join("windsurf.json"),
+                config_format: ConfigFormat::JsonMcpServers,
+                detect_dir: dir.clone(),
+                rule_spec: Some((uninstalled_windsurf.clone(), RuleKind::FencedMarkdownBlock)),
+                restart_hint: "",
+            },
+        ];
+
+        let refreshed = refresh_outdated_rules_for_specs(&specs);
+        assert_eq!(refreshed, vec!["antigravity", "claude-code"]);
+
+        // Second pass is a strict no-op (already up-to-date).
+        assert!(refresh_outdated_rules_for_specs(&specs).is_empty());
+
+        // User notes in CLAUDE.md are preserved and new `includeAxText` docs are present.
+        let claude_after = std::fs::read_to_string(&stale_claude).unwrap();
+        assert!(claude_after.contains("# User Rules"));
+        assert!(claude_after.contains("includeAxText"));
+
+        // Uninstalled Windsurf rule must NOT have been created.
+        assert!(!uninstalled_windsurf.exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

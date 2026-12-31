@@ -36,9 +36,9 @@
       "Tabby"
     ],
     "urlPatterns": [],
-    "titleRegex": "(?i)\\b(claude|codex|aider|opencode|antigravity|agy|gemini|goose|cline|copilot)\\b",
+    "titleRegex": "(?i)\\b(claude|codex|aider|amp|opencode|antigravity|agy|gemini|goose|cline|copilot)\\b",
     "requireTitleMatch": true,
-    "childProcessRegex": "(?i)\\b(claude|claude-code|codex|aider|opencode|antigravity|agy|gemini|goose|cline|copilot)\\b",
+    "childProcessRegex": "(?i)\\b(claude|claude-code|codex|aider|amp|opencode|antigravity|agy|gemini|goose|cline|copilot)\\b",
     "focusedElementRegex": null,
     "requireFocusedElementMatch": false,
     "priority": 30

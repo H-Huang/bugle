@@ -3,7 +3,7 @@
   "id": "meeting",
   "name": "Meetings & Calls",
   "version": "1.0.0",
-  "description": "Video calls and huddles (Zoom, Google Meet, Teams, Webex, FaceTime, Tuple, Gather). Routes voice to Meeting Mic and disables dictation.",
+  "description": "Video calls and huddles (Zoom, Google Meet, Teams, Webex, FaceTime, Messenger calls, Tuple, Gather). Routes voice to Meeting Mic and disables dictation.",
   "category": "meeting",
   "capabilities": [],
   "runtime": {
@@ -35,9 +35,13 @@
       "teams.live.com/*",
       "*.webex.com/*",
       "whereby.com/*",
-      "app.gather.town/*"
+      "app.gather.town/*",
+      "messenger.com/groupcall/*",
+      "www.messenger.com/groupcall/*",
+      "messenger.com/call/*",
+      "www.messenger.com/call/*"
     ],
-    "titleRegex": "(?i)\\b(zoom meeting|google meet|slack huddle)\\b",
+    "titleRegex": "(?i)\\b(zoom meeting|google meet|slack huddle|messenger call|whatsapp call)\\b",
     "requireTitleMatch": false,
     "childProcessRegex": null,
     "focusedElementRegex": null,
