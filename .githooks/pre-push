@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Fast (<50ms) pre-push privacy & secret hygiene guard.
+# Install once per clone with: `pnpm hooks:install` (or `git config core.hooksPath .githooks`).
+# Optional local-only blocklist (never committed): `.git/pii-blocklist` (one term per line).
+
+set -euo pipefail
+
+if ! command -v node >/dev/null 2>&1; then
+  exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+CHECKER="${REPO_ROOT}/scripts/check-privacy-hygiene.mjs"
+if [ ! -f "${CHECKER}" ]; then
+  exit 0
+fi
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+while read -r _local_ref local_sha _remote_ref remote_sha; do
+  # Skip branch/tag deletions
+  if [ -z "${local_sha:-}" ] || [ "${local_sha}" = "${ZERO_SHA}" ]; then
+    continue
+  fi
+
+  if [ "${remote_sha}" = "${ZERO_SHA}" ]; then
+    # New branch/tag: scan commits not yet reachable from any remote-tracking ref
+    if git rev-parse --verify --quiet origin/main >/dev/null; then
+      RANGE="origin/main..${local_sha}"
+    else
+      RANGE="${local_sha}"
+    fi
+  else
+    RANGE="${remote_sha}..${local_sha}"
+  fi
+
+  node "${CHECKER}" --range "${RANGE}"
+done

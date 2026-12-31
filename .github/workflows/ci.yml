@@ -331,6 +331,13 @@ jobs:
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Open-Source Privacy & Hygiene Guard
+        run: |
+          node scripts/check-privacy-hygiene.mjs --self-test
+          node scripts/check-privacy-hygiene.mjs --all
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node scripts/check-privacy-hygiene.mjs --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          fi
       - name: Rust Dependency Audit (RustSec)
         if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.deps_rust == 'true'
         uses: rustsec/audit-check@v2
