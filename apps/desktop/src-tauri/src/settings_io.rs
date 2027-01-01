@@ -520,7 +520,17 @@ pub(crate) enum InstanceLockOutcome {
     IoError(std::io::Error),
 }
 
-/// Acquires a cross-platform OS advisory exclusive lock (`flock` / `LockFileEx`) so two
+fn instance_pid_path(lock_path: &std::path::Path) -> PathBuf {
+    lock_path.with_extension("pid")
+}
+
+fn read_pid_file(path: &std::path::Path) -> Option<u32> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+/// Acquires a cross-platform OS exclusive lock (`flock` / `LockFileEx`) so two
 /// desktop instances sharing the same data directory (e.g. duplicate `pnpm dev` launches)
 /// never run simultaneously. Retries briefly across `wait_budget` so `app.restart()`
 /// cleanly hands off while the previous process is still exiting.
@@ -549,21 +559,25 @@ pub(crate) fn try_acquire_instance_lock_at(
         Err(err) => return InstanceLockOutcome::IoError(err),
     };
 
+    let pid_path = instance_pid_path(path);
     let deadline = std::time::Instant::now() + wait_budget;
     loop {
         match file.try_lock() {
             Ok(()) => {
+                let pid_text = format!("{}\n", std::process::id());
                 let _ = file.set_len(0);
                 let _ = file.seek(SeekFrom::Start(0));
-                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.write_all(pid_text.as_bytes());
                 let _ = file.flush();
+                // Windows `LockFileEx` holds a mandatory byte-range lock that rejects reads on
+                // `path` from other handles (`ERROR_LOCK_VIOLATION`), so mirror the PID into an
+                // unlocked sibling `.pid` file for reliable cross-platform duplicate diagnostics.
+                let _ = std::fs::write(&pid_path, pid_text.as_bytes());
                 return InstanceLockOutcome::Acquired(file);
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
-                    let existing_pid = std::fs::read_to_string(path)
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u32>().ok());
+                    let existing_pid = read_pid_file(&pid_path).or_else(|| read_pid_file(path));
                     return InstanceLockOutcome::AlreadyRunning { existing_pid };
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
