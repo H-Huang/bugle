@@ -229,12 +229,6 @@ jobs:
             bundle_dir: target/aarch64-apple-darwin/release/bundle
             ort_cache_path: ~/Library/Caches/ort.pyke.io
             label: macOS (Apple Silicon)
-          - platform: macos-latest
-            platform_key: darwin-x86_64
-            target: x86_64-apple-darwin
-            bundle_dir: target/x86_64-apple-darwin/release/bundle
-            ort_cache_path: ~/Library/Caches/ort.pyke.io
-            label: macOS (Intel)
           - platform: ubuntu-24.04
             platform_key: linux-x86_64
             target: ""
@@ -364,6 +358,23 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
         run: |
           set -euo pipefail
+          # GitHub Actions sets unset secrets to "" in env; Tauri treats presence of
+          # APPLE_CERTIFICATE="" as a configured cert and fails `security import -f pkcs12`.
+          for var in \
+            APPLE_CERTIFICATE \
+            APPLE_CERTIFICATE_PASSWORD \
+            APPLE_SIGNING_IDENTITY \
+            APPLE_ID \
+            APPLE_PASSWORD \
+            APPLE_TEAM_ID \
+            APPLE_API_KEY \
+            APPLE_API_ISSUER \
+            APPLE_API_KEY_ID \
+            TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
+            if [[ -z "${!var:-}" ]]; then
+              unset "$var"
+            fi
+          done
           TARGET_ARGS=()
           if [[ -n "$BUILD_TARGET" ]]; then
             TARGET_ARGS=(--target "$BUILD_TARGET")
@@ -449,7 +460,6 @@ jobs:
 
           ### Downloads
           - **macOS (Apple Silicon, macOS 13+):** \`*_aarch64.dmg\`
-          - **macOS (Intel, macOS 13+):** \`*_x64.dmg\`
           - **Windows (x64):** \`*-setup.exe\` or \`*_x64_en-US.msi\`
           - **Linux (x64):** \`*_amd64.AppImage\` or \`*_amd64.deb\`
           - **Checksums:** \`SHA256SUMS.txt\`
@@ -472,7 +482,7 @@ jobs:
             --assets-dir release-assets \
             --repo "${{ github.repository }}" \
             --tag "${{ needs.prepare.outputs.tag_name }}" \
-            --expected-platforms "darwin-aarch64,darwin-x86_64,linux-x86_64,windows-x86_64" \
+            --expected-platforms "darwin-aarch64,linux-x86_64,windows-x86_64" \
             --notes-file /tmp/updater-notes.md \
             --clean-fragments
 
@@ -528,7 +538,7 @@ jobs:
             echo "- **Channel:** \`${CHANNEL}\`"
             echo "- **State:** $([[ "$CHANNEL" == "stable" ]] && echo "Draft (ready for review & publish)" || echo "Published atomically + mirrored to rolling \`${CHANNEL}\` manifest")"
             echo "- **CI Verified:** \`${LKG_VERIFIED}\`"
-            echo "- **Platforms in \`latest.json\`:** \`darwin-aarch64\`, \`darwin-x86_64\`, \`linux-x86_64\`, \`windows-x86_64\`"
+            echo "- **Platforms in \`latest.json\`:** \`darwin-aarch64\`, \`linux-x86_64\`, \`windows-x86_64\`"
             echo "- **Checksums:** \`SHA256SUMS.txt\` uploaded"
           } >> "$GITHUB_STEP_SUMMARY"
 

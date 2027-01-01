@@ -28,7 +28,10 @@ fi
 ARCH="$(uname -m)"
 case "$ARCH" in
   arm64) ASSET_SUFFIX="_aarch64.dmg" ;;
-  x86_64) ASSET_SUFFIX="_x64.dmg" ;;
+  x86_64)
+    echo "Error: Bugle for macOS requires Apple Silicon (M1 or newer); Intel Macs (x86_64) are not supported." >&2
+    exit 1
+    ;;
   *)
     echo "Error: unsupported macOS architecture: $ARCH" >&2
     exit 1
