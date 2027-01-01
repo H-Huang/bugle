@@ -128,9 +128,8 @@ try {
   }
 
   Write-Host "==> Launching Bugle installer..."
-  $procArgs = if ($Silent) { @("/S") } else { @() }
-  if ($procArgs.Count -gt 0) {
-    $proc = Start-Process -FilePath $installerPath -ArgumentList $procArgs -Wait -PassThru
+  if ($Silent) {
+    $proc = Start-Process -FilePath $installerPath -ArgumentList "/S" -Wait -PassThru
   } else {
     $proc = Start-Process -FilePath $installerPath -Wait -PassThru
   }
