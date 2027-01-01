@@ -118,11 +118,12 @@ try {
     }
   }
 
-  if (Get-Command Unblock-File -ErrorAction SilentlyContinue) {
+  $runningOnWindows = ($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows
+  if ($runningOnWindows -and (Get-Command Unblock-File -ErrorAction SilentlyContinue)) {
     try {
       Unblock-File -Path $installerPath -ErrorAction SilentlyContinue
     } catch {
-      # Ignore on non-NTFS filesystems or non-Windows PowerShell hosts.
+      # Ignore on non-NTFS filesystems (e.g. FAT32/exFAT/network shares).
     }
   }
 

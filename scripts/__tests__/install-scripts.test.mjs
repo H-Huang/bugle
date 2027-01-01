@@ -619,19 +619,18 @@ param(
   [string]$ScriptPath,
   [string]$ApiBase,
   [string]$Version,
-  [string]$CaptureFile,
-  [string]$ArgsLogFile,
   [switch]$Silent
 )
-function Start-Process {
+$ErrorActionPreference = "Stop"
+function global:Start-Process {
   param(
     [string]$FilePath,
     [string[]]$ArgumentList,
     [switch]$Wait,
     [switch]$PassThru
   )
-  Copy-Item -Path $FilePath -Destination $CaptureFile -Force
-  Set-Content -Path $ArgsLogFile -Value ("$FilePath|" + ($ArgumentList -join ","))
+  Copy-Item -Path $FilePath -Destination $env:BUGLE_TEST_CAPTURE_FILE -Force
+  Set-Content -Path $env:BUGLE_TEST_ARGS_LOG -Value ("$FilePath|" + ($ArgumentList -join ","))
   return [PSCustomObject]@{ ExitCode = 0 }
 }
 if ($Silent) {
@@ -642,25 +641,36 @@ if ($Silent) {
 `
     );
 
+    const psTestEnv = {
+      ...process.env,
+      BUGLE_TEST_CAPTURE_FILE: captureFile,
+      BUGLE_TEST_ARGS_LOG: argsLogFile,
+    };
+
     // Happy path: latest + -Silent
-    const okRes = await runAsync(psBin, [
-      "-NoProfile",
-      "-File",
-      harnessScript,
-      "-ScriptPath",
-      WINDOWS_SCRIPT,
-      "-ApiBase",
-      server.baseUrl,
-      "-Version",
-      "latest",
-      "-CaptureFile",
-      captureFile,
-      "-ArgsLogFile",
-      argsLogFile,
-      "-Silent",
-    ]);
+    const okRes = await runAsync(
+      psBin,
+      [
+        "-NoProfile",
+        "-File",
+        harnessScript,
+        "-ScriptPath",
+        WINDOWS_SCRIPT,
+        "-ApiBase",
+        server.baseUrl,
+        "-Version",
+        "latest",
+        "-Silent",
+      ],
+      { env: psTestEnv }
+    );
     assert.equal(okRes.status, 0, `Windows PS install failed:\n${okRes.stdout}\n${okRes.stderr}`);
     assert.match(okRes.stdout, /SHA-256 verified/);
+    assert.match(okRes.stdout, /Bugle installation complete/);
+    assert.ok(
+      fs.existsSync(captureFile),
+      `Expected Start-Process shim to capture installer:\nstdout:\n${okRes.stdout}\nstderr:\n${okRes.stderr}`
+    );
     assert.deepEqual(
       fs.readFileSync(captureFile),
       server.payloads["Bugle_0.2.0_x64-setup.exe"]
@@ -668,21 +678,21 @@ if ($Silent) {
     assert.match(fs.readFileSync(argsLogFile, "utf8"), /Bugle_0\.2\.0_x64-setup\.exe\|\/S/);
 
     // --beta channel resolution
-    const betaRes = await runAsync(psBin, [
-      "-NoProfile",
-      "-File",
-      harnessScript,
-      "-ScriptPath",
-      WINDOWS_SCRIPT,
-      "-ApiBase",
-      server.baseUrl,
-      "-Version",
-      "beta",
-      "-CaptureFile",
-      captureFile,
-      "-ArgsLogFile",
-      argsLogFile,
-    ]);
+    const betaRes = await runAsync(
+      psBin,
+      [
+        "-NoProfile",
+        "-File",
+        harnessScript,
+        "-ScriptPath",
+        WINDOWS_SCRIPT,
+        "-ApiBase",
+        server.baseUrl,
+        "-Version",
+        "beta",
+      ],
+      { env: psTestEnv }
+    );
     assert.equal(betaRes.status, 0, `Windows PS beta failed:\n${betaRes.stdout}\n${betaRes.stderr}`);
     assert.deepEqual(
       fs.readFileSync(captureFile),
@@ -695,10 +705,11 @@ if ($Silent) {
     fs.writeFileSync(
       iexHarness,
       `
-param([string]$ScriptPath, [string]$CaptureFile)
-function Start-Process {
+param([string]$ScriptPath)
+$ErrorActionPreference = "Stop"
+function global:Start-Process {
   param([string]$FilePath, [string[]]$ArgumentList, [switch]$Wait, [switch]$PassThru)
-  Copy-Item -Path $FilePath -Destination $CaptureFile -Force
+  Copy-Item -Path $FilePath -Destination $env:BUGLE_TEST_CAPTURE_FILE -Force
   return [PSCustomObject]@{ ExitCode = 0 }
 }
 Get-Content -Raw -Path $ScriptPath | Invoke-Expression
@@ -706,16 +717,21 @@ Get-Content -Raw -Path $ScriptPath | Invoke-Expression
     );
     const iexRes = await runAsync(
       psBin,
-      ["-NoProfile", "-File", iexHarness, "-ScriptPath", WINDOWS_SCRIPT, "-CaptureFile", iexCapture],
+      ["-NoProfile", "-File", iexHarness, "-ScriptPath", WINDOWS_SCRIPT],
       {
         env: {
           ...process.env,
           BUGLE_API_BASE: server.baseUrl,
           BUGLE_DOWNLOAD_BASE: server.baseUrl,
+          BUGLE_TEST_CAPTURE_FILE: iexCapture,
         },
       }
     );
     assert.equal(iexRes.status, 0, `Windows PS iex path failed:\n${iexRes.stdout}\n${iexRes.stderr}`);
+    assert.ok(
+      fs.existsSync(iexCapture),
+      `Expected iex Start-Process shim to capture installer:\nstdout:\n${iexRes.stdout}\nstderr:\n${iexRes.stderr}`
+    );
     assert.deepEqual(
       fs.readFileSync(iexCapture),
       server.payloads["Bugle_0.2.0_x64-setup.exe"]
@@ -723,21 +739,26 @@ Get-Content -Raw -Path $ScriptPath | Invoke-Expression
 
     // Negative guard: corrupted SHA-256 fails closed without invoking Start-Process
     const badCapture = path.join(tmpRoot, "bad-capture.bin");
-    const badRes = await runAsync(psBin, [
-      "-NoProfile",
-      "-File",
-      harnessScript,
-      "-ScriptPath",
-      WINDOWS_SCRIPT,
-      "-ApiBase",
-      badShaServer.baseUrl,
-      "-Version",
-      "latest",
-      "-CaptureFile",
-      badCapture,
-      "-ArgsLogFile",
-      argsLogFile,
-    ]);
+    const badRes = await runAsync(
+      psBin,
+      [
+        "-NoProfile",
+        "-File",
+        harnessScript,
+        "-ScriptPath",
+        WINDOWS_SCRIPT,
+        "-ApiBase",
+        badShaServer.baseUrl,
+        "-Version",
+        "latest",
+      ],
+      {
+        env: {
+          ...psTestEnv,
+          BUGLE_TEST_CAPTURE_FILE: badCapture,
+        },
+      }
+    );
     assert.notEqual(badRes.status, 0);
     assert.match(badRes.stderr + badRes.stdout, /SHA-256 checksum mismatch/);
     assert.equal(fs.existsSync(badCapture), false);
