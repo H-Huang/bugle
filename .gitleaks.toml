@@ -1,0 +1,14 @@
+title = "Bugle Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Docs/README prose describing Private/Incognito browser window exclusions (false positive for generic-api-key near 'password')"
+paths = [
+  '''\.(md|mdx|html)$''',
+]
+regexTarget = "line"
+regexes = [
+  '''Private/Incognito''',
+]

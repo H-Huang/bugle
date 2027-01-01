@@ -35,4 +35,10 @@ while read -r _local_ref local_sha _remote_ref remote_sha; do
   fi
 
   node "${CHECKER}" --range "${RANGE}"
+
+  if command -v gitleaks >/dev/null 2>&1; then
+    gitleaks git --log-opts="${RANGE}" --no-banner --redact "${REPO_ROOT}"
+  else
+    echo "pre-push: tip — install gitleaks (brew install gitleaks) to run local secret scanning before push." >&2
+  fi
 done
