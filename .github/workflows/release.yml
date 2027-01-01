@@ -159,7 +159,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --filter desktop --frozen-lockfile
       - run: pnpm brand:check
-      - run: node --test scripts/__tests__/release-scripts.test.mjs
+      - run: pnpm release:test
       - run: pnpm --filter desktop typecheck
       - run: pnpm --filter desktop test
       - run: pnpm --filter desktop build

@@ -23,6 +23,7 @@ jobs:
     outputs:
       frontend: ${{ steps.filter.outputs.frontend }}
       docs: ${{ steps.filter.outputs.docs }}
+      release_scripts: ${{ steps.filter.outputs.release_scripts }}
       python: ${{ steps.filter.outputs.python }}
       rust: ${{ steps.filter.outputs.rust }}
       llm_worker: ${{ steps.filter.outputs.llm_worker }}
@@ -60,6 +61,15 @@ jobs:
               - 'scripts/sync-brand.mjs'
               - 'package.json'
               - 'pnpm-lock.yaml'
+              - '.github/workflows/ci.yml'
+            release_scripts:
+              - 'scripts/**'
+              - 'README.md'
+              - 'apps/docs/src/content/docs/index.mdx'
+              - 'docs/index.html'
+              - 'docs/app.js'
+              - 'package.json'
+              - '.github/workflows/release.yml'
               - '.github/workflows/ci.yml'
             python:
               - 'tools/voice-lora/**'
@@ -175,6 +185,19 @@ jobs:
       - run: pnpm install --filter @bugle/docs --frozen-lockfile
       - run: pnpm guide:check
       - run: pnpm guide:build
+
+  release-scripts:
+    name: Release & Installer Scripts (Node + PowerShell Tests)
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.release_scripts == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run release & installer regression suite
+        run: node --test scripts/__tests__/*.test.mjs
 
   python-lora:
     name: Personal LoRA Pipeline (pytest)

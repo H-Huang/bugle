@@ -13,6 +13,8 @@
 set -euo pipefail
 
 REPO="${BUGLE_REPO:-${COMPUTER_HUD_REPO:-H-Huang/bugle}}"
+API_BASE="${BUGLE_API_BASE:-https://api.github.com}"
+DOWNLOAD_BASE="${BUGLE_DOWNLOAD_BASE:-https://github.com}"
 VERSION="latest"
 FORMAT="${BUGLE_LINUX_FORMAT:-auto}"
 
@@ -96,7 +98,7 @@ esac
 # Resolve --beta / --nightly via their rolling updater manifest's version tag.
 if [[ "$VERSION" == "--beta" || "$VERSION" == "beta" || "$VERSION" == "--nightly" || "$VERSION" == "nightly" ]]; then
   CHANNEL="${VERSION#--}"
-  MANIFEST_URL="https://github.com/${REPO}/releases/download/${CHANNEL}/latest.json"
+  MANIFEST_URL="${DOWNLOAD_BASE}/${REPO}/releases/download/${CHANNEL}/latest.json"
   echo "==> Resolving latest ${CHANNEL} release..."
   MANIFEST_JSON="$(curl -fsSL "$MANIFEST_URL" 2>/dev/null || true)"
   RESOLVED_VER="$(
@@ -113,9 +115,9 @@ if [[ "$VERSION" == "--beta" || "$VERSION" == "beta" || "$VERSION" == "--nightly
 fi
 
 if [[ "$VERSION" == "latest" ]]; then
-  API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+  API_URL="${API_BASE}/repos/${REPO}/releases/latest"
 else
-  API_URL="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
+  API_URL="${API_BASE}/repos/${REPO}/releases/tags/${VERSION}"
 fi
 
 echo "==> Looking up Bugle release (${VERSION}, linux ${ARCH}, ${FORMAT})..."
@@ -143,6 +145,7 @@ fi
 CHECKSUMS_URL="$(extract_download_url "SHA256SUMS.txt")"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bugle-install.XXXXXX")"
+chmod 755 "$TMP_DIR"
 ASSET_NAME="$(basename "$ASSET_URL")"
 ASSET_PATH="${TMP_DIR}/${ASSET_NAME}"
 

@@ -64,7 +64,7 @@
     "brand:social": "node ./scripts/generate-social-preview.mjs",
     "updater:keygen": "node ./scripts/updater-keygen.mjs",
     "release:bump": "node ./scripts/bump-version.mjs",
-    "release:test": "node --test scripts/__tests__/release-scripts.test.mjs",
+    "release:test": "node --test scripts/__tests__/*.test.mjs",
     "rc:check": "node ./scripts/check-rc.mjs",
     "mcp:stats": "node ./scripts/mcp-stats.mjs",
     "prune:target": "./scripts/prune-target.sh",

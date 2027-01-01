@@ -20,6 +20,8 @@
 param(
   [string]$Version = $(if ($env:BUGLE_VERSION) { $env:BUGLE_VERSION } else { "latest" }),
   [string]$Repo = $(if ($env:BUGLE_REPO) { $env:BUGLE_REPO } else { "H-Huang/bugle" }),
+  [string]$ApiBase = $(if ($env:BUGLE_API_BASE) { $env:BUGLE_API_BASE } else { "https://api.github.com" }),
+  [string]$DownloadBase = $(if ($env:BUGLE_DOWNLOAD_BASE) { $env:BUGLE_DOWNLOAD_BASE } else { "https://github.com" }),
   [switch]$Silent
 )
 
@@ -43,10 +45,13 @@ $headers = @{
   "User-Agent" = "bugle-windows-installer"
 }
 
+$apiBaseTrimmed = $ApiBase.TrimEnd("/")
+$downloadBaseTrimmed = $DownloadBase.TrimEnd("/")
+
 $normalizedVersion = $Version.Trim()
 if ($normalizedVersion -match '^(--)?(beta|nightly)$') {
   $channel = $Matches[2]
-  $manifestUrl = "https://github.com/$Repo/releases/download/$channel/latest.json"
+  $manifestUrl = "$downloadBaseTrimmed/$Repo/releases/download/$channel/latest.json"
   Write-Host "==> Resolving latest $channel release..."
   $manifest = Invoke-RestMethod -Uri $manifestUrl -Headers $headers
   if (-not $manifest.version) {
@@ -60,9 +65,9 @@ if ($normalizedVersion -match '^(--)?(beta|nightly)$') {
 }
 
 $apiUrl = if ($normalizedVersion -eq "latest") {
-  "https://api.github.com/repos/$Repo/releases/latest"
+  "$apiBaseTrimmed/repos/$Repo/releases/latest"
 } else {
-  "https://api.github.com/repos/$Repo/releases/tags/$normalizedVersion"
+  "$apiBaseTrimmed/repos/$Repo/releases/tags/$normalizedVersion"
 }
 
 Write-Host "==> Looking up Bugle release ($normalizedVersion, windows x64)..."
@@ -113,7 +118,9 @@ try {
     }
   }
 
-  Unblock-File -Path $installerPath -ErrorAction SilentlyContinue
+  if (Get-Command Unblock-File -ErrorAction SilentlyContinue) {
+    Unblock-File -Path $installerPath -ErrorAction SilentlyContinue
+  }
 
   Write-Host "==> Launching Bugle installer..."
   $procArgs = if ($Silent) { @("/S") } else { @() }

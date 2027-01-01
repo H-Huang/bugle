@@ -11,6 +11,8 @@
 set -euo pipefail
 
 REPO="${BUGLE_REPO:-${COMPUTER_HUD_REPO:-H-Huang/bugle}}"
+API_BASE="${BUGLE_API_BASE:-https://api.github.com}"
+DOWNLOAD_BASE="${BUGLE_DOWNLOAD_BASE:-https://github.com}"
 APP_NAME="Bugle.app"
 VERSION="${1:-latest}"
 
@@ -41,7 +43,7 @@ esac
 # Resolve --beta / --nightly via their rolling updater manifest's version tag.
 if [[ "$VERSION" == "--beta" || "$VERSION" == "beta" || "$VERSION" == "--nightly" || "$VERSION" == "nightly" ]]; then
   CHANNEL="${VERSION#--}"
-  MANIFEST_URL="https://github.com/${REPO}/releases/download/${CHANNEL}/latest.json"
+  MANIFEST_URL="${DOWNLOAD_BASE}/${REPO}/releases/download/${CHANNEL}/latest.json"
   echo "==> Resolving latest ${CHANNEL} release..."
   MANIFEST_JSON="$(curl -fsSL "$MANIFEST_URL" 2>/dev/null || true)"
   RESOLVED_VER="$(
@@ -58,9 +60,9 @@ if [[ "$VERSION" == "--beta" || "$VERSION" == "beta" || "$VERSION" == "--nightly
 fi
 
 if [[ "$VERSION" == "latest" ]]; then
-  API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+  API_URL="${API_BASE}/repos/${REPO}/releases/latest"
 else
-  API_URL="https://api.github.com/repos/${REPO}/releases/tags/${VERSION}"
+  API_URL="${API_BASE}/repos/${REPO}/releases/tags/${VERSION}"
 fi
 
 echo "==> Looking up Bugle release (${VERSION}, ${ARCH})..."
@@ -135,10 +137,15 @@ if [[ -z "$SRC_APP" || ! -d "$SRC_APP" ]]; then
   exit 1
 fi
 
-INSTALL_DIR="/Applications"
-if [[ ! -w "$INSTALL_DIR" ]]; then
-  INSTALL_DIR="${HOME}/Applications"
+if [[ -n "${BUGLE_INSTALL_DIR:-}" ]]; then
+  INSTALL_DIR="$BUGLE_INSTALL_DIR"
   mkdir -p "$INSTALL_DIR"
+else
+  INSTALL_DIR="/Applications"
+  if [[ ! -w "$INSTALL_DIR" ]]; then
+    INSTALL_DIR="${HOME}/Applications"
+    mkdir -p "$INSTALL_DIR"
+  fi
 fi
 DEST_APP="${INSTALL_DIR}/${APP_NAME}"
 
