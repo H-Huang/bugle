@@ -1069,7 +1069,7 @@
     macos: {
       label: "Download for macOS",
       ext: ".dmg",
-      sub: "macOS 13+ · Apple Silicon & Intel",
+      sub: "macOS 13+ · Apple Silicon",
     },
     windows: {
       label: "Download for Windows",
@@ -1117,25 +1117,21 @@
       }
 
       const macArm = findAsset(assets, [/aarch64.*\.dmg$/i, /arm64.*\.dmg$/i, /universal.*\.dmg$/i, /\.dmg$/i]);
-      const macIntel = findAsset(assets, [/x64.*\.dmg$/i, /x86_64.*\.dmg$/i, /universal.*\.dmg$/i, /\.dmg$/i]);
       const winExe = findAsset(assets, [/setup\.exe$/i, /\.exe$/i]);
-      const winMsi = findAsset(assets, [/\.msi$/i]);
       const linuxAppImage = findAsset(assets, [/\.AppImage$/i]);
       const linuxDeb = findAsset(assets, [/\.deb$/i]);
 
       setLink("dl-mac-arm", macArm);
-      setLink("dl-mac-intel", macIntel);
       setLink("dl-win-exe", winExe);
-      setLink("dl-win-msi", winMsi);
       setLink("dl-linux-appimage", linuxAppImage);
       setLink("dl-linux-deb", linuxDeb);
 
       const heroAsset =
         detectedOs === "windows"
-          ? winExe || winMsi
+          ? winExe
           : detectedOs === "linux"
             ? linuxAppImage || linuxDeb
-            : macArm || macIntel;
+            : macArm;
 
       if (heroBtn) {
         heroBtn.href = heroAsset ? heroAsset.browser_download_url : (release.html_url || RELEASES_FALLBACK);

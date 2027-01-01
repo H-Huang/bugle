@@ -226,18 +226,21 @@ jobs:
           - platform: macos-latest
             platform_key: darwin-aarch64
             target: aarch64-apple-darwin
+            bundles: app,dmg
             bundle_dir: target/aarch64-apple-darwin/release/bundle
             ort_cache_path: ~/Library/Caches/ort.pyke.io
             label: macOS (Apple Silicon)
           - platform: ubuntu-24.04
             platform_key: linux-x86_64
             target: ""
+            bundles: appimage,deb
             bundle_dir: target/release/bundle
             ort_cache_path: ~/.cache/ort.pyke.io
             label: Linux (x64)
           - platform: windows-latest
             platform_key: windows-x86_64
             target: ""
+            bundles: nsis
             bundle_dir: target/release/bundle
             ort_cache_path: ~/AppData/Local/ort.pyke.io
             label: Windows (x64)
@@ -343,6 +346,7 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
           BUILD_TARGET: ${{ matrix.target }}
+          BUILD_BUNDLES: ${{ matrix.bundles }}
           # Tauri v2 signed updater keypair (stored in `release-signing` Environment).
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -379,8 +383,13 @@ jobs:
           if [[ -n "$BUILD_TARGET" ]]; then
             TARGET_ARGS=(--target "$BUILD_TARGET")
           fi
+          BUNDLE_ARGS=()
+          if [[ -n "$BUILD_BUNDLES" ]]; then
+            BUNDLE_ARGS=(--bundles "$BUILD_BUNDLES")
+          fi
           pnpm --filter desktop tauri build --ci \
             "${TARGET_ARGS[@]}" \
+            "${BUNDLE_ARGS[@]}" \
             --config src-tauri/tauri.bundle.conf.json \
             --config src-tauri/tauri.updater.conf.json
 
@@ -432,6 +441,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           HAS_APPLE_SIGNING: ${{ secrets.APPLE_SIGNING_IDENTITY != '' }}
         run: |
           set -euo pipefail
@@ -451,28 +461,39 @@ jobs:
             MACOS_UNSIGNED_NOTE=$'\n- **macOS (unsigned alpha build):** If macOS shows an unverified/damaged warning on manual DMG install, run once in Terminal (the 1-line installer above handles this automatically):\n  ```bash\n  xattr -cr "/Applications/Bugle.app"\n  ```\n  *(Or open **System Settings → Privacy & Security** and click **Open Anyway**.)*'
           fi
 
+          BASE_DL="https://github.com/${REPO}/releases/download/${TAG}"
           cat > /tmp/release-body.md <<EOF
-          ## Bugle ${TAG}
+          ## Downloads
 
-          ${GENERATED_NOTES}
+          | Platform | Installer |
+          | --- | --- |
+          | **macOS** *(Apple Silicon, macOS 13+)* | [**Bugle_${VERSION}_aarch64.dmg**](${BASE_DL}/Bugle_${VERSION}_aarch64.dmg) |
+          | **Windows** *(x64)* | [**Bugle_${VERSION}_x64-setup.exe**](${BASE_DL}/Bugle_${VERSION}_x64-setup.exe) |
+          | **Linux** *(x64)* | [**Bugle_${VERSION}_amd64.AppImage**](${BASE_DL}/Bugle_${VERSION}_amd64.AppImage) · [**.deb**](${BASE_DL}/Bugle_${VERSION}_amd64.deb) |
+
+          *(Existing installs update automatically via **Settings → Updates & Versions**. Checksums in [\`SHA256SUMS.txt\`](${BASE_DL}/SHA256SUMS.txt).)*
+
+          ### Quick Install (1-line installers)
+          - **macOS (Apple Silicon):**
+            \`\`\`bash
+            curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install-macos.sh | bash
+            \`\`\`
+          - **Linux (x64):**
+            \`\`\`bash
+            curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install-linux.sh | bash
+            \`\`\`
+          - **Windows (x64, PowerShell):**
+            \`\`\`powershell
+            irm https://raw.githubusercontent.com/${REPO}/main/scripts/install-windows.ps1 | iex
+            \`\`\`
+
+          ### First-Launch Notes
+          - **Local models:** Speech and local AI models download automatically on first launch — no API key required.${MACOS_UNSIGNED_NOTE}
+          - **Windows (unsigned build):** If SmartScreen appears, click **More info → Run anyway**.
 
           ---
 
-          ### Downloads
-          - **macOS (Apple Silicon, macOS 13+):** \`*_aarch64.dmg\`
-          - **Windows (x64):** \`*-setup.exe\` or \`*_x64_en-US.msi\`
-          - **Linux (x64):** \`*_amd64.AppImage\` or \`*_amd64.deb\`
-          - **Checksums:** \`SHA256SUMS.txt\`
-
-          ### Quick Install on macOS (1-line installer)
-          \`\`\`bash
-          curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install-macos.sh | bash
-          \`\`\`
-
-          ### First-Launch Notes
-          - **In-app updates:** Existing installs can update directly from **Settings → Updates & Versions**.
-          - **Local models:** Speech and local AI models download automatically on first launch — no API key required.${MACOS_UNSIGNED_NOTE}
-          - **Windows (unsigned build):** If SmartScreen appears, click **More info → Run anyway**.
+          ${GENERATED_NOTES}
           EOF
 
       - name: Assemble & validate latest.json and SHA256SUMS.txt
@@ -501,13 +522,13 @@ jobs:
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release edit "$TAG" --repo "$REPO" \
               --draft \
-              --title "Bugle ${TAG}" \
+              --title "${TAG}" \
               --notes-file /tmp/release-body.md
             gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
           else
             CREATE_ARGS=(
               --draft
-              --title "Bugle ${TAG}"
+              --title "${TAG}"
               --notes-file /tmp/release-body.md
             )
             if [[ "$PRERELEASE" == "true" ]]; then

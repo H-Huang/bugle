@@ -215,7 +215,7 @@ export function collectPlatformAssets(opts) {
       const sigPath = `${tarGz}.sig`;
       const sig = readSig(sigPath);
       if (sig) {
-        copyAsset(sigPath, outDir, `${destTarName}.sig`);
+        // Signature is embedded inline in `latest.json` — no need to upload standalone `.sig` files.
         platforms[platformKey] = { file: destTarName, signature: sig };
         platforms[`${platformKey}-app`] = { file: destTarName, signature: sig };
       }
@@ -228,14 +228,13 @@ export function collectPlatformAssets(opts) {
 
     let primaryUpdater = null;
     for (const f of listFiles(appImageDir)) {
-      if (f.endsWith(".AppImage") || f.endsWith(".AppImage.tar.gz") || f.endsWith(".sig")) {
+      if (f.endsWith(".AppImage") || f.endsWith(".AppImage.tar.gz")) {
         const name = copyAsset(f, outDir);
-        if (f.endsWith(".AppImage")) {
-          const sig = readSig(`${f}.sig`);
-          if (sig) primaryUpdater = { file: name, signature: sig };
-        } else if (f.endsWith(".AppImage.tar.gz") && !primaryUpdater) {
-          const sig = readSig(`${f}.sig`);
-          if (sig) primaryUpdater = { file: name, signature: sig };
+        const sig = readSig(`${f}.sig`);
+        if (f.endsWith(".AppImage") && sig) {
+          primaryUpdater = { file: name, signature: sig };
+        } else if (f.endsWith(".AppImage.tar.gz") && sig && !primaryUpdater) {
+          primaryUpdater = { file: name, signature: sig };
         }
       }
     }
@@ -245,15 +244,13 @@ export function collectPlatformAssets(opts) {
     }
 
     for (const f of listFiles(debDir)) {
-      if (f.endsWith(".deb") || f.endsWith(".deb.sig")) {
+      if (f.endsWith(".deb")) {
         const name = copyAsset(f, outDir);
-        if (f.endsWith(".deb")) {
-          const sig = readSig(`${f}.sig`);
-          if (sig) {
-            platforms["linux-x86_64-deb"] = { file: name, signature: sig };
-            if (!platforms["linux-x86_64"]) {
-              platforms["linux-x86_64"] = { file: name, signature: sig };
-            }
+        const sig = readSig(`${f}.sig`);
+        if (sig) {
+          platforms["linux-x86_64-deb"] = { file: name, signature: sig };
+          if (!platforms["linux-x86_64"]) {
+            platforms["linux-x86_64"] = { file: name, signature: sig };
           }
         }
       }
@@ -262,34 +259,18 @@ export function collectPlatformAssets(opts) {
     if (!skipSidecarVerify) verifyWindowsBundle(bundleDir, stagedBinariesDir);
 
     const nsisDir = path.join(bundleDir, "nsis");
-    const msiDir = path.join(bundleDir, "msi");
 
+    // Ship a single modern Windows installer (NSIS `-setup.exe`) rather than duplicating MSI.
     let nsisUpdater = null;
     for (const f of listFiles(nsisDir)) {
       const lower = f.toLowerCase();
-      if (lower.endsWith(".exe") || lower.endsWith(".nsis.zip") || lower.endsWith(".sig")) {
+      if (lower.endsWith(".exe") || lower.endsWith(".nsis.zip")) {
         const name = copyAsset(f, outDir);
-        if (lower.endsWith(".exe")) {
-          const sig = readSig(`${f}.sig`);
-          if (sig) nsisUpdater = { file: name, signature: sig };
-        } else if (lower.endsWith(".nsis.zip") && !nsisUpdater) {
-          const sig = readSig(`${f}.sig`);
-          if (sig) nsisUpdater = { file: name, signature: sig };
-        }
-      }
-    }
-
-    let msiUpdater = null;
-    for (const f of listFiles(msiDir)) {
-      const lower = f.toLowerCase();
-      if (lower.endsWith(".msi") || lower.endsWith(".msi.zip") || lower.endsWith(".sig")) {
-        const name = copyAsset(f, outDir);
-        if (lower.endsWith(".msi")) {
-          const sig = readSig(`${f}.sig`);
-          if (sig) msiUpdater = { file: name, signature: sig };
-        } else if (lower.endsWith(".msi.zip") && !msiUpdater) {
-          const sig = readSig(`${f}.sig`);
-          if (sig) msiUpdater = { file: name, signature: sig };
+        const sig = readSig(`${f}.sig`);
+        if (lower.endsWith(".exe") && sig) {
+          nsisUpdater = { file: name, signature: sig };
+        } else if (lower.endsWith(".nsis.zip") && sig && !nsisUpdater) {
+          nsisUpdater = { file: name, signature: sig };
         }
       }
     }
@@ -297,12 +278,6 @@ export function collectPlatformAssets(opts) {
     if (nsisUpdater) {
       platforms["windows-x86_64"] = nsisUpdater;
       platforms["windows-x86_64-nsis"] = nsisUpdater;
-    }
-    if (msiUpdater) {
-      platforms["windows-x86_64-msi"] = msiUpdater;
-      if (!platforms["windows-x86_64"]) {
-        platforms["windows-x86_64"] = msiUpdater;
-      }
     }
   } else {
     throw new Error(`Unsupported --platform-key: ${platformKey}`);

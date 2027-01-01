@@ -29,48 +29,23 @@ Runs **100% on-device** — no account, no API key, no meeting bots, and zero te
 
 ---
 
-## What It Feels Like in Practice
-
-| Workflow | What Bugle Does |
-| --- | --- |
-| **Hands-Free Voice Coding** | Speak naturally into any terminal, editor, or chat box with **Always-On Voice Type** (local streaming speech-to-text), **Smart Turn** auto-submit, **Switch-to-Submit** across panes/windows, and **Owner Voice Lock** to ignore background voices. |
-| **Zero Copy-Paste Agent Context (Local MCP)** | Say *"fix the 401 I just hit in Chrome"*—your coding agent pulls your active window, recent screen moments, errors, and call notes straight from Bugle's loopback MCP server without pasting logs or screenshots. |
-| **Multi-Agent Attention Queue** | Running parallel coding agents across **Orca**, **Claude Code**, **Codex**, or **Antigravity**? Triage waiting threads, approvals, and errors from one floating strip and jump straight back to the exact pane. |
-| **Invisible Call Copilot & Rolling Recall** | Bot-free local call transcription with speaker labels and 1-click *Explain / Critique / Reply* lenses—hidden from screen shares in **Ghost Mode**. Plus automatic **Return Recaps**, retroactive **dashcam clips**, and **Highlight-to-Explain** anywhere on screen. |
-
----
-
-## Privacy & Local-First Guarantees
-
-| Guarantee | Details |
-| --- | --- |
-| **100% On-Device by Default** | Local speech (**Parakeet TDT** for English, **Whisper** for multilingual) and embedded local AI models run directly on your CPU/GPU. Cloud LLM keys (OpenAI, Anthropic, Gemini, Ollama) are strictly opt-in. |
-| **Bounded Rolling Memory** | Dashcam frames and transcripts live in auto-pruned local SQLite with configurable caps and 1-click wipe in **Settings → My Data**. |
-| **Built-In Privacy Guard** | Automatically pauses capture in password managers, Private/Incognito windows, OS secure password fields, and custom excluded apps. |
-| **Loopback-Only MCP (`127.0.0.1`)** | The MCP server binds strictly to localhost with bearer-token auth—never exposed to your network, zero accounts, zero telemetry. |
-
-See [Privacy, Security & Permissions ↗](https://h-huang.github.io/bugle/guide/reference/privacy-and-security/) for full details.
-
----
-
-## Connect Your Coding Agents (MCP)
-
-Open **Settings → Agents & MCP** inside Bugle and flip the 1-click switch for **Claude Code**, **Cursor**, **Codex**, or **Antigravity**. Bugle configures the local MCP server (`127.0.0.1`) and auto-context instructions automatically.
-
-See the [MCP Tools Reference ↗](https://h-huang.github.io/bugle/guide/integrations/mcp-tools/) and [Supported Coding Agents ↗](https://h-huang.github.io/bugle/guide/integrations/supported-agents/) for setup details.
-
----
-
 ## Install on Your Computer
 
-Download prebuilt installers for **macOS** (`.dmg`), **Windows** (`.exe` / `.msi`), and **Linux** (`.AppImage` / `.deb`) from **[GitHub Releases](https://github.com/H-Huang/bugle/releases/latest)** or the **[landing page](https://h-huang.github.io/bugle/#download)**.
+Download prebuilt installers for **macOS** (Apple Silicon `.dmg`), **Windows** (`-setup.exe`), and **Linux** (`.AppImage` / `.deb`) from **[GitHub Releases](https://github.com/H-Huang/bugle/releases/latest)** or the **[landing page](https://h-huang.github.io/bugle/#download)**, or install in one command:
 
-### Quick Install (macOS Prebuilt Release)
-
-Install or update in one command (picks Apple Silicon or Intel automatically, copies to `/Applications`, and clears Gatekeeper quarantine):
-
+**macOS** *(Apple Silicon, macOS 13+ — downloads `.dmg`, verifies SHA-256, installs to `/Applications`, clears quarantine)*:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/H-Huang/bugle/main/scripts/install-macos.sh | bash
+```
+
+**Linux** *(x64 — verifies SHA-256 and installs `.deb` on Debian/Ubuntu or `.AppImage` to `~/.local/bin/bugle`)*:
+```bash
+curl -fsSL https://raw.githubusercontent.com/H-Huang/bugle/main/scripts/install-linux.sh | bash
+```
+
+**Windows** *(x64, PowerShell — verifies SHA-256, unblocks, and launches `-setup.exe`)*:
+```powershell
+irm https://raw.githubusercontent.com/H-Huang/bugle/main/scripts/install-windows.ps1 | iex
 ```
 
 ### First Launch
@@ -128,7 +103,7 @@ open "/Applications/Bugle.app"
 ```bash
 pnpm build
 ```
-*(Outputs `.exe`/`.msi` on Windows or `.AppImage`/`.deb` on Linux inside `target/release/bundle/`.)*
+*(Outputs `.exe` on Windows or `.AppImage`/`.deb` on Linux inside `target/release/bundle/`.)*
 
 **Run in dev mode (any OS):**
 ```bash
@@ -142,6 +117,38 @@ cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml --featur
 ```
 
 </details>
+
+---
+
+## What It Feels Like in Practice
+
+| Workflow | What Bugle Does |
+| --- | --- |
+| **Hands-Free Voice Coding** | Speak naturally into any terminal, editor, or chat box with **Always-On Voice Type** (local streaming speech-to-text), **Smart Turn** auto-submit, **Switch-to-Submit** across panes/windows, and **Owner Voice Lock** to ignore background voices. |
+| **Zero Copy-Paste Agent Context (Local MCP)** | Say *"fix the 401 I just hit in Chrome"*—your coding agent pulls your active window, recent screen moments, errors, and call notes straight from Bugle's loopback MCP server without pasting logs or screenshots. |
+| **Multi-Agent Attention Queue** | Running parallel coding agents across **Orca**, **Claude Code**, **Codex**, or **Antigravity**? Triage waiting threads, approvals, and errors from one floating strip and jump straight back to the exact pane. |
+| **Invisible Call Copilot & Rolling Recall** | Bot-free local call transcription with speaker labels and 1-click *Explain / Critique / Reply* lenses—hidden from screen shares in **Ghost Mode**. Plus automatic **Return Recaps**, retroactive **dashcam clips**, and **Highlight-to-Explain** anywhere on screen. |
+
+---
+
+## Connect Your Coding Agents (MCP)
+
+Open **Settings → Agents & MCP** inside Bugle and flip the 1-click switch for **Claude Code**, **Cursor**, **Codex**, or **Antigravity**. Bugle configures the local MCP server (`127.0.0.1`) and auto-context instructions automatically.
+
+See the [MCP Tools Reference ↗](https://h-huang.github.io/bugle/guide/integrations/mcp-tools/) and [Supported Coding Agents ↗](https://h-huang.github.io/bugle/guide/integrations/supported-agents/) for setup details.
+
+---
+
+## Privacy & Local-First Guarantees
+
+| Guarantee | Details |
+| --- | --- |
+| **100% On-Device by Default** | Local speech (**Parakeet TDT** for English, **Whisper** for multilingual) and embedded local AI models run directly on your CPU/GPU. Cloud LLM keys (OpenAI, Anthropic, Gemini, Ollama) are strictly opt-in. |
+| **Bounded Rolling Memory** | Dashcam frames and transcripts live in auto-pruned local SQLite with configurable caps and 1-click wipe in **Settings → My Data**. |
+| **Built-In Privacy Guard** | Automatically pauses capture in password managers, Private/Incognito windows, OS secure password fields, and custom excluded apps. |
+| **Loopback-Only MCP (`127.0.0.1`)** | The MCP server binds strictly to localhost with bearer-token auth—never exposed to your network, zero accounts, zero telemetry. |
+
+See [Privacy, Security & Permissions ↗](https://h-huang.github.io/bugle/guide/reference/privacy-and-security/) for full details.
 
 ---
 

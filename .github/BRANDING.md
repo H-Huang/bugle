@@ -55,6 +55,6 @@ If you transfer the repo (e.g., `H-Huang/bugle` → `org-name/bugle`) or rename 
 2. Update repository/homepage/release URLs in:
    - [`package.json`](../package.json), [`Cargo.toml`](../Cargo.toml), [`apps/desktop/src-tauri/tauri.conf.json`](../apps/desktop/src-tauri/tauri.conf.json) (updater `endpoints`)
    - [`README.md`](../README.md), [`docs/index.html`](../docs/index.html) (including `og:image` / `twitter:image`), [`apps/docs/`](../apps/docs/), [`.github/ISSUE_TEMPLATE/config.yml`](ISSUE_TEMPLATE/config.yml)
-   - [`scripts/install-macos.sh`](../scripts/install-macos.sh) (`BUGLE_REPO` default)
+   - [`scripts/install-macos.sh`](../scripts/install-macos.sh), [`scripts/install-linux.sh`](../scripts/install-linux.sh), [`scripts/install-windows.ps1`](../scripts/install-windows.ps1) (`BUGLE_REPO` default)
 3. Regenerate the social preview card with `pnpm brand:social` and re-upload [`docs/social-preview.png`](../docs/social-preview.png) in **Settings → General → Social preview**.
 4. Verify `pnpm brand:check` and `pnpm guide:check` pass, and ensure the `bugle-ci-linux` GHCR package under the new owner/org is set to **Public** so external fork PRs can run Linux CI.

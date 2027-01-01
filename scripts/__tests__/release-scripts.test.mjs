@@ -144,14 +144,17 @@ test("collectPlatformAssets + assembleReleaseManifest builds collision-free late
       manifest.platforms["windows-x86_64"].url,
       "https://github.com/H-Huang/bugle/releases/download/v0.2.0/Bugle_0.2.0_x64-setup.exe"
     );
-    assert.ok(manifest.platforms["windows-x86_64-msi"]);
+    assert.ok(manifest.platforms["windows-x86_64-nsis"]);
+    assert.equal(manifest.platforms["windows-x86_64-msi"], undefined);
 
-    // Verify fragment cleanup and SHA256SUMS.txt integrity.
+    // Verify fragment cleanup, no standalone .sig or .msi clutter, and SHA256SUMS.txt integrity.
     const remaining = fs.readdirSync(outDir);
     assert.ok(!remaining.some((f) => f.endsWith(".fragment.json")));
+    assert.ok(!remaining.some((f) => f.endsWith(".sig")), "standalone .sig files should not be uploaded");
+    assert.ok(!remaining.some((f) => f.endsWith(".msi")), "duplicate .msi installer should not be uploaded");
     assert.ok(remaining.includes("latest.json"));
     assert.ok(remaining.includes("SHA256SUMS.txt"));
-    assert.ok(checksumLines.length >= 10);
+    assert.equal(checksumLines.length, 7);
 
     const expectedDmgHash = crypto.createHash("sha256").update("dmg-darwin-aarch64").digest("hex");
     assert.ok(
