@@ -2712,9 +2712,14 @@ fn is_valid_ambiguous_ending(
             "log", "move", "pass", "power", "press", "push", "read", "roll", "sign", "stay",
             "switch", "tag", "turn",
         ];
-        const SEPARABLE_IN_ON_VERBS: &[&str] = &[
-            "check", "dial", "fill", "keep", "leave", "lock", "log", "pass", "plug", "power",
-            "sign", "switch", "turn",
+        const SEPARABLE_IN_VERBS: &[&str] = &[
+            "bake", "bring", "check", "dial", "factor", "fill", "fit", "fold", "hand", "hook",
+            "keep", "leave", "let", "link", "lock", "log", "merge", "mix", "pass", "patch",
+            "pipe", "plug", "sign", "slot", "splice", "swap", "tie", "turn", "wire",
+        ];
+        const SEPARABLE_ON_VERBS: &[&str] = &[
+            "bolt", "bring", "clip", "hook", "keep", "layer", "leave", "log", "pass", "power",
+            "sign", "snap", "strap", "switch", "tack", "try", "turn",
         ];
         let phrasal_table = if last == "in" {
             PHRASAL_IN_VERBS
@@ -2724,14 +2729,41 @@ fn is_valid_ambiguous_ending(
         if matches_verb_lemma(prev, |w| phrasal_table.contains(&w)) {
             return true;
         }
-        // Separable phrasal verb with pronoun object: "turn it on", "turned that on", "logged me in".
+        let separable_table = if last == "in" {
+            SEPARABLE_IN_VERBS
+        } else {
+            SEPARABLE_ON_VERBS
+        };
+        // Separable phrasal verb with personal or indefinite pronoun object:
+        // "turn it on", "turned that on", "logged me in", "checked something in", "link it in".
         if n >= 3
             && matches!(
                 prev,
-                "it" | "that" | "this" | "them" | "me" | "us" | "him" | "her"
+                "it" | "that"
+                    | "this"
+                    | "them"
+                    | "me"
+                    | "us"
+                    | "him"
+                    | "her"
+                    | "something"
+                    | "anything"
+                    | "everything"
+                    | "nothing"
+                    | "someone"
+                    | "anyone"
+                    | "everyone"
+                    | "one"
+                    | "all"
+                    | "both"
+                    | "some"
+                    | "mine"
+                    | "yours"
+                    | "ours"
+                    | "theirs"
             )
             && matches_verb_lemma(final_sentence[n - 3].as_str(), |w| {
-                SEPARABLE_IN_ON_VERBS.contains(&w)
+                separable_table.contains(&w)
             })
         {
             return true;
@@ -3586,6 +3618,95 @@ pub fn transcript_with_streaming_terminal_punct(
     }
 }
 
+/// Returns true when a trailing `"a"` token functions as an enumerated label, grade, or letter
+/// identifier (`"option A"`, `"plan A"`, `"let's do A"`, `"I got an A"`) rather than an
+/// incomplete pre-nominal indefinite article (`"give me a"`, `"let's test a"`, `"this is a"`).
+fn is_enumerated_letter_a(final_sentence: &[String], trimmed: &str) -> bool {
+    let n = final_sentence.len();
+    if n < 2 || final_sentence[n - 1].as_str() != "a" {
+        return false;
+    }
+    let prev = final_sentence[n - 2].as_str();
+
+    // Unambiguous post-nominal classifiers (non-transitive-verb nouns + `"an"` as in
+    // `"got an A"`), which recognize enumerated `"option a"` even if STT lowercases the letter.
+    const UNAMBIGUOUS_ENUMERATED_A_PREDECESSORS: &[&str] = &[
+        "an",
+        "option",
+        "section",
+        "tier",
+        "phase",
+        "version",
+        "variant",
+        "choice",
+        "approach",
+        "appendix",
+        "column",
+        "row",
+        "item",
+        "category",
+        "priority",
+        "module",
+        "panel",
+        "scenario",
+        "proposal",
+        "strategy",
+        "solution",
+        "candidate",
+        "method",
+        "letter",
+        "side",
+        "zone",
+        "lane",
+        "slot",
+        "node",
+        "path",
+        "team",
+        "class",
+        "level",
+        "mode",
+        "part",
+        "step",
+        "case",
+        "room",
+        "figure",
+        "card",
+        "tab",
+        "window",
+        "button",
+        "gate",
+        "example",
+        "problem",
+        "task",
+        "goal",
+        "band",
+        "line",
+    ];
+    if UNAMBIGUOUS_ENUMERATED_A_PREDECESSORS.contains(&prev) {
+        return true;
+    }
+
+    // Case-preserved standalone uppercase `"A"` inside a mixed-case sentence (handles verb/noun-
+    // ambiguous classifiers like `"plan A"`, `"test A"`, `"grade A"` as well as direct choices
+    // like `"let's do A"`, `"go with A"`, `"pick A"`). Excludes all-caps transcripts (`"THIS IS A"`)
+    // and bare determiners (`"the A"`, `"my A"`) that may precede an unfinished noun/acronym.
+    if matches!(
+        prev,
+        "the" | "a" | "my" | "your" | "our" | "their" | "his" | "her"
+    ) {
+        return false;
+    }
+    if !trimmed.chars().any(|c| c.is_ascii_lowercase()) {
+        return false;
+    }
+    let raw_last = trimmed
+        .split_whitespace()
+        .last()
+        .map(|tok| tok.trim_matches(|c: char| !c.is_alphanumeric()))
+        .unwrap_or("");
+    raw_last == "A"
+}
+
 /// Estimates linguistic completeness of an Ask HUD utterance in `[0.0, 1.0]`.
 ///
 /// - `0.0`: empty or pure filler/backchannel
@@ -3655,8 +3776,11 @@ pub fn syntactic_closure_score(transcript: &str) -> f32 {
         || (final_comma_clause.len() >= 3 && IMPERATIVE_STARTERS.contains(&final_comma_first));
 
     // Hard incomplete trailing word (articles, possessives, pure conjunctions, hesitations):
-    // never let acoustic prosody alone cut off a speaker mid-clause.
-    if HARD_TRAILING_INCOMPLETE_WORDS.contains(&last) {
+    // never let acoustic prosody alone cut off a speaker mid-clause, except when trailing `"A"`
+    // is an enumerated label/identifier (`"option A"`, `"plan A"`, `"let's do A"`).
+    if HARD_TRAILING_INCOMPLETE_WORDS.contains(&last)
+        && !(last == "a" && is_enumerated_letter_a(&final_sentence, trimmed))
+    {
         return 0.18;
     }
 
@@ -6320,6 +6444,136 @@ mod tests {
             assert!(
                 matches!(eval.decision, TurnDecision::WaitMs(_)),
                 "complete utterance `{complete}` should WaitMs, got {eval:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enumerated_letter_a_submits_without_weakening_indefinite_article_hold() {
+        let signals = TurnContextSignals {
+            idle_keyboard_secs: 2.0,
+            speech_duration_secs: 2.5,
+            ..Default::default()
+        };
+
+        // 1. Complete utterances ending on enumerated/letter identifier "A" MUST submit cleanly.
+        for complete in [
+            "Okay, let's see option A.",
+            "Okay, let's see option A",
+            "Okay, let's see option a",
+            "Let's go with plan A.",
+            "Let's go with plan A",
+            "Let's do A.",
+            "Can we pick A?",
+            "Run test A.",
+            "Check section A",
+            "Move to tier A",
+            "I got an A.",
+        ] {
+            let syn = syntactic_closure_score(complete);
+            assert!(
+                syn >= 0.60,
+                "enumerated letter-A utterance `{complete}` must not be treated as article `a`, got {syn}"
+            );
+            let eval = compute_adaptive_turn_score(Some(0.70), complete, &signals);
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "enumerated letter-A utterance `{complete}` should WaitMs, got {eval:?}"
+            );
+            assert_eq!(eval.suppressed_reason, None);
+        }
+
+        // 2. Negative guards: trailing indefinite article "a" (including after verb/noun-ambiguous
+        //    words when lowercase, all-caps transcripts, sentence-initial "A", and bare determiners)
+        //    MUST still hard-Hold as `incomplete_clause`.
+        for incomplete in [
+            "Give me a",
+            "This is a",
+            "We need a",
+            "Let's plan a",
+            "Let's test a",
+            "Let's file a",
+            "Let's draft a",
+            "THIS IS A",
+            "Done. A",
+            "Look at the A",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "trailing article `{incomplete}` must Hold, got {eval:?}"
+            );
+            assert_eq!(
+                eval.suppressed_reason,
+                Some("incomplete_clause"),
+                "expected incomplete_clause for `{incomplete}`, got {eval:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn separable_phrasal_in_on_verbs_accept_indefinite_pronouns_and_particle_specific_verbs() {
+        let signals = TurnContextSignals {
+            idle_keyboard_secs: 2.0,
+            speech_duration_secs: 2.5,
+            ..Default::default()
+        };
+
+        // 1. Complete separable phrasal verbs with personal or indefinite pronoun objects MUST
+        //    score high and submit cleanly (both directly and via sustained-silence override when
+        //    acoustic prosody is flat).
+        for complete in [
+            "Did we fix this already or because we just checked something in?",
+            "Did we fix this already or because we just checked something in",
+            "I'll make it on my own account and then help figure out how to link it in",
+            "Can we wire that in?",
+            "Let's merge everything in",
+            "We should factor something in.",
+            "Can we lock everyone in?",
+            "Let's try something on",
+            "Can you bolt that on?",
+        ] {
+            let syn = syntactic_closure_score(complete);
+            assert!(
+                syn >= 0.60,
+                "complete separable phrasal verb `{complete}` must score >= 0.60, got {syn}"
+            );
+            let eval = compute_adaptive_turn_score(Some(0.75), complete, &signals);
+            assert!(
+                matches!(eval.decision, TurnDecision::WaitMs(_)),
+                "complete separable phrasal verb `{complete}` should WaitMs, got {eval:?}"
+            );
+            let low_eou = compute_adaptive_turn_score(Some(0.26), complete, &signals);
+            let overridden = apply_sustained_silence_override(low_eou, 2_700);
+            assert!(
+                matches!(overridden.decision, TurnDecision::WaitMs(_)),
+                "complete separable phrasal verb `{complete}` must submit via sustained silence, got {overridden:?}"
+            );
+        }
+
+        // 2. Negative guards: locative placement verbs, full lexical NP objects that can take a
+        //    post-modifying locative PP, and mismatched verb/particle pairs MUST still Hold.
+        for incomplete in [
+            "Put this in",
+            "Write this in",
+            "Copy something in",
+            "Check it on",
+            "Plug something on",
+            "Check the bug in",
+            "Keep the helper in",
+            "Let's focus on",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "incomplete phrase `{incomplete}` must Hold, got {eval:?}"
+            );
+            assert_eq!(
+                eval.suppressed_reason,
+                Some("incomplete_clause"),
+                "expected incomplete_clause for `{incomplete}`, got {eval:?}"
             );
         }
     }
