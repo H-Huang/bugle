@@ -214,10 +214,8 @@ export default function App() {
     flowAutoAdvance: true,
   });
   const [attentionOpen, setAttentionOpen] = useState(false);
-  const attentionOpenRef = useRef(false);
-  useEffect(() => {
-    attentionOpenRef.current = attentionOpen;
-  }, [attentionOpen]);
+  const attentionOpenRef = useRef(attentionOpen);
+  attentionOpenRef.current = attentionOpen;
   const [hudWindowFocused, setHudWindowFocused] = useState(() =>
     typeof document !== "undefined" ? document.hasFocus() : false
   );
@@ -241,10 +239,8 @@ export default function App() {
   const [dashcamStatus, setDashcamStatus] = useState<DashcamStatus | null>(null);
   const [toolRoute, setToolRoute] = useState<ToolRouteState | null>(null);
   const [toolOverrides, setToolOverrides] = useState<ToolOverrides>({});
-  const toolOverridesRef = useRef<ToolOverrides>({});
-  useEffect(() => {
-    toolOverridesRef.current = toolOverrides;
-  }, [toolOverrides]);
+  const toolOverridesRef = useRef<ToolOverrides>(toolOverrides);
+  toolOverridesRef.current = toolOverrides;
   const [lastSavedClip, setLastSavedClip] = useState<SavedDashcamClip | null>(
     null
   );
@@ -3561,9 +3557,7 @@ export default function App() {
     return false;
   }, [attentionOpen, toolOverrides.transcriptDrawer, toolRoute, callActive]);
   const transcriptOpenRef = useRef(transcriptOpen);
-  useEffect(() => {
-    transcriptOpenRef.current = transcriptOpen;
-  }, [transcriptOpen]);
+  transcriptOpenRef.current = transcriptOpen;
 
   // In Transcript and Queue modes, the primary tool owns the full HUD height while
   // Activity Log / Conversation history stays auto-collapsed at the bottom (expandable on demand).
