@@ -90,16 +90,32 @@ fi
 CHECKSUMS_URL="$(extract_download_url "SHA256SUMS.txt")"
 
 TMP_DIR="$(mktemp -d /tmp/bugle-install.XXXXXX)"
+# Resolve symlinks (on macOS `/tmp` -> `/private/tmp`) so `MOUNT_DIR` matches the
+# canonical mount path reported by `mount` and `hdiutil`.
+TMP_DIR="$(cd "$TMP_DIR" && pwd -P)"
 MOUNT_DIR="${TMP_DIR}/mnt"
 DMG_NAME="$(basename "$DMG_URL")"
 DMG_PATH="${TMP_DIR}/${DMG_NAME}"
+MOUNTED=0
 mkdir -p "$MOUNT_DIR"
 
-cleanup() {
-  if mount | grep -Fq " on ${MOUNT_DIR} "; then
-    hdiutil detach "$MOUNT_DIR" -quiet || hdiutil detach "$MOUNT_DIR" -force -quiet || true
+detach_dmg() {
+  if [[ "$MOUNTED" -eq 1 ]] || mount | grep -Fq " on ${MOUNT_DIR} "; then
+    hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null \
+      || hdiutil detach "$MOUNT_DIR" -force -quiet 2>/dev/null \
+      || true
+    MOUNTED=0
   fi
-  rm -rf "$TMP_DIR"
+}
+
+cleanup() {
+  detach_dmg
+  if mount | grep -Fq " on ${MOUNT_DIR} "; then
+    # Never recurse `rm -rf` into an active read-only mount if detach was blocked.
+    rm -f "$DMG_PATH" "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null || true
+  else
+    rm -rf "$TMP_DIR"
+  fi
 }
 trap cleanup EXIT
 
@@ -127,6 +143,7 @@ fi
 
 echo "==> Mounting disk image..."
 hdiutil attach "$DMG_PATH" -nobrowse -quiet -mountpoint "$MOUNT_DIR"
+MOUNTED=1
 
 SRC_APP="${MOUNT_DIR}/${APP_NAME}"
 if [[ ! -d "$SRC_APP" ]]; then
@@ -167,6 +184,7 @@ done
 echo "==> Installing to ${DEST_APP}..."
 rm -rf "$DEST_APP"
 ditto "$SRC_APP" "$DEST_APP"
+detach_dmg
 
 # Only strip quarantine when the bundle is not Developer-ID notarized yet.
 if ! spctl --assess --type execute "$DEST_APP" >/dev/null 2>&1; then

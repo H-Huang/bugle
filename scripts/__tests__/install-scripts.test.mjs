@@ -270,6 +270,8 @@ if [[ "$1" == "attach" ]]; then
   mkdir -p "$MOUNT_POINT/Bugle.app/Contents/MacOS"
   cp "$DMG_FILE" "$MOUNT_POINT/Bugle.app/Contents/MacOS/bugle-desktop"
   echo "hdiutil attach $DMG_FILE" >> "${logFile}"
+elif [[ "$1" == "detach" ]]; then
+  echo "hdiutil detach $2" >> "${logFile}"
 fi
 `
       );
@@ -330,6 +332,11 @@ fi
         server.payloads["Bugle_0.2.0_aarch64.dmg"]
       );
       assert.match(fs.readFileSync(logFile, "utf8"), /xattr -cr/);
+      assert.match(
+        fs.readFileSync(logFile, "utf8"),
+        /hdiutil detach /,
+        "install-macos.sh must detach the mounted DMG even when /tmp is a symlink (e.g. /private/tmp on macOS)"
+      );
 
       // 2. --beta channel resolution
       const betaRes = await runAsync("bash", [MACOS_SCRIPT, "--beta"], { env: baseEnv });
