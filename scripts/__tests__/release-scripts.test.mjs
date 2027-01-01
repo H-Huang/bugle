@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { collectPlatformAssets } from "../collect-release-assets.mjs";
 import { assembleReleaseManifest, compareSemver } from "../assemble-release-manifest.mjs";
@@ -242,6 +244,61 @@ test("assembleReleaseManifest rejects incomplete platform matrices or version mi
         }),
       /does not match tag/
     );
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("assemble-release-manifest CLI writes default latest.json and SHA256SUMS.txt when --out-* flags are omitted", () => {
+  const work = mkTempDir("bugle-release-cli-");
+  try {
+    const assetsDir = path.join(work, "assets");
+    const notesFile = path.join(work, "notes.md");
+    const scriptPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "assemble-release-manifest.mjs"
+    );
+    writeFile(notesFile, "Release notes body\n");
+    writeFile(path.join(assetsDir, "Bugle_0.1.0_aarch64.app.tar.gz"), "tarball");
+    writeFile(
+      path.join(assetsDir, "darwin-aarch64.fragment.json"),
+      JSON.stringify({
+        version: "0.1.0",
+        platforms: {
+          "darwin-aarch64": {
+            file: "Bugle_0.1.0_aarch64.app.tar.gz",
+            signature: "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZw==",
+          },
+        },
+      })
+    );
+
+    execFileSync(
+      process.execPath,
+      [
+        scriptPath,
+        "--assets-dir",
+        assetsDir,
+        "--repo",
+        "H-Huang/bugle",
+        "--tag",
+        "v0.1.0",
+        "--expected-platforms",
+        "darwin-aarch64",
+        "--notes-file",
+        notesFile,
+        "--clean-fragments",
+      ],
+      { stdio: "pipe" }
+    );
+
+    assert.ok(fs.existsSync(path.join(assetsDir, "latest.json")));
+    assert.ok(fs.existsSync(path.join(assetsDir, "SHA256SUMS.txt")));
+    assert.ok(!fs.existsSync(path.join(assetsDir, "darwin-aarch64.fragment.json")));
+    const manifest = JSON.parse(fs.readFileSync(path.join(assetsDir, "latest.json"), "utf8"));
+    assert.equal(manifest.version, "0.1.0");
+    assert.equal(manifest.notes, "Release notes body");
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }

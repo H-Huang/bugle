@@ -81,8 +81,8 @@ function parseArgs(argv) {
     expectedPlatforms: [],
     notesFile: null,
     pubDate: new Date().toISOString(),
-    outManifest: null,
-    outChecksums: null,
+    outManifest: undefined,
+    outChecksums: undefined,
     cleanFragments: false,
     compareSemver: null,
   };
@@ -131,14 +131,16 @@ export function assembleReleaseManifest(opts) {
     expectedPlatforms,
     notesFile,
     pubDate = new Date().toISOString(),
-    outManifest = path.join(assetsDir, "latest.json"),
-    outChecksums = path.join(assetsDir, "SHA256SUMS.txt"),
+    outManifest,
+    outChecksums,
     cleanFragments = false,
   } = opts;
 
   if (!assetsDir || !fs.existsSync(assetsDir)) {
     throw new Error(`Assets directory does not exist: ${assetsDir}`);
   }
+  const manifestPath = outManifest || path.join(assetsDir, "latest.json");
+  const checksumsPath = outChecksums || path.join(assetsDir, "SHA256SUMS.txt");
   if (!repo || !/^[^/\s]+\/[^/\s]+$/.test(repo)) {
     throw new Error(`Invalid --repo '${repo}' (expected owner/repo)`);
   }
@@ -210,7 +212,7 @@ export function assembleReleaseManifest(opts) {
     pub_date: pubDate,
     platforms: sortedPlatforms,
   };
-  fs.writeFileSync(outManifest, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
 
   if (cleanFragments) {
     for (const fragPath of fragmentFiles) {
@@ -233,7 +235,7 @@ export function assembleReleaseManifest(opts) {
   const checksumLines = checksumFiles.map(
     (name) => `${sha256File(path.join(assetsDir, name))}  ${name}`
   );
-  fs.writeFileSync(outChecksums, `${checksumLines.join("\n")}\n`, "utf8");
+  fs.writeFileSync(checksumsPath, `${checksumLines.join("\n")}\n`, "utf8");
 
   console.log(
     `[assemble-release] Wrote latest.json (${Object.keys(sortedPlatforms).length} platform entries) and SHA256SUMS.txt (${checksumLines.length} files)`
