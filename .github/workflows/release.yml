@@ -225,8 +225,9 @@ jobs:
         include:
           - platform: macos-latest
             platform_key: darwin-aarch64
+            arch_tag: aarch64
             target: aarch64-apple-darwin
-            bundles: app,dmg
+            bundles: app
             bundle_dir: target/aarch64-apple-darwin/release/bundle
             ort_cache_path: ~/Library/Caches/ort.pyke.io
             label: macOS (Apple Silicon)
@@ -392,6 +393,23 @@ jobs:
             "${BUNDLE_ARGS[@]}" \
             --config src-tauri/tauri.bundle.conf.json \
             --config src-tauri/tauri.updater.conf.json
+
+      - name: Package polished Retina macOS DMG (dmgbuild)
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            unset APPLE_SIGNING_IDENTITY
+          fi
+          python3 -m venv /tmp/dmgbuild-venv
+          /tmp/dmgbuild-venv/bin/pip install --quiet --disable-pip-version-check dmgbuild==1.6.1
+          DMGBUILD_BIN=/tmp/dmgbuild-venv/bin/dmgbuild \
+            ./scripts/build-macos-dmg.sh \
+            --app "${{ matrix.bundle_dir }}/macos/Bugle.app" \
+            --output "${{ matrix.bundle_dir }}/dmg/Bugle_${{ needs.prepare.outputs.version }}_${{ matrix.arch_tag }}.dmg"
 
       - name: Verify bundled sidecars & collect release assets
         shell: bash
