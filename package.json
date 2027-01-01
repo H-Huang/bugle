@@ -61,6 +61,7 @@
     "hooks:install": "git config core.hooksPath .githooks",
     "brand:sync": "node ./scripts/sync-brand.mjs",
     "brand:check": "node ./scripts/sync-brand.mjs --check",
+    "brand:social": "node ./scripts/generate-social-preview.mjs",
     "updater:keygen": "node ./scripts/updater-keygen.mjs",
     "release:bump": "node ./scripts/bump-version.mjs",
     "release:test": "node --test scripts/__tests__/release-scripts.test.mjs",

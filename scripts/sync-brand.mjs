@@ -145,7 +145,8 @@ if (checkOnly) {
 } else if (updated.length > 0) {
   console.log(
     `Synced brand "${brand.name}" (${brand.slug}) into:\n` +
-      updated.map((f) => `  - ${f}`).join("\n")
+      updated.map((f) => `  - ${f}`).join("\n") +
+      `\nNote: If the app name, logo, or GitHub org/repo changed, also run \`pnpm brand:social\` and re-upload docs/social-preview.png in GitHub Settings → General → Social preview.`
   );
 } else {
   console.log(`All static brand files already up to date (${brand.name} / ${brand.slug}).`);
