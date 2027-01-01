@@ -10,7 +10,7 @@ description: How Bugle handles local audio, screenshots, transcripts, voiceprint
 
 Bugle is an open-source, **local-first** desktop application. By default, **zero user content (no screenshots, screen text, microphone audio, call transcripts, voiceprints, or activity logs) is uploaded to Bugle's maintainers or any third-party analytics/telemetry service.**
 
-Bugle does **not** include third-party analytics, advertising SDKs, or automatic crash-reporting uploads.
+The Bugle desktop app does **not** include third-party analytics, advertising SDKs, or automatic crash-reporting uploads. The public documentation and landing website uses privacy-first, cookieless Cloudflare Web Analytics for aggregate page views (see Section 4 below).
 
 ## 2. What Bugle Stores Locally on Your Device
 
@@ -38,9 +38,13 @@ On macOS, matching blocked background windows are excluded at the compositor lev
 
 ## 4. Network Connections Bugle Makes
 
-Even in local-only mode, Bugle makes two limited infrastructure requests (containing **no user content**):
+Even in local-only mode, the desktop app makes two limited infrastructure requests (containing **no user content**):
 1. **On-Device ML Model Downloads (`huggingface.co`):** Downloads pinned, SHA-256-verified local model weights (Parakeet TDT, Whisper, Silero VAD, Smart Turn, CAM++, Qwen3.5 GGUF) directly to your local cache.
 2. **Optional Software Update Checks (`github.com`):** Prebuilt releases periodically check GitHub Releases for signed in-app updates (`autoCheck` can be turned off in **Settings → Updates**).
+
+### Public Website Analytics (`h-huang.github.io/bugle/`)
+
+The public landing page and documentation site use **Cloudflare Web Analytics** to measure aggregate page views, referrers, and page load performance. Cloudflare Web Analytics is **cookieless**, does not fingerprint visitors or track users across sites, and never touches the desktop application.
 
 ## 5. Optional User-Configured Cloud & Agent Integrations
 

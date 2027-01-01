@@ -115,6 +115,16 @@ export default defineConfig({
             content: `${brand.name} Documentation`,
           },
         },
+        {
+          tag: "script",
+          attrs: {
+            type: "module",
+            src: "https://static.cloudflareinsights.com/beacon.min.js",
+            "data-cf-beacon": JSON.stringify({
+              token: "5334e9319a5b401fbdcc50f364e61faf", // gitleaks:allow
+            }),
+          },
+        },
       ],
       sidebar: [
         {
