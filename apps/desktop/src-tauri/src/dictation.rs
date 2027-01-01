@@ -8187,18 +8187,18 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
     // Deduplicate stops for the same generation (and reject stale older generations), while
     // allowing a newer rapid follow-up generation `N+1` to stop cleanly even if an older
     // generation `N` is still draining its background task handles.
-    if state
-        .voice_stopping_gen
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-            if cur == session_gen || (cur != crate::VOICE_STOPPING_GEN_IDLE && cur > session_gen) {
-                None
-            } else {
-                Some(session_gen)
-            }
-        })
-        .is_err()
-    {
-        return;
+    loop {
+        let cur = state.voice_stopping_gen.load(Ordering::SeqCst);
+        if cur == session_gen || (cur != crate::VOICE_STOPPING_GEN_IDLE && cur > session_gen) {
+            return;
+        }
+        if state
+            .voice_stopping_gen
+            .compare_exchange(cur, session_gen, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            break;
+        }
     }
     let stopping_guard = VoiceStoppingGuard::new(state.voice_stopping_gen.clone(), session_gen);
     let stop_triggered_at = std::time::Instant::now();

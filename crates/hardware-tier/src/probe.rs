@@ -274,7 +274,7 @@ fn probe_free_disk_bytes(path: &Path) -> Option<u64> {
     if rc != 0 {
         return None;
     }
-    let avail = u64::from(stat.f_bavail);
+    let avail = stat.f_bavail as u64;
     let frsize = if stat.f_frsize > 0 {
         stat.f_frsize as u64
     } else {

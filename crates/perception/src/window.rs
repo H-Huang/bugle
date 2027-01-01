@@ -758,6 +758,7 @@ pub fn inspect_focused_window_basic() -> ActiveWindowInfo {
 
 fn inspect_focused_window_basic_with_id() -> (ActiveWindowInfo, Option<u32>) {
     let mut info = ActiveWindowInfo::default();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut window_id: Option<u32> = None;
 
     #[cfg(target_os = "macos")]

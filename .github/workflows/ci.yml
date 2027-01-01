@@ -29,8 +29,14 @@ jobs:
       deps_rust: ${{ steps.filter.outputs.deps_rust }}
       deps_js: ${{ steps.filter.outputs.deps_js }}
       linux_image: ${{ steps.linux_image.outputs.image }}
+      ort_sys_ver: ${{ steps.ort_ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - name: Extract ort-sys version from Cargo.lock
+        id: ort_ver
+        run: |
+          VER="$(awk '/^name = "ort-sys"$/{f=1;next} f && /^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.lock)"
+          echo "version=${VER:-unknown}" >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -61,6 +67,7 @@ jobs:
             rust:
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'rust-toolchain.toml'
               - '.cargo/**'
               - 'crates/**'
               - 'apps/desktop/src-tauri/**'
@@ -198,17 +205,20 @@ jobs:
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Cache ONNX Runtime prebuilt binaries (ort-sys)
-        uses: actions/cache@v4
+      - name: Restore ONNX Runtime prebuilt binaries (ort-sys)
+        id: ort_cache
+        uses: actions/cache/restore@v4
         with:
           path: ~/Library/Caches/ort.pyke.io
-          key: ort-sys-macos-${{ hashFiles('Cargo.lock') }}
+          key: ort-sys-macos-v4-${{ needs.changes.outputs.ort_sys_ver }}
+          restore-keys: |
+            ort-sys-macos-v4-
       - name: Ensure cached ort-sys matches present ONNX Runtime libs
         run: |
           if ! find "${HOME}/Library/Caches/ort.pyke.io" -name '*onnxruntime*' -print -quit 2>/dev/null | grep -q .; then
@@ -223,6 +233,12 @@ jobs:
         run: cargo clippy -p hud-llm-worker --all-targets -- -D warnings
       - name: Workspace Unit, E2E & IPC Contract Tests
         run: cargo t
+      - name: Save ONNX Runtime prebuilt binaries cache (even on test/lint failure)
+        if: always() && steps.ort_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/ort.pyke.io
+          key: ort-sys-macos-v4-${{ needs.changes.outputs.ort_sys_ver }}
 
   rust-linux:
     name: Rust Workspace — Linux (Clippy + Unit & Contract Tests)
@@ -248,11 +264,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Cache ONNX Runtime prebuilt binaries (ort-sys)
-        uses: actions/cache@v4
+      - name: Restore ONNX Runtime prebuilt binaries (ort-sys)
+        id: ort_cache
+        uses: actions/cache/restore@v4
         with:
           path: .cache/ort.pyke.io
-          key: ort-sys-linux-v3-${{ hashFiles('Cargo.lock') }}
+          key: ort-sys-linux-v4-${{ needs.changes.outputs.ort_sys_ver }}
+          restore-keys: |
+            ort-sys-linux-v4-
       - name: Configure container XDG_CACHE_HOME and validate ort-sys cache
         run: |
           echo "XDG_CACHE_HOME=${PWD}/.cache" >> "$GITHUB_ENV"
@@ -261,13 +280,19 @@ jobs:
             echo "ONNX Runtime cache miss — clearing cached ort-sys build artifacts so build.rs downloads binaries."
             find target -maxdepth 5 \( -name '*ort-sys*' -o -name '*ort_sys*' \) -exec rm -rf {} + 2>/dev/null || true
           fi
-      # Match `cargo t` (`--lib --tests`) on Linux/Windows so Clippy and Test share the exact
-      # dependency/feature graph without recompiling unused bins/examples (`hud-llm-worker` llama.cpp CMake).
-      # Full `--all-targets` Clippy runs on macOS, and full release binaries build in nightly-e2e + release.
-      - name: Workspace Clippy (--lib --tests, -D warnings)
-        run: cargo clippy --workspace --exclude hud-dev-dylib --lib --tests -- -D warnings
+      # Run single-pass `--lib` Clippy on Linux/Windows (macOS lints full `--lib --tests`) so slower
+      # 4-vCPU runners don't run `clippy-driver` twice per workspace crate before `cargo t` compiles
+      # and executes all unit + integration tests.
+      - name: Workspace Clippy (--lib, -D warnings)
+        run: cargo clippy --workspace --exclude hud-dev-dylib --lib -- -D warnings
       - name: Workspace Unit, E2E & Linux X11/D-Bus Runtime Tests
         run: xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- cargo t
+      - name: Save ONNX Runtime prebuilt binaries cache (even on test/lint failure)
+        if: always() && steps.ort_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/ort.pyke.io
+          key: ort-sys-linux-v4-${{ needs.changes.outputs.ort_sys_ver }}
 
   rust-windows:
     name: Rust Workspace — Windows (Clippy + Unit & Contract Tests)
@@ -292,17 +317,29 @@ jobs:
           } else {
             Write-Host "lld-link not found; falling back to default MSVC link.exe"
           }
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Exclude workspace & Cargo dirs from Windows Defender real-time scan
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:LOCALAPPDATA\ort.pyke.io" -ErrorAction Stop
+            Write-Host "Added Windows Defender exclusions for workspace, .cargo, and ort.pyke.io"
+          } catch {
+            Write-Host "Skipped Windows Defender exclusion: $_"
+          }
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Cache ONNX Runtime prebuilt binaries (ort-sys)
-        uses: actions/cache@v4
+      - name: Restore ONNX Runtime prebuilt binaries (ort-sys)
+        id: ort_cache
+        uses: actions/cache/restore@v4
         with:
           path: ~/AppData/Local/ort.pyke.io
-          key: ort-sys-windows-${{ hashFiles('Cargo.lock') }}
+          key: ort-sys-windows-v4-${{ needs.changes.outputs.ort_sys_ver }}
+          restore-keys: |
+            ort-sys-windows-v4-
       - name: Ensure cached ort-sys matches present ONNX Runtime libs
         shell: pwsh
         run: |
@@ -311,10 +348,16 @@ jobs:
           if (-not $found -and (Test-Path "target")) {
             Get-ChildItem -Path "target" -Recurse -Depth 4 -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*ort-sys*" -or $_.Name -like "*ort_sys*" } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
           }
-      - name: Workspace Clippy (--lib --tests, -D warnings)
-        run: cargo clippy --workspace --exclude hud-dev-dylib --lib --tests -- -D warnings
+      - name: Workspace Clippy (--lib, -D warnings)
+        run: cargo clippy --workspace --exclude hud-dev-dylib --lib -- -D warnings
       - name: Workspace Unit, E2E & IPC Contract Tests
         run: cargo t
+      - name: Save ONNX Runtime prebuilt binaries cache (even on test/lint failure)
+        if: always() && steps.ort_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/AppData/Local/ort.pyke.io
+          key: ort-sys-windows-v4-${{ needs.changes.outputs.ort_sys_ver }}
 
   security:
     name: Security (Secret Scan + Rust & npm Dependency Audits)

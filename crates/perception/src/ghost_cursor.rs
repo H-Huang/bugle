@@ -576,7 +576,7 @@ impl GhostCursorSidecar {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = command;
-            return Err(GhostCursorError::UnsupportedPlatform(std::env::consts::OS));
+            Err(GhostCursorError::UnsupportedPlatform(std::env::consts::OS))
         }
 
         #[cfg(target_os = "macos")]

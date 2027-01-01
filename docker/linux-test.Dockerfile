@@ -48,9 +48,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       zstd \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Bake Rust stable + clippy directly into the image so test runs start in <1s.
+# 2. Bake Rust 1.101.0 + clippy directly into the image (matching rust-toolchain.toml) so test runs start in <1s.
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y \
-      --default-toolchain stable \
+      --default-toolchain 1.101.0 \
       --profile minimal \
       --component clippy,rustfmt \
     && rustc --version \
