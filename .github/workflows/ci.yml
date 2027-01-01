@@ -209,8 +209,6 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
       - name: Restore ONNX Runtime prebuilt binaries (ort-sys)
         id: ort_cache
         uses: actions/cache/restore@v4
@@ -224,10 +222,10 @@ jobs:
           if ! find "${HOME}/Library/Caches/ort.pyke.io" -name '*onnxruntime*' -print -quit 2>/dev/null | grep -q .; then
             find target -maxdepth 5 \( -name '*ort-sys*' -o -name '*ort_sys*' \) -exec rm -rf {} + 2>/dev/null || true
           fi
-      # Match `cargo t` (`--lib --tests`) so Clippy and Test share the exact artifact graph
-      # without compiling `hud-llm-worker` (`llama-cpp-sys-2` CMake) unless it actually changed.
-      - name: Workspace Clippy (--lib --tests, -D warnings)
-        run: cargo clippy --workspace --exclude hud-dev-dylib --lib --tests -- -D warnings
+      # Run single-pass `--lib` Clippy on 3-vCPU macOS (Linux 4-vCPU + lld lints full `--lib --tests`)
+      # to balance wall time across runners without compiling `hud-llm-worker` unless it changed.
+      - name: Workspace Clippy (--lib, -D warnings)
+        run: cargo clippy --workspace --exclude hud-dev-dylib --lib -- -D warnings
       - name: Sidecar Worker Clippy (only when hud-llm-worker or Cargo.lock changed)
         if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.llm_worker == 'true'
         run: cargo clippy -p hud-llm-worker --all-targets -- -D warnings
@@ -262,8 +260,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
       - name: Restore ONNX Runtime prebuilt binaries (ort-sys)
         id: ort_cache
         uses: actions/cache/restore@v4
@@ -272,19 +268,18 @@ jobs:
           key: ort-sys-linux-v4-${{ needs.changes.outputs.ort_sys_ver }}
           restore-keys: |
             ort-sys-linux-v4-
-      - name: Configure container XDG_CACHE_HOME and validate ort-sys cache
+      - name: Configure container ORT_CACHE_DIR and validate ort-sys cache
         run: |
-          echo "XDG_CACHE_HOME=${PWD}/.cache" >> "$GITHUB_ENV"
-          mkdir -p "${PWD}/.cache"
+          echo "ORT_CACHE_DIR=${PWD}/.cache/ort.pyke.io" >> "$GITHUB_ENV"
+          mkdir -p "${PWD}/.cache/ort.pyke.io"
           if ! find "${PWD}/.cache/ort.pyke.io" -name '*onnxruntime*' -print -quit 2>/dev/null | grep -q .; then
             echo "ONNX Runtime cache miss — clearing cached ort-sys build artifacts so build.rs downloads binaries."
             find target -maxdepth 5 \( -name '*ort-sys*' -o -name '*ort_sys*' \) -exec rm -rf {} + 2>/dev/null || true
           fi
-      # Run single-pass `--lib` Clippy on Linux/Windows (macOS lints full `--lib --tests`) so slower
-      # 4-vCPU runners don't run `clippy-driver` twice per workspace crate before `cargo t` compiles
-      # and executes all unit + integration tests.
-      - name: Workspace Clippy (--lib, -D warnings)
-        run: cargo clippy --workspace --exclude hud-dev-dylib --lib -- -D warnings
+      # Run full `--lib --tests` Clippy on the fast 4-vCPU + lld Linux runner (macOS/Windows run
+      # `--lib`) so test-code linting stays off the slower macOS/Windows critical paths.
+      - name: Workspace Clippy (--lib --tests, -D warnings)
+        run: cargo clippy --workspace --exclude hud-dev-dylib --lib --tests -- -D warnings
       - name: Workspace Unit, E2E & Linux X11/D-Bus Runtime Tests
         run: xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- cargo t
       - name: Save ONNX Runtime prebuilt binaries cache (even on test/lint failure)
@@ -331,7 +326,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-on-failure: true
+          # Fresh cache namespace so Windows replaces the earlier Clippy-only partial cache.
+          prefix-key: v1-rust
       - name: Restore ONNX Runtime prebuilt binaries (ort-sys)
         id: ort_cache
         uses: actions/cache/restore@v4
