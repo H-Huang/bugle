@@ -26,7 +26,7 @@ func rgba(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> CGCol
     )!
 }
 
-func renderBackground(spec: CanvasSpec, scale: CGFloat, outURL: URL) throws {
+func renderBackground(spec: CanvasSpec, scale: CGFloat, showUnsignedHint: Bool, outURL: URL) throws {
     let pxW = Int(spec.widthPt * scale)
     let pxH = Int(spec.heightPt * scale)
 
@@ -252,7 +252,7 @@ func renderBackground(spec: CanvasSpec, scale: CGFloat, outURL: URL) throws {
 
     drawCenteredText(
         "Install Bugle",
-        56,
+        52,
         NSFont.systemFont(ofSize: 23, weight: .semibold),
         NSColor(srgbRed: 15 / 255.0, green: 23 / 255.0, blue: 42 / 255.0, alpha: 1.0),
         -0.4
@@ -260,11 +260,55 @@ func renderBackground(spec: CanvasSpec, scale: CGFloat, outURL: URL) throws {
 
     drawCenteredText(
         "Drag Bugle into Applications",
-        344,
+        showUnsignedHint ? 316 : 344,
         NSFont.systemFont(ofSize: 13.5, weight: .medium),
         NSColor(srgbRed: 71 / 255.0, green: 85 / 255.0, blue: 105 / 255.0, alpha: 1.0),
         -0.1
     )
+
+    if showUnsignedHint {
+        let hintY: CGFloat = 356
+        let labelAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
+            .foregroundColor: NSColor(srgbRed: 71 / 255.0, green: 85 / 255.0, blue: 105 / 255.0, alpha: 1.0),
+        ]
+        let codeAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: 11.25, weight: .medium),
+            .foregroundColor: NSColor(srgbRed: 15 / 255.0, green: 23 / 255.0, blue: 42 / 255.0, alpha: 1.0),
+        ]
+        let hintText = NSMutableAttributedString(string: "If macOS says \"damaged\", run in Terminal:  ", attributes: labelAttrs)
+        hintText.append(NSAttributedString(string: "xattr -cr /Applications/Bugle.app", attributes: codeAttrs))
+
+        let textSize = hintText.size()
+        let padX: CGFloat = 14
+        let pillW = textSize.width + padX * 2
+        let pillH: CGFloat = 28
+        let pillRect = CGRect(
+            x: (W - pillW) / 2,
+            y: flipY(hintY) - pillH / 2,
+            width: pillW,
+            height: pillH
+        )
+        let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 9, cornerHeight: 9, transform: nil)
+
+        ctx.saveGState()
+        ctx.addPath(pillPath)
+        ctx.setFillColor(rgba(255, 255, 255, 0.72))
+        ctx.fillPath()
+        ctx.addPath(pillPath)
+        ctx.setStrokeColor(rgba(148, 163, 184, 0.34))
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let textRect = CGRect(
+            x: pillRect.minX + padX,
+            y: pillRect.midY - textSize.height / 2 - 0.5,
+            width: textSize.width + 2,
+            height: textSize.height + 2
+        )
+        hintText.draw(in: textRect)
+    }
 
     NSGraphicsContext.restoreGraphicsState()
 
@@ -276,15 +320,30 @@ func renderBackground(spec: CanvasSpec, scale: CGFloat, outURL: URL) throws {
 
 let scriptURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
 let rootURL = scriptURL.deletingLastPathComponent().deletingLastPathComponent()
-let iconsDir = rootURL.appendingPathComponent("apps/desktop/src-tauri/icons", isDirectory: true)
+var outDir = rootURL.appendingPathComponent("apps/desktop/src-tauri/icons", isDirectory: true)
+var showUnsignedHint = true
+
+var argIdx = 1
+while argIdx < CommandLine.arguments.count {
+    let arg = CommandLine.arguments[argIdx]
+    if arg == "--signed" {
+        showUnsignedHint = false
+        argIdx += 1
+    } else if arg == "--out-dir", argIdx + 1 < CommandLine.arguments.count {
+        outDir = URL(fileURLWithPath: CommandLine.arguments[argIdx + 1], isDirectory: true)
+        argIdx += 2
+    } else {
+        argIdx += 1
+    }
+}
 
 let spec = CanvasSpec()
-let out1x = iconsDir.appendingPathComponent("dmg-background.png")
-let out2x = iconsDir.appendingPathComponent("dmg-background@2x.png")
+let out1x = outDir.appendingPathComponent("dmg-background.png")
+let out2x = outDir.appendingPathComponent("dmg-background@2x.png")
 
-try renderBackground(spec: spec, scale: 1.0, outURL: out1x)
-try renderBackground(spec: spec, scale: 2.0, outURL: out2x)
+try renderBackground(spec: spec, scale: 1.0, showUnsignedHint: showUnsignedHint, outURL: out1x)
+try renderBackground(spec: spec, scale: 2.0, showUnsignedHint: showUnsignedHint, outURL: out2x)
 
-print("Generated:")
+print("Generated (\(showUnsignedHint ? "unsigned" : "signed")):")
 print("  \(out1x.path) (660x400)")
 print("  \(out2x.path) (1320x800)")

@@ -22,6 +22,7 @@ OUTPUT_DMG=""
 VOLUME_NAME="Bugle"
 BG_1X="${ROOT_DIR}/apps/desktop/src-tauri/icons/dmg-background.png"
 BG_2X="${ROOT_DIR}/apps/desktop/src-tauri/icons/dmg-background@2x.png"
+CUSTOM_BG=0
 ICON_PATH="${ROOT_DIR}/apps/desktop/src-tauri/icons/icon.icns"
 SETTINGS_FILE="${ROOT_DIR}/scripts/dmgbuild-settings.py"
 
@@ -41,10 +42,12 @@ while [[ $# -gt 0 ]]; do
       ;;
     --background-1x)
       BG_1X="$2"
+      CUSTOM_BG=1
       shift 2
       ;;
     --background-2x)
       BG_2X="$2"
+      CUSTOM_BG=1
       shift 2
       ;;
     --icon)
@@ -79,6 +82,14 @@ fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bugle-dmg-build.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
+
+# When Developer ID signing is configured and no custom background was supplied,
+# render the clean signed variant without the unsigned quarantine hint.
+if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && "$CUSTOM_BG" -eq 0 && -f "${ROOT_DIR}/scripts/generate-dmg-background.swift" ]] && command -v swift >/dev/null 2>&1; then
+  swift "${ROOT_DIR}/scripts/generate-dmg-background.swift" --signed --out-dir "$TMP_DIR" >/dev/null
+  BG_1X="${TMP_DIR}/dmg-background.png"
+  BG_2X="${TMP_DIR}/dmg-background@2x.png"
+fi
 
 # Combine 1x + 2x PNGs into a single macOS HiDPI multi-representation TIFF so Finder
 # displays crisp 2x Retina artwork without scaling or cropping on non-Retina displays.
