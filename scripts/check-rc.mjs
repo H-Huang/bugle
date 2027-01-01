@@ -3,8 +3,8 @@
  * Release Candidate (RC) & Last-Known-Good (LKG) Commit Evaluator.
  *
  * Combines:
- *   1. Tier 1 (Objective CI Gate): GitHub Actions `lkg/*` and `lkg-main` tags
- *      stamped automatically when all CI jobs pass on `main`.
+ *   1. Tier 1 (Objective CI Gate): Successful `ci.yml` GitHub Actions runs on `main`
+ *      (queried via `gh run list`, keeping git tags strictly for `v*` releases).
  *   2. Tier 2 (Local Dogfooding Telemetry from `memory.db`):
  *      - Utterance soak count on each `git_head`
  *      - Baseline-relative auto-friction regression check (compares commit rate
@@ -117,35 +117,46 @@ function querySqliteJson(dbPath, sql) {
   }
 }
 
-function loadLkgTags() {
+function loadCiGreenRuns(limit) {
   const byFullSha = new Map();
-  let lkgMainSha = null;
+  let latestGreenSha = null;
+  let available = false;
   try {
-    lkgMainSha = git(["rev-parse", "--verify", "-q", "refs/tags/lkg-main^{commit}"]);
-  } catch {
-    lkgMainSha = null;
-  }
-
-  try {
-    const raw = git([
-      "for-each-ref",
-      "--format=%(refname:short)\t%(*objectname)\t%(objectname)",
-      "refs/tags/lkg/*",
-      "refs/tags/lkg-main",
-    ]);
-    for (const line of raw.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const [tag, derefSha, objSha] = line.split("\t");
-      const sha = derefSha || objSha;
-      if (!sha) continue;
-      const list = byFullSha.get(sha) || [];
-      list.push(tag);
-      byFullSha.set(sha, list);
+    const fetchLimit = Math.max(limit * 2, 30);
+    const raw = execFileSync(
+      "gh",
+      [
+        "run",
+        "list",
+        "--workflow",
+        "ci.yml",
+        "--branch",
+        "main",
+        "--status",
+        "success",
+        "--limit",
+        String(fetchLimit),
+        "--json",
+        "headSha,url,createdAt",
+      ],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }
+    ).trim();
+    available = true;
+    const runs = raw ? JSON.parse(raw) : [];
+    for (const run of runs) {
+      if (!run?.headSha) continue;
+      if (!latestGreenSha) latestGreenSha = run.headSha;
+      if (!byFullSha.has(run.headSha)) {
+        byFullSha.set(run.headSha, run.url || "ci.yml");
+      }
     }
   } catch {
-    // No tags yet
+    // Offline or `gh` CLI unavailable/unauthenticated; fall back to local telemetry only.
   }
-  return { byFullSha, lkgMainSha };
+  return { available, byFullSha, latestGreenSha };
 }
 
 function loadRecentCommits(limit, ref = "HEAD") {
@@ -282,10 +293,10 @@ function loadTelemetryByCommit(dbPath, baselineDays) {
   return { available: true, baselineRate, baselineUtterances: baseUtt, byShortSha };
 }
 
-function evaluateCommit(commit, lkgTags, telemetry, opts) {
+function evaluateCommit(commit, ciRuns, telemetry, opts) {
   const sha7 = commit.fullSha.slice(0, 7).toLowerCase();
-  const tags = lkgTags.byFullSha.get(commit.fullSha) || [];
-  const ciGreen = tags.length > 0;
+  const ciRunUrl = ciRuns.byFullSha.get(commit.fullSha) || null;
+  const ciGreen = Boolean(ciRunUrl);
   const stats = telemetry.byShortSha.get(sha7) || {
     utterances: 0,
     signals: 0,
@@ -323,7 +334,7 @@ function evaluateCommit(commit, lkgTags, telemetry, opts) {
     date: commit.date,
     subject: commit.subject,
     ciGreen,
-    tags,
+    ciRunUrl,
     utterances: stats.utterances,
     signals: stats.signals,
     heavyBackspaces: stats.heavyBackspaces,
@@ -348,17 +359,17 @@ function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.fetch) {
     try {
-      git(["fetch", "--tags", "--force", "origin"]);
+      git(["fetch", "origin", "main"]);
     } catch (err) {
-      console.error(`[rc:check] Warning: git fetch --tags failed: ${err.message}`);
+      console.error(`[rc:check] Warning: git fetch origin main failed: ${err.message}`);
     }
   }
 
   const dbPath = opts.dbPath || defaultMemoryDbPath();
-  const lkgTags = loadLkgTags();
+  const ciRuns = loadCiGreenRuns(opts.limit);
   const commits = loadRecentCommits(opts.limit, opts.ref);
   const telemetry = loadTelemetryByCommit(dbPath, opts.baselineDays);
-  const evaluated = commits.map((c) => evaluateCommit(c, lkgTags, telemetry, opts));
+  const evaluated = commits.map((c) => evaluateCommit(c, ciRuns, telemetry, opts));
 
   const bestRcReady = evaluated.find((e) => e.status === "RC_READY") || null;
   const bestCiGreen =
@@ -379,7 +390,8 @@ function main() {
           baselineDays: opts.baselineDays,
           baselineUtterances: telemetry.baselineUtterances,
           baselineFrictionRate: telemetry.baselineRate,
-          lkgMainSha: lkgTags.lkgMainSha,
+          ciAvailable: ciRuns.available,
+          latestCiGreenSha: ciRuns.latestGreenSha,
           recommendedRc: bestRcReady || bestCiGreen,
           commits: evaluated,
         },
@@ -398,15 +410,21 @@ function main() {
       `Local baseline (${opts.baselineDays}d): ${telemetry.baselineUtterances} utterances | avg auto-friction ${(telemetry.baselineRate * 100).toFixed(1)}% (spike alarm >= ${(spikeFloor * 100).toFixed(1)}% with >= ${opts.minUtterances} utt)`
     );
   } else {
-    console.log(`Local telemetry: memory.db not readable at ${dbPath} (showing CI LKG tags only)`);
+    console.log(`Local telemetry: memory.db not readable at ${dbPath} (showing GitHub Actions CI status only)`);
   }
   console.log(
-    `Rolling lkg-main: ${lkgTags.lkgMainSha ? lkgTags.lkgMainSha.slice(0, 7) : "(none yet — appears after first green CI push on main; run with --fetch)"}`
+    `Latest CI-green main: ${
+      ciRuns.latestGreenSha
+        ? ciRuns.latestGreenSha.slice(0, 7)
+        : ciRuns.available
+          ? "(no successful ci.yml runs found on main)"
+          : "(unavailable — install/authenticate GitHub CLI `gh` to query ci.yml runs)"
+    }`
   );
   console.log("");
 
   console.log(
-    "SHA     | Date       | CI LKG |  Utt | Frict | Flags | Crash | Status         | Commit"
+    "SHA     | Date       | CI OK  |  Utt | Frict | Flags | Crash | Status         | Commit"
   );
   console.log(
     "────────┼────────────┼────────┼──────┼───────┼───────┼───────┼────────────────┼──────────────────────────────"
@@ -425,22 +443,22 @@ function main() {
   console.log("");
   if (bestRcReady) {
     console.log(
-      `Recommended RC (CI green + dogfooded): ${bestRcReady.shortSha} (${bestRcReady.tags.join(", ")}) — "${bestRcReady.subject}"`
+      `Recommended RC (CI green + dogfooded): ${bestRcReady.shortSha} — "${bestRcReady.subject}"`
     );
     console.log(
       `  To promote: pnpm release:bump <X.Y.Z-rc.1> && git commit -am "release: v<X.Y.Z-rc.1>" && git tag v<X.Y.Z-rc.1> && git push origin main --tags`
     );
   } else if (bestCiGreen) {
     console.log(
-      `Latest CI-green candidate (needs >= ${opts.minUtterances} local utterances for full soak): ${bestCiGreen.shortSha} (${bestCiGreen.tags.join(", ")})`
+      `Latest CI-green candidate (needs >= ${opts.minUtterances} local utterances for full soak): ${bestCiGreen.shortSha} — "${bestCiGreen.subject}"`
     );
-  } else if (lkgTags.lkgMainSha) {
+  } else if (ciRuns.latestGreenSha) {
     console.log(
-      `Rolling lkg-main (${lkgTags.lkgMainSha.slice(0, 7)}) is older than the last ${opts.limit} commits on ${opts.ref}. Re-run with a larger --limit or inspect \`git show lkg-main\`.`
+      `Latest CI-green main (${ciRuns.latestGreenSha.slice(0, 7)}) is older than the last ${opts.limit} commits on ${opts.ref}. Re-run with a larger --limit.`
     );
   } else {
     console.log(
-      "No CI-green LKG commits found locally yet. Push to main (CI will auto-tag lkg-main) and run `pnpm rc:check --fetch`."
+      "No CI-green commits found on main yet (ensure `gh` CLI is authenticated and `ci.yml` has passed on main)."
     );
   }
 }

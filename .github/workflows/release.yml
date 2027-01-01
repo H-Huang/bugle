@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
     outputs:
       tag_name: ${{ steps.meta.outputs.tag_name }}
       version: ${{ steps.meta.outputs.version }}
@@ -38,6 +39,8 @@ jobs:
 
       - id: meta
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           REF_NAME: ${{ github.ref_name }}
           HEAD_SHA: ${{ github.sha }}
         run: |
@@ -95,14 +98,20 @@ jobs:
             PRERELEASE="false"
           fi
 
-          # Advisory LKG check (checks HEAD or its parent in case HEAD is the version-bump commit).
+          # Advisory CI-green check (checks HEAD or its parent in case HEAD is the version-bump commit).
           LKG_VERIFIED="false"
           PARENT_SHA="$(git rev-parse "${HEAD_SHA}^" 2>/dev/null || true)"
-          if git tag -l "lkg/*" --points-at "$HEAD_SHA" | grep -q . \
-             || { [[ -n "$PARENT_SHA" ]] && git tag -l "lkg/*" --points-at "$PARENT_SHA" | grep -q .; }; then
+          ci_passed_for_sha() {
+            local sha="$1"
+            [[ -n "$sha" ]] || return 1
+            local count
+            count="$(gh run list --repo "$REPO" --workflow ci.yml --status success --commit "$sha" --limit 1 --json databaseId --jq 'length' 2>/dev/null || echo 0)"
+            [[ "${count:-0}" -gt 0 ]]
+          }
+          if ci_passed_for_sha "$HEAD_SHA" || ci_passed_for_sha "$PARENT_SHA"; then
             LKG_VERIFIED="true"
           else
-            echo "::warning::Neither ${HEAD_SHA:0:7} nor its parent carries an lkg/* CI-green tag. Ensure CI passed on this commit."
+            echo "::warning::No green ci.yml workflow run found for ${HEAD_SHA:0:7} or its parent. Ensure CI passed on this commit."
           fi
 
           echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
@@ -118,6 +127,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
     env:
       CARGO_INCREMENTAL: 0
     steps:
@@ -178,6 +188,7 @@ jobs:
     environment: release-signing
     permissions:
       contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -469,7 +480,7 @@ jobs:
             echo "### Release Summary — \`${TAG}\`"
             echo "- **Channel:** \`${CHANNEL}\`"
             echo "- **State:** $([[ "$CHANNEL" == "stable" ]] && echo "Draft (ready for review & publish)" || echo "Published atomically + mirrored to rolling \`${CHANNEL}\` manifest")"
-            echo "- **LKG CI Tag Verified:** \`${LKG_VERIFIED}\`"
+            echo "- **CI Verified:** \`${LKG_VERIFIED}\`"
             echo "- **Platforms in \`latest.json\`:** \`darwin-aarch64\`, \`darwin-x86_64\`, \`linux-x86_64\`, \`windows-x86_64\`"
             echo "- **Checksums:** \`SHA256SUMS.txt\` uploaded"
           } >> "$GITHUB_STEP_SUMMARY"

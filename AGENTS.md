@@ -162,12 +162,11 @@ This repository is public and open source. Agents MUST follow these rules automa
 
 When the user asks **"is main healthy?"**, **"what's a good release candidate?"**, or **"roll back to the last known good commit"**, use the two-tier LKG + local telemetry workflow:
 
-- **Automatic CI-green tags (`.github/workflows/ci.yml` → `mark-lkg`):**
-  - Every `push` to `main` that passes all CI jobs (`frontend`, `docs`, `python-lora`, `rust-macos`, `rust-linux`, `rust-windows`, `security`) automatically stamps an immutable **`lkg/YYYY-MM-DD-<shortsha>`** tag and advances the rolling **`lkg-main`** tag strictly forward (never rewinding on delayed older runs, and never triggering `v*` release builds in `.github/workflows/release.yml`).
-  - Quick rollback to the last CI-green commit: `git fetch --tags origin && git checkout lkg-main`.
+- **CI-green commits (`.github/workflows/ci.yml`):**
+  - Git tags on this repo are reserved strictly for real semver releases (`v*`). CI-green commits on `main` are tracked directly by GitHub Actions `ci.yml` workflow runs (queried via `gh run list --workflow ci.yml --branch main --status success`).
 - **Evaluate Release Candidates (`pnpm rc:check` / `scripts/check-rc.mjs`):**
-  - Run `pnpm rc:check --fetch` (supports `--limit N`, `--min-utterances N`, `--baseline-days N`, `--json`) to score recent `main` commits by combining:
-    1. **CI LKG tag** (`lkg/*` / `lkg-main`)
+  - Run `pnpm rc:check` (supports `--fetch`, `--limit N`, `--min-utterances N`, `--baseline-days N`, `--json`) to score recent `main` commits by combining:
+    1. **GitHub Actions CI status** (successful `ci.yml` runs on `main` via `gh`)
     2. **Local dogfooding soak** (`dev_utterances` logged on that `git_head` in `memory.db`)
     3. **Baseline-relative friction regression** (compares passive `auto_heavy_backspace` + `auto_missed_submit` rates against the user's own 30-day rolling baseline — flags `FRICTION_SPIKE` only at `>= max(10%, 2x baseline)` with `>= 15` utterances)
     4. **Manual flag veto** (blocks `RC_READY` if `dev_flags` has an explicit flag on that commit)
