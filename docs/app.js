@@ -1067,8 +1067,8 @@
 
   const HERO_DEFAULTS = {
     macos: {
-      label: "Download for macOS",
-      ext: ".dmg",
+      label: "Install on macOS",
+      ext: "",
       sub: "macOS 13+ · Apple Silicon",
     },
     windows: {
@@ -1087,6 +1087,9 @@
   if (heroLabel) heroLabel.textContent = heroMeta.label;
   if (heroExt) heroExt.textContent = heroMeta.ext;
   if (heroSub) heroSub.textContent = heroMeta.sub;
+  if (heroBtn && detectedOs === "macos") {
+    heroBtn.href = "#download";
+  }
 
   function findAsset(assets, patterns) {
     for (const pattern of patterns) {
@@ -1131,10 +1134,15 @@
           ? winExe
           : detectedOs === "linux"
             ? linuxAppImage || linuxDeb
-            : macArm;
+            : null;
 
       if (heroBtn) {
-        heroBtn.href = heroAsset ? heroAsset.browser_download_url : (release.html_url || RELEASES_FALLBACK);
+        heroBtn.href =
+          detectedOs === "macos"
+            ? "#download"
+            : heroAsset
+              ? heroAsset.browser_download_url
+              : release.html_url || RELEASES_FALLBACK;
       }
 
       if (releaseStatusText && tag) {
@@ -1144,6 +1152,55 @@
       // Offline or rate-limited: fallback links already point cleanly to GitHub Releases.
     }
   }
+
+  function initDownloadToast() {
+    const toast = document.getElementById("dl-download-toast");
+    const closeBtn = document.getElementById("dl-toast-close");
+    const titleEl = document.getElementById("dl-toast-title");
+    const bodyEl = document.getElementById("dl-toast-body");
+    const cmdWrap = document.getElementById("dl-toast-cmd-wrap");
+    const cmdEl = document.getElementById("dl-toast-cmd");
+    if (!toast || !titleEl || !bodyEl || !cmdWrap || !cmdEl) return;
+
+    function showToast(os) {
+      if (os === "macos") {
+        titleEl.textContent = "Opening Bugle on macOS (unsigned alpha)";
+        bodyEl.innerHTML =
+          'Drag <strong>Bugle.app</strong> into Applications first. If macOS says <em>&ldquo;damaged and can&rsquo;t be opened&rdquo;</em>, run once in Terminal:';
+        cmdEl.textContent = 'xattr -cr "/Applications/Bugle.app"';
+        cmdWrap.hidden = false;
+        toast.hidden = false;
+      } else if (os === "windows") {
+        titleEl.textContent = "Opening Bugle on Windows (unsigned alpha)";
+        bodyEl.innerHTML =
+          'If Windows SmartScreen appears when launching the installer, click <strong>More info &rarr; Run anyway</strong>.';
+        cmdWrap.hidden = true;
+        toast.hidden = false;
+      }
+    }
+
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => {
+        toast.hidden = true;
+      });
+    }
+
+    const macArmBtn = document.getElementById("dl-mac-arm");
+    if (macArmBtn) {
+      macArmBtn.addEventListener("click", () => showToast("macos"));
+    }
+
+    const winExeBtn = document.getElementById("dl-win-exe");
+    if (winExeBtn) {
+      winExeBtn.addEventListener("click", () => showToast("windows"));
+    }
+
+    if (heroBtn && detectedOs === "windows") {
+      heroBtn.addEventListener("click", () => showToast("windows"));
+    }
+  }
+
+  initDownloadToast();
 
   // ---------------------------------------------------------------------------
   // 3. Mouse Spotlight Glow on Cards + Scroll Reveal + Copy Buttons
@@ -1181,13 +1238,15 @@
     revealEls.forEach((el) => el.classList.add("revealed"));
   }
 
-  document.querySelectorAll("[data-copy-target]").forEach((btn) => {
+  document.querySelectorAll("[data-copy-target], [data-copy-text]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      const literalText = btn.getAttribute("data-copy-text");
       const targetId = btn.getAttribute("data-copy-target");
       const el = targetId ? document.getElementById(targetId) : null;
-      if (!el) return;
+      const text = literalText !== null ? literalText : el ? el.textContent.trim() : "";
+      if (!text) return;
       try {
-        await navigator.clipboard.writeText(el.textContent.trim());
+        await navigator.clipboard.writeText(text);
         const prev = btn.textContent;
         btn.textContent = "Copied";
         btn.classList.add("copied");

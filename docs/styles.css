@@ -284,6 +284,10 @@ pre {
   background: rgba(3, 17, 28, 0.18);
 }
 
+.btn-meta:empty {
+  display: none;
+}
+
 /* Hero */
 .hero {
   position: relative;
@@ -1473,14 +1477,111 @@ h2 {
   padding-top: 2px;
 }
 
-.dl-secondary-row a {
+.dl-secondary-row a,
+.dl-copy-link {
   color: #7dd3fc;
   font-weight: 600;
 }
 
-.dl-secondary-row a:hover {
+.dl-copy-link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+
+.dl-secondary-row a:hover,
+.dl-copy-link:hover {
   text-decoration: underline;
   text-underline-offset: 3px;
+}
+
+.dl-copy-link.copied {
+  color: #a7f3d0;
+}
+
+.dl-toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 90;
+  width: min(440px, calc(100vw - 32px));
+  padding: 16px 18px;
+  border-radius: var(--radius-lg);
+  border: 1px solid rgba(251, 191, 36, 0.42);
+  background: rgba(10, 15, 28, 0.96);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.58);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dl-toast[hidden] {
+  display: none;
+}
+
+.dl-toast-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.dl-toast-head strong {
+  font-size: 14px;
+  color: #fde68a;
+}
+
+.dl-toast-close {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.dl-toast-close:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.dl-toast p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.dl-toast p strong {
+  color: var(--text);
+}
+
+.dl-toast-cmd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: rgba(6, 10, 19, 0.92);
+}
+
+.dl-toast-cmd[hidden] {
+  display: none;
+}
+
+.dl-toast-cmd code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: #dbeafe;
+  overflow-x: auto;
+  white-space: nowrap;
+  flex: 1;
 }
 
 .dl-footer-bar {

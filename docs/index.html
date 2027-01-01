@@ -79,10 +79,10 @@
               <a
                 id="hero-download-btn"
                 class="btn btn-lg btn-primary"
-                href="https://github.com/H-Huang/bugle/releases/latest"
+                href="#download"
               >
-                <span id="hero-download-label">Download for macOS</span>
-                <span class="btn-meta" id="hero-download-ext">.dmg</span>
+                <span id="hero-download-label">Install on macOS</span>
+                <span class="btn-meta" id="hero-download-ext"></span>
               </a>
               <a class="btn btn-lg btn-ghost" href="#download">All Platforms</a>
             </div>
@@ -752,15 +752,21 @@
               <div class="dl-actions">
                 <a
                   id="dl-mac-arm"
-                  class="btn btn-primary"
+                  class="btn btn-subtle"
                   href="https://github.com/H-Huang/bugle/releases/latest"
                 >
                   <span>Apple Silicon</span>
                   <span class="btn-meta">.dmg</span>
                 </a>
                 <div class="dl-secondary-row">
-                  <span>macOS 13+ (Ventura or newer)</span>
-                  <span>Apple Silicon</span>
+                  <span>macOS 13+ · Apple Silicon</span>
+                  <button
+                    type="button"
+                    class="dl-copy-link"
+                    data-copy-text="curl -fsSL https://raw.githubusercontent.com/H-Huang/bugle/main/scripts/install-macos.sh | bash"
+                  >
+                    Copy 1-line CLI
+                  </button>
                 </div>
               </div>
             </article>
@@ -891,6 +897,34 @@
         </div>
       </div>
     </footer>
+
+    <div
+      class="dl-toast"
+      id="dl-download-toast"
+      role="status"
+      aria-live="polite"
+      hidden
+    >
+      <div class="dl-toast-head">
+        <strong id="dl-toast-title">Opening Bugle on macOS (unsigned alpha)</strong>
+        <button
+          class="dl-toast-close"
+          id="dl-toast-close"
+          type="button"
+          aria-label="Dismiss download note"
+        >
+          &times;
+        </button>
+      </div>
+      <p id="dl-toast-body">
+        Drag <strong>Bugle.app</strong> into Applications first. If macOS says
+        <em>&ldquo;damaged and can&rsquo;t be opened&rdquo;</em>, run once in Terminal:
+      </p>
+      <div class="dl-toast-cmd" id="dl-toast-cmd-wrap">
+        <code id="dl-toast-cmd">xattr -cr "/Applications/Bugle.app"</code>
+        <button class="copy-btn" type="button" data-copy-target="dl-toast-cmd">Copy</button>
+      </div>
+    </div>
 
     <script src="./app.js" defer></script>
     <!-- Cloudflare Web Analytics -->
