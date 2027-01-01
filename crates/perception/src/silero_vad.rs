@@ -539,6 +539,24 @@ pub fn clear_silero_vad_cache() {
     }
 }
 
+/// Time-bounded Silero VAD cache teardown for app exit (never blocks main thread past `deadline`).
+pub fn clear_silero_vad_cache_bounded(deadline: std::time::Instant) {
+    VAD_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    VAD_LOADED.store(false, Ordering::Release);
+    if let Some(cache) = VAD_CACHE.get() {
+        loop {
+            if let Some(mut guard) = cache.try_lock() {
+                let _ = guard.take();
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

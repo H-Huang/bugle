@@ -114,7 +114,7 @@ pub(crate) use perception::configure_hud_window;
 pub(crate) use perception::ensure_coreml_speaker_model;
 pub(crate) use perception::{
     activate_app_by_pid, build_whisper_initial_prompt, check_permissions,
-    classify_app_category, clear_whisper_cache,
+    classify_app_category, clear_whisper_cache_bounded,
     dedup_overlap_prefix, delete_whisper_model as perception_delete_whisper_model,
     download_whisper_model as perception_download_whisper_model, encode_pcm_16khz_to_wav,
     enrich_granular_context, ensure_silero_vad_model,
@@ -297,6 +297,7 @@ pub struct AppState {
     tts_active_card_id: Arc<Mutex<Option<String>>>,
     tts_watch_gen: Arc<AtomicU64>,
     pub(crate) instance_lock: Arc<Mutex<Option<std::fs::File>>>,
+    pub(crate) shutdown_started: Arc<AtomicBool>,
 }
 
 pub(crate) const VOICE_STOPPING_GEN_IDLE: u64 = u64::MAX;
@@ -1280,6 +1281,7 @@ pub fn run() {
         tts_active_card_id: Arc::new(Mutex::new(None)),
         tts_watch_gen: Arc::new(AtomicU64::new(0)),
         instance_lock: Arc::new(Mutex::new(instance_lock_file)),
+        shutdown_started: Arc::new(AtomicBool::new(false)),
     };
 
     let setup_state = app_state.clone();

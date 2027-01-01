@@ -680,6 +680,46 @@ impl AudioRecorderHandle {
             .recv_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| anyhow!("timed out stopping audio capture"))?
     }
+
+    /// Time-bounded shutdown for app exit (safe on the UI/AppKit main thread): signals PTT stop,
+    /// VAD off, and dev-ring off within a single shared `max_wait` budget instead of stacking
+    /// multiple 5-second waits if CoreAudio/cpal teardown is slow.
+    pub fn shutdown_fast(&self, max_wait: std::time::Duration) {
+        let deadline = std::time::Instant::now() + max_wait;
+        if self.is_recording() {
+            let (reply_tx, _reply_rx) = mpsc::channel();
+            let _ = self.tx.send(AudioCmd::StopPcm(reply_tx));
+        }
+        let (vad_tx, vad_rx) = mpsc::channel();
+        let vad_sent = self
+            .tx
+            .send(AudioCmd::ConfigureVad {
+                enabled: false,
+                threshold: 0.025,
+                reply_tx: vad_tx,
+            })
+            .is_ok();
+        let (ring_tx, ring_rx) = mpsc::channel();
+        let ring_sent = self
+            .tx
+            .send(AudioCmd::ConfigureDevRing {
+                enabled: false,
+                reply_tx: ring_tx,
+            })
+            .is_ok();
+        if vad_sent {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if !rem.is_zero() {
+                let _ = vad_rx.recv_timeout(rem);
+            }
+        }
+        if ring_sent {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if !rem.is_zero() {
+                let _ = ring_rx.recv_timeout(rem);
+            }
+        }
+    }
 }
 
 /// Snapshot of standby VAD audio plus pre-AGC acoustic statistics so the Always-On wake gate
@@ -3555,9 +3595,13 @@ impl SystemAudioHandle {
     }
 
     pub fn stop(&self) {
+        self.stop_with_timeout(std::time::Duration::from_secs(4));
+    }
+
+    pub fn stop_with_timeout(&self, timeout: std::time::Duration) {
         let (reply_tx, reply_rx) = mpsc::channel();
-        if self.tx.send(SysAudioCmd::Stop(reply_tx)).is_ok() {
-            let _ = reply_rx.recv_timeout(std::time::Duration::from_secs(4));
+        if self.tx.send(SysAudioCmd::Stop(reply_tx)).is_ok() && !timeout.is_zero() {
+            let _ = reply_rx.recv_timeout(timeout);
         }
     }
 }
@@ -4899,5 +4943,79 @@ mod tests {
             }
         }
         assert_eq!(epoch, 2);
+    }
+
+    #[test]
+    fn sys_audio_stop_with_timeout_is_strictly_bounded_when_backend_stalls() {
+        struct SlowStopBackend {
+            running: Arc<AtomicBool>,
+        }
+        impl SystemAudioLoopbackBackend for SlowStopBackend {
+            fn start(
+                &mut self,
+                _buffer: Arc<Mutex<(Vec<f32>, u32, u16)>>,
+                _rms_bits: Arc<AtomicU32>,
+            ) -> Result<()> {
+                self.running.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn stop(&mut self) {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                self.running.store(false, Ordering::SeqCst);
+            }
+            fn is_running(&self) -> bool {
+                self.running.load(Ordering::SeqCst)
+            }
+            fn last_error(&self) -> Option<String> {
+                None
+            }
+        }
+
+        let running = Arc::new(AtomicBool::new(false));
+        let rec = SystemAudioHandle::spawn_with_backend(
+            Box::new(SlowStopBackend {
+                running: running.clone(),
+            }),
+            StreamRecoveryPolicy::default(),
+            false,
+            10,
+        );
+        rec.start().expect("fake sys audio starts");
+        assert!(rec.is_active());
+
+        let t0 = std::time::Instant::now();
+        rec.stop_with_timeout(std::time::Duration::from_millis(50));
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "stop_with_timeout must return within budget even when CoreAudio stop stalls (elapsed={elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn audio_recorder_shutdown_fast_is_bounded_when_worker_does_not_reply() {
+        let (tx, _rx_held_without_reading) = mpsc::channel::<AudioCmd>();
+        let (vad_pcm_tx, _) = tokio::sync::broadcast::channel::<(u64, Vec<f32>)>(4);
+        let rec = AudioRecorderHandle {
+            tx,
+            recording: Arc::new(AtomicBool::new(true)),
+            rms_bits: Arc::new(AtomicU32::new(0)),
+            external_sys_rms_bits: Arc::new(AtomicU32::new(0)),
+            vad_progress_packed: Arc::new(AtomicU64::new(0)),
+            dev_ring: DevRingShared {
+                enabled: Arc::new(AtomicBool::new(false)),
+                privacy_paused: Arc::new(AtomicBool::new(false)),
+                len_samples: Arc::new(AtomicU32::new(0)),
+            },
+            vad_pcm_tx,
+        };
+
+        let t0 = std::time::Instant::now();
+        rec.shutdown_fast(std::time::Duration::from_millis(60));
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "shutdown_fast must share a single bounded deadline instead of stacking 5s waits (elapsed={elapsed:?})"
+        );
     }
 }

@@ -347,6 +347,53 @@ pub fn clear_whisper_cache() {
     }
 }
 
+/// Time-bounded Whisper/VAD/Parakeet cache teardown for app exit (safe on the UI/AppKit main thread).
+///
+/// Sets all shutdown flags immediately and frees idle Metal/ONNX engines within `max_wait`, but
+/// never blocks Quit indefinitely if a background `spawn_blocking` model load or inference holds
+/// a mutex at exit time.
+pub fn clear_whisper_cache_bounded(max_wait: std::time::Duration) {
+    let deadline = std::time::Instant::now() + max_wait;
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    crate::silero_vad::clear_silero_vad_cache_bounded(deadline);
+    crate::smart_turn::clear_smart_turn_cache();
+    crate::parakeet::clear_parakeet_cache_bounded(deadline);
+
+    let load_guard = loop {
+        if let Some(guard) = load_lock().try_lock() {
+            break guard;
+        }
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+
+    if let Some(cache) = CONTEXT_CACHE.get() {
+        let engines: Vec<Arc<CachedWhisperEngine>> = match cache.try_lock() {
+            Some(mut guard) => std::mem::take(&mut *guard),
+            None => Vec::new(),
+        };
+        drop(load_guard);
+        for engine in engines {
+            let acquired = loop {
+                if let Some(_guard) = engine.state.try_lock() {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            if acquired {
+                drop(engine);
+            } else {
+                std::mem::forget(engine);
+            }
+        }
+    }
+}
+
 /// Returns the filenames/IDs of Whisper models currently loaded in Metal/GGML RAM
 /// (non-blocking `try_lock` so UI telemetry never stalls active dictation).
 pub fn loaded_whisper_models() -> Vec<String> {

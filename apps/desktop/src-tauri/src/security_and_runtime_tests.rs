@@ -180,6 +180,7 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         tts_active_card_id: Arc::new(Mutex::new(None)),
         tts_watch_gen: Arc::new(AtomicU64::new(0)),
         instance_lock: Arc::new(Mutex::new(None)),
+        shutdown_started: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -1420,4 +1421,39 @@ fn foreground_busy_reasons_covers_dictation_pending_send_and_mid_send() {
         .store(crate::VOICE_STOPPING_GEN_IDLE, Ordering::SeqCst);
     *state.tts_active_card_id.lock() = None;
     assert!(state.foreground_busy_reasons().is_empty());
+}
+
+#[test]
+fn shutdown_cleanup_is_idempotent_and_strictly_bounded() {
+    let tmp = TempTestDir::new("hud-shutdown-cleanup-bounded");
+    let state = make_isolated_test_app_state(tmp.path());
+
+    assert!(!state.shutdown_started.load(Ordering::SeqCst));
+    state.call_mode_active.store(true, Ordering::SeqCst);
+
+    let t0 = std::time::Instant::now();
+    crate::background::shutdown_cleanup(&state);
+    let first_elapsed = t0.elapsed();
+
+    assert!(state.shutdown_started.load(Ordering::SeqCst));
+    assert!(!state.call_mode_active.load(Ordering::SeqCst));
+    assert!(
+        first_elapsed < std::time::Duration::from_millis(750),
+        "first shutdown_cleanup must remain well below macOS AppKit termination watchdogs (elapsed={first_elapsed:?})"
+    );
+
+    // Second invocation (e.g. tray Quit followed by RunEvent::Exit) must short-circuit as a no-op
+    // rather than re-running teardown.
+    state.call_mode_active.store(true, Ordering::SeqCst);
+    let t1 = std::time::Instant::now();
+    crate::background::shutdown_cleanup(&state);
+    let second_elapsed = t1.elapsed();
+    assert!(
+        state.call_mode_active.load(Ordering::SeqCst),
+        "repeated shutdown_cleanup must short-circuit without re-running teardown"
+    );
+    assert!(
+        second_elapsed < std::time::Duration::from_millis(20),
+        "repeated shutdown_cleanup must return immediately (elapsed={second_elapsed:?})"
+    );
 }

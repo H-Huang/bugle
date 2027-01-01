@@ -162,8 +162,21 @@ impl ToolProcessSupervisor {
     }
 
     pub fn stop_all(&self, state: &AppState) {
+        self.stop_all_bounded(state, std::time::Duration::from_secs(2));
+    }
+
+    pub fn stop_all_bounded(&self, state: &AppState, max_wait: std::time::Duration) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        let _sync = self.sync_lock.lock();
+        let deadline = std::time::Instant::now() + max_wait;
+        let _sync = loop {
+            if let Some(guard) = self.sync_lock.try_lock() {
+                break Some(guard);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         let keys: Vec<String> = self.children.lock().keys().cloned().collect();
         for tool_id in keys {
             self.stop_tool(state, &tool_id);

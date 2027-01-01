@@ -142,7 +142,7 @@ pub use voice_prompt::{
     extract_window_terms, is_noise_learned_term,
 };
 pub use whisper::{
-    clear_whisper_cache, delete_whisper_model, download_whisper_model,
+    clear_whisper_cache, clear_whisper_cache_bounded, delete_whisper_model, download_whisper_model,
     evict_idle_whisper_engines, evict_unselected_stt_engines, is_dual_model_active,
     is_primary_whisper_model_cached,
     list_whisper_models, loaded_whisper_models, prewarm_primary_whisper_model,

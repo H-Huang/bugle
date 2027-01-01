@@ -140,6 +140,12 @@ pub(crate) fn open_or_reveal_path_blocking(target: &std::path::Path, reveal_in_f
 }
 
 pub(crate) fn shutdown_cleanup(state: &AppState) {
+    // Idempotent guard: tray Quit calls `shutdown_cleanup` before `app_handle.exit(0)`, which then
+    // also fires `RunEvent::Exit`. Never run shutdown teardown twice on the main thread.
+    if state.shutdown_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
     if let Some(handle) = state.app_handle.lock().clone() {
         crate::window_state::flush_main_window_bounds(&handle);
     }
@@ -149,7 +155,9 @@ pub(crate) fn shutdown_cleanup(state: &AppState) {
     state.call_mode_active.store(false, Ordering::SeqCst);
     state.dashcam_sys_audio_active.store(false, Ordering::SeqCst);
     state.tool_sys_audio_lease_active.store(false, Ordering::SeqCst);
-    state.tool_supervisor.stop_all(state);
+    state
+        .tool_supervisor
+        .stop_all_bounded(state, std::time::Duration::from_millis(80));
     state.thread_watches.abort_all();
     state.call_mic_active.store(false, Ordering::SeqCst);
     state.meeting_auto_mic_active.store(false, Ordering::SeqCst);
@@ -173,21 +181,6 @@ pub(crate) fn shutdown_cleanup(state: &AppState) {
     }
     crate::anchor_pill::cancel_inflight_ambient_llm(state);
     state.personal_lora.cancel_active();
-    if state.sys_audio.is_active() {
-        state.sys_audio.stop();
-    }
-    let _ = crate::voice_flag::cancel_active_voice_flag(state);
-    if state.audio.is_recording() {
-        let _ = state.audio.stop_and_take_pcm_16khz();
-    }
-    let _ = state.audio.configure_vad(false, 0.025);
-    let _ = state.audio.configure_dev_ring(false);
-    if let Some(sess) = hud_devtools::crash_recorder::current_crash_session() {
-        let _ = state
-            .store
-            .mark_dev_session_clean_exit(&sess.session_id, chrono::Utc::now().timestamp_millis());
-    }
-    hud_devtools::crash_recorder::end_crash_recorder_session();
     {
         let mut rt = state.anchor_pill.lock();
         if let Some(h) = rt.dwell_task.take() {
@@ -203,9 +196,31 @@ pub(crate) fn shutdown_cleanup(state: &AppState) {
             flag.store(true, Ordering::Relaxed);
         }
     }
-    embedded_llm::clear_embedded_llm_cache();
-    clear_whisper_cache();
+    let _ = crate::voice_flag::cancel_active_voice_flag(state);
+
+    // Record clean exit and release the single-instance lock BEFORE bounded audio/ML teardown so
+    // an abrupt OS exit or relaunch never sees a stale crash marker or held lock.
+    if let Some(sess) = hud_devtools::crash_recorder::current_crash_session() {
+        let _ = state
+            .store
+            .mark_dev_session_clean_exit(&sess.session_id, chrono::Utc::now().timestamp_millis());
+    }
+    hud_devtools::crash_recorder::end_crash_recorder_session();
     let _ = state.instance_lock.lock().take();
+
+    // Strictly time-bounded audio & ML teardown: `shutdown_cleanup` runs synchronously on the
+    // macOS AppKit main thread inside `NSApplicationWillTerminateNotification`, where blocking
+    // >3s causes macOS Dock to mark the app unresponsive and require Force Quit.
+    if state.sys_audio.is_active() {
+        state
+            .sys_audio
+            .stop_with_timeout(std::time::Duration::from_millis(150));
+    }
+    state
+        .audio
+        .shutdown_fast(std::time::Duration::from_millis(150));
+    embedded_llm::shutdown_embedded_llm_fast(std::time::Duration::from_millis(120));
+    clear_whisper_cache_bounded(std::time::Duration::from_millis(120));
 }
 
 pub(crate) fn spawn_whisper_preload(state: AppState, delay_startup: bool) {

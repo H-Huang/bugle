@@ -420,6 +420,39 @@ pub fn clear_parakeet_cache() {
     }
 }
 
+/// Time-bounded Parakeet cache teardown for app exit (never blocks main thread past `deadline`).
+pub fn clear_parakeet_cache_bounded(deadline: std::time::Instant) {
+    PARAKEET_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    let load_guard = loop {
+        if let Some(guard) = parakeet_load_lock().try_lock() {
+            break guard;
+        }
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    let evicted = PARAKEET_CACHE
+        .get()
+        .and_then(|c| c.try_lock().and_then(|mut g| g.take()));
+    drop(load_guard);
+    if let Some(engine) = evicted {
+        loop {
+            if engine.state.try_lock().is_some() {
+                drop(engine);
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                // Intentionally skip dropping while an in-flight inference holds `state`;
+                // the OS reclaims all process memory immediately on exit.
+                std::mem::forget(engine);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+
 /// Deletes the cached Parakeet ONNX model directory from disk after evicting active sessions.
 pub fn delete_parakeet_model() -> Result<()> {
     let _dl_guard = parakeet_download_lock()

@@ -209,15 +209,17 @@ impl WorkerProcess {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn shutdown_inner(&mut self, wait_gracefully: bool) {
+    fn shutdown_inner(&mut self, grace: Option<Duration>) {
         if self.shutdown_done {
             return;
         }
         self.shutdown_done = true;
+        let pid = self.child.id();
+        let _ = WORKER_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
         clear_worker_meta();
-        if wait_gracefully {
+        if let Some(grace) = grace {
             let _ = self.send_cmd(&WorkerCommand::Quit);
-            let deadline = Instant::now() + Duration::from_millis(600);
+            let deadline = Instant::now() + grace;
             loop {
                 match self.child.try_wait() {
                     Ok(Some(_)) => return,
@@ -225,7 +227,7 @@ impl WorkerProcess {
                         if Instant::now() >= deadline {
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(15));
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                     Err(_) => break,
                 }
@@ -236,13 +238,17 @@ impl WorkerProcess {
     }
 
     fn shutdown(mut self) {
-        self.shutdown_inner(true);
+        self.shutdown_inner(Some(Duration::from_millis(600)));
+    }
+
+    fn shutdown_with_grace(mut self, grace: Duration) {
+        self.shutdown_inner(Some(grace));
     }
 }
 
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
-        self.shutdown_inner(false);
+        self.shutdown_inner(None);
     }
 }
 
@@ -262,6 +268,36 @@ static ACTIVE_PREFILL_TARGET: OnceLock<CancelTargetSlot> = OnceLock::new();
 static ACTIVE_GENERATIONS: AtomicU64 = AtomicU64::new(0);
 static PREFILL_GENERATION: AtomicU64 = AtomicU64::new(0);
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+static WORKER_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn force_kill_worker_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        // SAFETY: Sending SIGKILL to a child worker PID we spawned is safe; ESRCH is ignored.
+        unsafe {
+            let _ = kill(pid as i32, SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
 
 fn download_lock() -> &'static tokio::sync::Mutex<()> {
     DOWNLOAD_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -520,13 +556,53 @@ pub fn embedded_llm_worker_status() -> EmbeddedLlmWorkerStatus {
 }
 
 /// Shuts down the isolated `bugle-llm` worker process to reclaim 100% of GPU/RAM
-/// (call on app shutdown).
+/// (call on explicit cache clear).
 pub fn clear_embedded_llm_cache() {
     let mut slot = worker_slot().lock();
     if let Some(worker) = slot.take() {
         worker.shutdown();
     }
     clear_worker_meta();
+}
+
+/// Time-bounded shutdown for app exit (safe to call on the UI/AppKit main thread).
+///
+/// Unlike [`clear_embedded_llm_cache`], this never blocks indefinitely on `WORKER_SLOT` if a
+/// background model load (e.g. Metal shader compilation) or generation is in progress: it kills
+/// the `bugle-llm` child PID immediately so any blocked stdout read unblocks with EOF, then waits
+/// at most `timeout` before returning.
+pub fn shutdown_embedded_llm_fast(timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    cancel_active_speculative_prefill();
+    if let Some(slot_mutex) = WORKER_SLOT.get() {
+        if let Some(mut slot) = slot_mutex.try_lock() {
+            if let Some(worker) = slot.take() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                worker.shutdown_with_grace(remaining.min(Duration::from_millis(120)));
+            }
+            clear_worker_meta();
+            return;
+        }
+        // `WORKER_SLOT` is held by an in-flight model load or generation. Terminate the child PID
+        // immediately so GPU/RAM is reclaimed and the background reader unblocks with EOF.
+        let pid = WORKER_PID.swap(0, Ordering::SeqCst);
+        force_kill_worker_pid(pid);
+        clear_worker_meta();
+        while Instant::now() < deadline {
+            if let Some(mut slot) = slot_mutex.try_lock() {
+                if let Some(worker) = slot.take() {
+                    worker.shutdown_with_grace(Duration::from_millis(10));
+                }
+                clear_worker_meta();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    } else {
+        let pid = WORKER_PID.swap(0, Ordering::SeqCst);
+        force_kill_worker_pid(pid);
+        clear_worker_meta();
+    }
 }
 
 /// Terminates the isolated `bugle-llm` worker if it has been idle for at least
@@ -637,6 +713,7 @@ fn spawn_worker_process() -> Result<WorkerProcess> {
             bin.display()
         )
     })?;
+    WORKER_PID.store(child.id(), Ordering::SeqCst);
 
     let stdin = child
         .stdin
@@ -1726,5 +1803,34 @@ mod tests {
         );
 
         clear_embedded_llm_cache();
+    }
+
+    #[test]
+    fn shutdown_embedded_llm_fast_is_bounded_when_worker_slot_is_contended() {
+        // Hold WORKER_SLOT on a background thread to simulate an in-flight model load / Metal compile.
+        let slot = worker_slot();
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(AtomicBool::new(false));
+        let started_bg = started.clone();
+        let release_bg = release.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = slot.lock();
+            started_bg.wait();
+            while !release_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        started.wait();
+        let t0 = Instant::now();
+        shutdown_embedded_llm_fast(Duration::from_millis(40));
+        let elapsed = t0.elapsed();
+        release.store(true, Ordering::Release);
+        holder.join().expect("holder thread joined");
+
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "shutdown_embedded_llm_fast should not block indefinitely while WORKER_SLOT is held (elapsed={elapsed:?})"
+        );
     }
 }
