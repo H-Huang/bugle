@@ -119,7 +119,11 @@ try {
   }
 
   if (Get-Command Unblock-File -ErrorAction SilentlyContinue) {
-    Unblock-File -Path $installerPath -ErrorAction SilentlyContinue
+    try {
+      Unblock-File -Path $installerPath -ErrorAction SilentlyContinue
+    } catch {
+      # Ignore on non-NTFS filesystems or non-Windows PowerShell hosts.
+    }
   }
 
   Write-Host "==> Launching Bugle installer..."

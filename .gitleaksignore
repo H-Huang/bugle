@@ -1,6 +1,7 @@
 # Documented false-positive Gitleaks fingerprints (never add real credentials here).
 # Docs prose describing browser window exclusions (flagged by generic-api-key):
 2a283300466279939118c172e9f561c8f0c8023c:README.md:generic-api-key:49
+0a27683107cbf174bda415e61d87291ca454aaba:README.md:generic-api-key:148
 1890146f8feb9b6ef69cbdaa476589bb7a93bf97:docs/index.html:generic-api-key:487
 dd1f16f2c573f74da04544cac9edc30da850b91b:apps/docs/src/content/docs/reference/troubleshooting.mdx:generic-api-key:46
 7f4d48a2cde8d88822036dce31e57d2cd0daf26b:apps/docs/src/content/docs/surfaces/record-and-dashcam.mdx:generic-api-key:34

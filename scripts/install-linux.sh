@@ -66,11 +66,15 @@ can_use_apt() {
   command -v apt-get >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1
 }
 
+has_controlling_tty() {
+  ( : </dev/tty ) 2>/dev/null
+}
+
 can_elevate() {
   [[ "$(id -u)" -eq 0 ]] && return 0
   command -v sudo >/dev/null 2>&1 || return 1
   sudo -n true 2>/dev/null && return 0
-  [[ -r /dev/tty ]] && return 0
+  has_controlling_tty && return 0
   return 1
 }
 
@@ -188,10 +192,13 @@ if [[ "$FORMAT" == "deb" ]]; then
   echo "==> Installing Debian package (${ASSET_NAME})..."
   if [[ "$(id -u)" -eq 0 ]]; then
     apt-get install -y "$ASSET_PATH"
-  elif [[ -r /dev/tty ]]; then
+  elif sudo -n true 2>/dev/null; then
+    sudo -n apt-get install -y "$ASSET_PATH"
+  elif has_controlling_tty; then
     sudo apt-get install -y "$ASSET_PATH" </dev/tty
   else
-    sudo -n apt-get install -y "$ASSET_PATH"
+    echo "Error: root or sudo access is required to install the .deb package (re-run with --appimage for a user-local install)." >&2
+    exit 1
   fi
   echo ""
   echo "Installed Bugle via Debian package."
