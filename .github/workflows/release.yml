@@ -405,7 +405,7 @@ jobs:
             unset APPLE_SIGNING_IDENTITY
           fi
           python3 -m venv /tmp/dmgbuild-venv
-          /tmp/dmgbuild-venv/bin/pip install --quiet --disable-pip-version-check dmgbuild==1.6.1
+          /tmp/dmgbuild-venv/bin/pip install --quiet --disable-pip-version-check dmgbuild==2.0.0
           DMGBUILD_BIN=/tmp/dmgbuild-venv/bin/dmgbuild \
             ./scripts/build-macos-dmg.sh \
             --app "${{ matrix.bundle_dir }}/macos/Bugle.app" \

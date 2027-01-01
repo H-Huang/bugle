@@ -20,7 +20,6 @@ icon_path = defines.get(
 
 # Output image format: compressed zlib UDZO (standard macOS distribution DMG).
 format = "UDZO"
-compression_level = 9
 size = None
 
 # Volume contents: Bugle.app on the left, Applications symlink on the right.

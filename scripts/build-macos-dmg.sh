@@ -101,7 +101,7 @@ elif command -v dmgbuild >/dev/null 2>&1; then
 elif python3 -c "import dmgbuild" >/dev/null 2>&1; then
   DMGBUILD_CMD=("python3" "-m" "dmgbuild")
 elif command -v uvx >/dev/null 2>&1; then
-  DMGBUILD_CMD=("uvx" "--from" "dmgbuild==1.6.1" "dmgbuild")
+  DMGBUILD_CMD=("uvx" "--from" "dmgbuild==2.0.0" "dmgbuild")
 else
   echo "Error: dmgbuild not found. Install with 'pip install dmgbuild' or ensure 'uvx' is available." >&2
   exit 1
