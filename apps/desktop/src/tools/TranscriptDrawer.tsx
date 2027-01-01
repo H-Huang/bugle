@@ -23,7 +23,9 @@ import {
   Loader2,
   Mic,
   MicOff,
+  Pause,
   Pencil,
+  Play,
   Save,
   Timer,
   Trash2,
@@ -158,6 +160,8 @@ function segmentSpeakerLabel(seg: TranscriptSegment): string {
 
 interface Props {
   active: boolean;
+  /** When true, transcript audio capture (system audio + call mic) is paused while Dashcam visual capture remains active. */
+  paused?: boolean;
   /** When true (no answer cards below), expands the transcript viewport to fill the main HUD area. */
   expandToFill?: boolean;
   micActive: boolean;
@@ -178,6 +182,7 @@ interface Props {
   exploredSegmentIds: Set<string>;
   cachedLensesBySegment?: Map<string, Set<CallInspectLens>>;
   flaggedExcerpts: FlaggedExcerpt[];
+  onTogglePause?: () => void;
   onToggleMic: () => void;
   onToggleAutoAnswer: () => void;
   onAsk: (mode: RecordAssistMode) => void;
@@ -946,6 +951,7 @@ const FinalizedTranscriptList = memo(function FinalizedTranscriptList({
 
 export const TranscriptDrawer = memo(function TranscriptDrawer({
   active,
+  paused = false,
   expandToFill = false,
   micActive,
   autoAnswer,
@@ -965,6 +971,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   exploredSegmentIds,
   cachedLensesBySegment,
   flaggedExcerpts,
+  onTogglePause,
   onToggleMic,
   onToggleAutoAnswer,
   onAsk,
@@ -1016,6 +1023,9 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
   const [customMinutesDraft, setCustomMinutesDraft] = useState("");
   const [includePageContext, setIncludePageContext] = useState(true);
   const [timerEndsAtMs, setTimerEndsAtMs] = useState<number | null>(null);
+  const [pausedTimerRemainingMs, setPausedTimerRemainingMs] = useState<
+    number | null
+  >(null);
   const [timerStartedAtMs, setTimerStartedAtMs] = useState<number | null>(null);
   const [capturedContexts, setCapturedContexts] = useState<
     SaveTranscriptContextInput[]
@@ -1606,6 +1616,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       Math.round((Date.now() - startedAt) / 1000)
     );
     setTimerEndsAtMs(null);
+    setPausedTimerRemainingMs(null);
     setTimerStartedAtMs(null);
     setTimerMenuOpen(false);
     try {
@@ -1646,28 +1657,48 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
       finishingTimerRef.current = false;
       setSaveTranscriptError(null);
       setTimerStartedAtMs(now);
-      setTimerEndsAtMs(now + totalSecs * 1000);
+      if (paused) {
+        setTimerEndsAtMs(null);
+        setPausedTimerRemainingMs(totalSecs * 1000);
+      } else {
+        setPausedTimerRemainingMs(null);
+        setTimerEndsAtMs(now + totalSecs * 1000);
+      }
       setTimerMenuOpen(false);
       setCustomMinutesDraft("");
-      if (includePageContext) {
+      if (includePageContext && !paused) {
         void captureOneContext();
       }
     },
-    [captureOneContext, includePageContext]
+    [captureOneContext, includePageContext, paused]
   );
 
   const cancelTimedRecording = useCallback(() => {
     finishingTimerRef.current = false;
     setTimerEndsAtMs(null);
+    setPausedTimerRemainingMs(null);
     setTimerStartedAtMs(null);
     setTimerMenuOpen(false);
   }, []);
+
+  // Freeze/resume active timed-recording countdown when transcript recording is paused.
+  useEffect(() => {
+    if (paused) {
+      if (timerEndsAtMs !== null) {
+        setPausedTimerRemainingMs(Math.max(1000, timerEndsAtMs - Date.now()));
+        setTimerEndsAtMs(null);
+      }
+    } else if (pausedTimerRemainingMs !== null) {
+      setTimerEndsAtMs(Date.now() + pausedTimerRemainingMs);
+      setPausedTimerRemainingMs(null);
+    }
+  }, [paused, timerEndsAtMs, pausedTimerRemainingMs]);
 
   // Auto-finish timeout + periodic page-context capture while a timed recording is active.
   // Per-second UI countdown lives inside leaf `<TimerButtonCountdown>` / `<LiveCountdownText>`
   // so an active timed recording never re-renders the entire drawer at 1 Hz.
   useEffect(() => {
-    if (!active || timerEndsAtMs === null) return;
+    if (!active || paused || timerEndsAtMs === null) return;
     const delayMs = Math.max(0, timerEndsAtMs - Date.now());
     const finishId = window.setTimeout(() => {
       void finishTimedRecordingRef.current();
@@ -2341,7 +2372,9 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
     <CustomTranscriptActionsContext.Provider value={customToolsContextValue}>
     <div
       data-testid="transcript-drawer-root"
-      className={`flex min-h-0 flex-col border-b border-white/10 bg-emerald-950/20 px-2.5 py-1.5 ${
+      className={`flex min-h-0 flex-col border-b border-white/10 px-2.5 py-1.5 ${
+        paused ? "bg-amber-950/15" : "bg-emerald-950/20"
+      } ${
         expandToFill ? "flex-1" : "max-h-[40%] shrink-0"
       }`}
     >
@@ -2351,16 +2384,59 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1"
       >
         <div className="flex min-w-0 items-center gap-1.5">
-          <AudioLevelBars
-            channel="call"
-            scales={CALL_BAR_SCALES}
-            gain={4.8}
-            minRatio={0.18}
-            className="flex h-3 items-end gap-[2px]"
-            barClassName="w-[2px] rounded-full bg-emerald-300/85 transition-transform duration-100"
-            title="Live audio level"
-          />
-          {latencyMs !== null && (
+          {paused ? (
+            <Pause
+              className="h-3 w-3 shrink-0 text-amber-300"
+              aria-hidden="true"
+            />
+          ) : (
+            <AudioLevelBars
+              channel="call"
+              scales={CALL_BAR_SCALES}
+              gain={4.8}
+              minRatio={0.18}
+              className="flex h-3 items-end gap-[2px]"
+              barClassName="w-[2px] rounded-full bg-emerald-300/85 transition-transform duration-100"
+              title="Live audio level"
+            />
+          )}
+          {onTogglePause && (
+            <button
+              type="button"
+              data-testid="transcript-pause-btn"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onTogglePause}
+              aria-pressed={paused}
+              aria-label={
+                paused
+                  ? "Resume transcript recording"
+                  : "Pause transcript recording"
+              }
+              title={
+                paused
+                  ? "Resume transcript recording"
+                  : "Pause transcript recording (Dashcam screen memory stays active)"
+              }
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                paused
+                  ? "border-amber-400/55 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
+                  : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-amber-400/40 hover:text-amber-100"
+              }`}
+            >
+              {paused ? (
+                <>
+                  <Play className="h-2.5 w-2.5 shrink-0 fill-amber-300/40 text-amber-300" />
+                  <span>Resume</span>
+                </>
+              ) : (
+                <>
+                  <Pause className="h-2.5 w-2.5 shrink-0" />
+                  <span>Pause</span>
+                </>
+              )}
+            </button>
+          )}
+          {!paused && latencyMs !== null && (
             <span
               className="min-w-[38px] shrink-0 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-1.5 py-[1px] text-center text-[9px] font-medium text-emerald-300/90 tabular-nums"
               title="Local speech recognition latency per pass"
@@ -2409,7 +2485,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             onClick={() => setTimerMenuOpen((prev) => !prev)}
             aria-label="Timed recording and page context capture"
             className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
-              timerEndsAtMs !== null
+              timerEndsAtMs !== null || pausedTimerRemainingMs !== null
                 ? "border-amber-400/50 bg-amber-500/18 text-amber-100"
                 : timerMenuOpen
                   ? "border-sky-400/40 bg-sky-500/15 text-sky-200"
@@ -2418,17 +2494,23 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             title={
               timerEndsAtMs !== null
                 ? "Timed capture active — click to Save & Stop or cancel"
-                : "Record transcript + page context for a set duration and auto-save"
+                : pausedTimerRemainingMs !== null
+                  ? "Timed capture paused — resumes when transcript recording resumes"
+                  : "Record transcript + page context for a set duration and auto-save"
             }
           >
             <Timer className="h-2.5 w-2.5 shrink-0" />
             <span
               className={
-                timerEndsAtMs !== null ? "font-mono tabular-nums" : ""
+                timerEndsAtMs !== null || pausedTimerRemainingMs !== null
+                  ? "font-mono tabular-nums"
+                  : ""
               }
             >
               {timerEndsAtMs !== null ? (
                 <TimerButtonCountdown endsAtMs={timerEndsAtMs} />
+              ) : pausedTimerRemainingMs !== null ? (
+                formatCountdown(Math.ceil(pausedTimerRemainingMs / 1000))
               ) : (
                 "Timer"
               )}
@@ -2457,21 +2539,24 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
 
           <button
             type="button"
+            disabled={paused}
             onMouseDown={(e) => e.preventDefault()}
             onClick={onToggleMic}
             aria-label="Toggle transcribing your microphone while recording"
-            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
-              micActive
+            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition disabled:pointer-events-none disabled:opacity-40 ${
+              micActive && !paused
                 ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
                 : "border-white/10 bg-white/[0.04] text-slate-400 hover:text-slate-200"
             }`}
             title={
-              micActive
-                ? "Transcribing your mic too"
-                : "Also transcribe your mic"
+              paused
+                ? "Resume transcript recording to toggle your mic"
+                : micActive
+                  ? "Transcribing your mic too"
+                  : "Also transcribe your mic"
             }
           >
-            {micActive ? (
+            {micActive && !paused ? (
               <Mic className="h-2.5 w-2.5 shrink-0" />
             ) : (
               <MicOff className="h-2.5 w-2.5 shrink-0" />
@@ -2607,6 +2692,27 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
             </div>
           )}
 
+          {paused && (
+            <div
+              data-testid="transcript-paused-banner"
+              className="mt-1 flex shrink-0 items-center justify-between gap-2 rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200/95"
+            >
+              <span className="truncate">
+                Transcript recording paused · Dashcam screen capture is still active
+              </span>
+              {onTogglePause && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={onTogglePause}
+                  className="shrink-0 font-semibold text-amber-100 underline decoration-amber-300/60 underline-offset-2 transition hover:text-white"
+                >
+                  Resume
+                </button>
+              )}
+            </div>
+          )}
+
           {message && /warn|fail|error|stop/i.test(message) && (
         <div
           className="mt-1 truncate text-[10px] text-amber-300/90"
@@ -2621,6 +2727,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
         <Suspense fallback={null}>
           <LazyTimedRecordingPopover
             timerEndsAtMs={timerEndsAtMs}
+            pausedRemainingMs={pausedTimerRemainingMs}
             includePageContext={includePageContext}
             capturedContextsCount={capturedContexts.length}
             savingTranscript={savingTranscript}
@@ -3150,7 +3257,7 @@ export const TranscriptDrawer = memo(function TranscriptDrawer({
           })
         ) : !hasTranscriptContent ? (
           <p className="px-1 py-0.5 text-[11px] text-slate-400">
-            Waiting for speech...
+            {paused ? "Transcript recording is paused." : "Waiting for speech..."}
           </p>
         ) : (
           <>

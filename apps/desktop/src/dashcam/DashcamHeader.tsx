@@ -91,6 +91,7 @@ export interface DashcamToolRailProps {
   voiceState: VoiceState;
   dictateArmed: boolean;
   transcriptOpen: boolean;
+  callPaused?: boolean;
   attentionOpen?: boolean;
   attentionCount?: number;
   attentionActiveWatches?: number;
@@ -153,6 +154,7 @@ export const DashcamToolRail = memo(function DashcamToolRail({
   voiceState,
   dictateArmed,
   transcriptOpen,
+  callPaused = false,
   attentionOpen = false,
   attentionCount = 0,
   attentionActiveWatches = 0,
@@ -204,7 +206,9 @@ export const DashcamToolRail = memo(function DashcamToolRail({
     };
   }, []);
 
-  const conversationActive = !dashcamPaused && (callSpeechActive || callAudioHot);
+  const conversationActive =
+    !dashcamPaused && !callPaused && (callSpeechActive || callAudioHot);
+  const transcriptPaused = callPaused && !dashcamPaused;
 
   const utilityTileBase =
     "relative flex w-full flex-col items-center justify-center gap-0.5 rounded-xl border px-1 py-1.5 text-[8.5px] font-medium leading-tight shadow-md transition";
@@ -362,26 +366,40 @@ export const DashcamToolRail = memo(function DashcamToolRail({
       {/* Secondary Utility: Live Transcript Drawer */}
       <button
         type="button"
+        data-testid="rail-transcript-btn"
+        data-paused={transcriptPaused ? "true" : undefined}
         onMouseDown={(e) => e.preventDefault()}
         onClick={onToggleTranscriptTool}
         aria-pressed={transcriptOpen}
-        aria-label={`Transcript tool (${hotkeyLabels.modeCall})`}
+        aria-label={
+          transcriptPaused
+            ? `Transcript tool paused (${hotkeyLabels.modeCall})`
+            : `Transcript tool (${hotkeyLabels.modeCall})`
+        }
         title={
-          conversationActive
-            ? `Active conversation audio detected — click to ${transcriptOpen ? "hide" : "show"} live transcript (${hotkeyLabels.modeCall})`
-            : transcriptOpen
-              ? `Hide live transcript drawer (${hotkeyLabels.modeCall})`
-              : `Show live transcript drawer (${hotkeyLabels.modeCall})`
+          transcriptPaused
+            ? `Transcript recording paused — Dashcam screen memory is still active · click to ${transcriptOpen ? "hide" : "show"} drawer (${hotkeyLabels.modeCall})`
+            : conversationActive
+              ? `Active conversation audio detected — click to ${transcriptOpen ? "hide" : "show"} live transcript (${hotkeyLabels.modeCall})`
+              : transcriptOpen
+                ? `Hide live transcript drawer (${hotkeyLabels.modeCall})`
+                : `Show live transcript drawer (${hotkeyLabels.modeCall})`
         }
         className={`${utilityTileBase} ${
-          transcriptOpen
-            ? "border-emerald-400/45 bg-[#0c1d16]/[0.96] text-emerald-100 shadow-emerald-950/30"
-            : conversationActive
-              ? "border-emerald-400/35 bg-[#0c1814]/[0.95] text-emerald-200 hover:border-emerald-400/50 hover:text-emerald-100"
-              : "border-white/8 bg-[#0c0f16]/[0.85] text-slate-500 hover:border-emerald-400/30 hover:text-emerald-100"
+          transcriptPaused
+            ? transcriptOpen
+              ? "border-amber-400/50 bg-[#20180c]/[0.96] text-amber-100 shadow-amber-950/30"
+              : "border-amber-400/35 bg-[#1a150b]/[0.95] text-amber-200 hover:border-amber-400/55 hover:text-amber-100"
+            : transcriptOpen
+              ? "border-emerald-400/45 bg-[#0c1d16]/[0.96] text-emerald-100 shadow-emerald-950/30"
+              : conversationActive
+                ? "border-emerald-400/35 bg-[#0c1814]/[0.95] text-emerald-200 hover:border-emerald-400/50 hover:text-emerald-100"
+                : "border-white/8 bg-[#0c0f16]/[0.85] text-slate-500 hover:border-emerald-400/30 hover:text-emerald-100"
         }`}
       >
-        {conversationActive ? (
+        {transcriptPaused ? (
+          <Pause className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+        ) : conversationActive ? (
           <AudioLevelBars
             channel="call"
             scales={TRANSCRIPT_WAVE_SCALES}
@@ -395,11 +413,16 @@ export const DashcamToolRail = memo(function DashcamToolRail({
           <Headphones className="h-3.5 w-3.5 shrink-0" />
         )}
         <span className="text-[8px] tracking-tight">Transcript</span>
+        {transcriptPaused && (
+          <span className="rounded-full bg-amber-500/20 px-1 py-[0.5px] text-[6.5px] font-bold uppercase tracking-wider text-amber-200">
+            Paused
+          </span>
+        )}
         {shortcutBadgesVisible && (
           <Keycap
             label={hotkeyLabels.modeCall}
             size="xs"
-            tone="emerald"
+            tone={transcriptPaused ? "amber" : "emerald"}
             className="mt-0.5"
           />
         )}

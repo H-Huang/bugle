@@ -94,6 +94,8 @@ fn make_isolated_test_app_state(tmp_dir: &Path) -> AppState {
         audio: AudioRecorderHandle::spawn(),
         sys_audio: SystemAudioHandle::spawn(),
         call_mode_active: Arc::new(AtomicBool::new(false)),
+        call_paused: Arc::new(AtomicBool::new(false)),
+        call_mic_before_pause: Arc::new(AtomicBool::new(false)),
         dashcam_sys_audio_active: Arc::new(AtomicBool::new(false)),
         tool_sys_audio_lease_active: Arc::new(AtomicBool::new(false)),
         call_mic_active: Arc::new(AtomicBool::new(false)),
@@ -684,6 +686,68 @@ fn owner_voice_sample_remove_and_replace_rebuilds_exact_centroid() {
     assert!(!status.enrolled);
     assert_eq!(status.sample_count, 0);
     assert!(status.enrollment_clips.is_empty());
+}
+
+#[test]
+fn transcript_recording_pause_gates_audio_without_pausing_dashcam() {
+    let tmp = TempTestDir::new("hud-transcript-pause");
+    let state = make_isolated_test_app_state(tmp.path());
+
+    // Active Dashcam + foreground transcript recording.
+    {
+        let mut s = state.settings.write();
+        s.dashcam.enabled = true;
+        s.dashcam.paused = false;
+        s.dashcam.auto_system_audio = true;
+        s.dashcam.recording_consent_acknowledged_at = Some("2026-04-20T00:00:00Z".to_string());
+    }
+    state.call_mode_active.store(true, Ordering::SeqCst);
+    state.dashcam_sys_audio_active.store(true, Ordering::SeqCst);
+
+    assert!(state.is_any_system_audio_session_active());
+    assert!(!crate::dashcam::should_skip_system_audio_transcription(&state));
+
+    // Pausing transcript recording suppresses system audio transcription & session activity
+    // WITHOUT pausing Dashcam itself.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let paused = rt
+        .block_on(crate::call_copilot::set_call_paused_internal(&state, true))
+        .expect("pause transcript recording");
+    assert!(paused);
+    assert!(state.call_paused.load(Ordering::SeqCst));
+    assert!(!state.settings.read().dashcam.paused, "Dashcam must stay unpaused");
+    assert!(state.call_mode_active.load(Ordering::SeqCst), "Transcript drawer stays open");
+    assert!(!state.is_any_system_audio_session_active());
+    assert!(crate::dashcam::should_skip_system_audio_transcription(&state));
+
+    // Background Dashcam audio ensure must respect `call_paused` and stay stopped.
+    let bg_started = rt
+        .block_on(crate::call_copilot::ensure_dashcam_system_audio(&state))
+        .expect("ensure_dashcam_system_audio while paused");
+    assert!(!bg_started);
+
+    // Toggling call mic while paused must be a safe no-op.
+    let mic_res = rt
+        .block_on(crate::call_copilot::toggle_call_mic_internal(&state))
+        .expect("toggle_call_mic while paused");
+    assert!(!mic_res);
+    assert!(!state.call_mic_active.load(Ordering::SeqCst));
+
+    // Unpausing clears the skip gate immediately (when call_mode_active is false, no live tap required).
+    state.call_mode_active.store(false, Ordering::SeqCst);
+    {
+        let mut s = state.settings.write();
+        s.dashcam.auto_system_audio = false;
+    }
+    let still_paused = rt
+        .block_on(crate::call_copilot::set_call_paused_internal(&state, false))
+        .expect("resume transcript recording");
+    assert!(!still_paused);
+    assert!(!state.call_paused.load(Ordering::SeqCst));
+    assert!(!crate::dashcam::should_skip_system_audio_transcription(&state));
 }
 
 // ---------------------------------------------------------------------------

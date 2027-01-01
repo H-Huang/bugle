@@ -247,9 +247,9 @@ function qualityLabel(quality: string): {
 } {
   if (quality === "gold_user_edit") {
     return {
-      text: "YOUR FIX",
+      text: "MARKED ACCURATE",
       title:
-        "Corrected or verified by you — weighted 2.5× during training to teach Bugle your accent & jargon.",
+        "Fixed or confirmed accurate by you — weighted 2.5× during training to teach Bugle your accent & jargon.",
       className: "bg-amber-500/20 text-amber-200 border-amber-500/30",
     };
   }
@@ -565,8 +565,8 @@ export default function VoiceDatasetInspectorApp({
         applyLoadedState(next, false);
         setNotice(
           wasUnchanged
-            ? "Marked clip as verified."
-            : "Saved fix — weighted 2.5× in your next personal voice training."
+            ? "Marked clip as accurate."
+            : "Saved and marked accurate — weighted 2.5× in your next personal voice training."
         );
       } catch (err) {
         setError(String(err));
@@ -757,8 +757,8 @@ export default function VoiceDatasetInspectorApp({
     },
     {
       id: "gold",
-      label: "Your Fixes",
-      title: "Clips you corrected or verified (weighted 2.5× during training)",
+      label: "Marked Accurate",
+      title: "Clips you fixed or confirmed accurate (weighted 2.5× during training)",
       count: counts?.gold ?? 0,
     },
     {
@@ -892,7 +892,7 @@ export default function VoiceDatasetInspectorApp({
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-[11.5px] leading-relaxed">
             <div className="rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2">
               <div className="font-semibold text-amber-200 mb-0.5">
-                1. Fix wrong words (“Your Fixes”)
+                1. Fix wrong words (“Marked Accurate”)
               </div>
               <p className="text-zinc-300">
                 Biggest impact. Listen and fix clips where Bugle misheard names,
@@ -1612,10 +1612,10 @@ export default function VoiceDatasetInspectorApp({
                       disabled={saving || !canSaveAsGold}
                       title={
                         isDirty
-                          ? "Save your correction as a high-priority training example (2.5× weight)"
+                          ? "Save your edit and mark this clip accurate (weighted 2.5× during training)"
                           : !isAlreadyGold
                             ? "Confirm this transcript matches the audio (G)"
-                            : "Already saved as Your Fix — edit text above to update"
+                            : "Already marked accurate — edit text above to update"
                       }
                       className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium border disabled:opacity-40 transition-colors ${
                         !isDirty && !isAlreadyGold && selectedClip.wer === 0
@@ -1625,10 +1625,10 @@ export default function VoiceDatasetInspectorApp({
                     >
                       <Save className="w-3.5 h-3.5" />
                       {isDirty
-                        ? "Save Fix (Teaches Model)"
+                        ? "Save & Mark Accurate"
                         : isAlreadyGold
-                          ? "Saved as Your Fix"
-                          : "Mark as Verified"}
+                          ? "Marked Accurate"
+                          : "Mark Accurate"}
                     </button>
 
                     {selectedClip.baseHypothesis &&
@@ -1740,7 +1740,7 @@ export default function VoiceDatasetInspectorApp({
             <kbd className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 font-mono text-[10px]">
               G
             </kbd>{" "}
-            Save / Verify
+            Mark Accurate
           </span>
           <span>
             <kbd className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300 font-mono text-[10px]">
@@ -1751,7 +1751,7 @@ export default function VoiceDatasetInspectorApp({
         </div>
         <span className="tabular-nums">
           {counts
-            ? `${counts.ready} ready (${counts.gold} your fixes) · ${counts.quarantined} auto-skipped · ${counts.excluded} excluded`
+            ? `${counts.ready} ready (${counts.gold} marked accurate) · ${counts.quarantined} auto-skipped · ${counts.excluded} excluded`
             : ""}
         </span>
       </footer>

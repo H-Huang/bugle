@@ -57,7 +57,8 @@ pub fn should_skip_audio_for_config(
 /// (Dashcam paused, or foreground app is in `ignored_audio_apps` like Spotify/Apple Music
 /// while no explicit pinned session is recording).
 pub fn should_skip_system_audio_transcription(state: &AppState) -> bool {
-    if state.focused_window_redaction.read().is_some()
+    if state.call_paused.load(Ordering::Relaxed)
+        || state.focused_window_redaction.read().is_some()
         || perception::is_secure_event_input_enabled()
     {
         return true;

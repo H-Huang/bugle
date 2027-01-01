@@ -17,6 +17,7 @@ pub(crate) struct BootstrapState {
     pub(crate) active_transcript_session: Option<shared_types::TranscriptSessionSummary>,
     pub(crate) active_resume_markers_ms: Vec<i64>,
     pub(crate) call_active: bool,
+    pub(crate) call_paused: bool,
     pub(crate) call_mic_active: bool,
     pub(crate) call_auto_answer: bool,
     pub(crate) mcp_endpoint: String,

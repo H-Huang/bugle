@@ -153,6 +153,8 @@ pub(crate) fn shutdown_cleanup(state: &AppState) {
         state.call_session.lock().finish_drain(sid);
     }
     state.call_mode_active.store(false, Ordering::SeqCst);
+    state.call_paused.store(false, Ordering::SeqCst);
+    state.call_mic_before_pause.store(false, Ordering::SeqCst);
     state.dashcam_sys_audio_active.store(false, Ordering::SeqCst);
     state.tool_sys_audio_lease_active.store(false, Ordering::SeqCst);
     state

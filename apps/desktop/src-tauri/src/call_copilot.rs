@@ -553,6 +553,7 @@ pub(crate) fn spawn_vad_consumer(state: AppState) {
 pub(crate) fn emit_call_state(state: &AppState, level: f32, message: Option<String>) {
     let _ = state.events_tx.send(HudEvent::CallStateChanged {
         active: state.call_mode_active.load(Ordering::Relaxed),
+        paused: state.call_paused.load(Ordering::Relaxed),
         mic_active: state.call_mic_active.load(Ordering::Relaxed),
         auto_answer: state.call_auto_answer.load(Ordering::Relaxed),
         level,
@@ -1827,7 +1828,8 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
     allow_auto_mic: bool,
 ) -> Result<bool, String> {
     if !enabled {
-        let keep_dashcam_bg = state.settings.read().dashcam.allows_auto_system_audio();
+        let keep_dashcam_bg = state.settings.read().dashcam.allows_auto_system_audio()
+            && !state.call_paused.load(Ordering::SeqCst);
         let was_active = state.call_mode_active.swap(false, Ordering::SeqCst);
         let was_mic = state.call_mic_active.load(Ordering::SeqCst);
         state.meeting_auto_mic_active.store(false, Ordering::SeqCst);
@@ -1957,6 +1959,15 @@ pub(crate) async fn set_call_mode_unlocked_with_mic_policy(
         return Ok(true);
     }
 
+    if state.call_paused.load(Ordering::SeqCst) {
+        // Keep foreground Transcript drawer open without starting audio capture while the user
+        // has explicitly paused transcript recording (Dashcam screen capture remains unaffected).
+        state.call_mode_active.store(true, Ordering::SeqCst);
+        emit_call_state(state, 0.0, Some("Transcript recording paused".to_string()));
+        crate::always_on_voice::emit_always_on_voice_status(state);
+        return Ok(true);
+    }
+
     let stt_cfg = state.settings.read().stt.clone();
     let already_mic = state.call_mic_active.load(Ordering::SeqCst);
     let will_take_mic = (allow_auto_mic && already_mic)
@@ -2064,6 +2075,9 @@ pub(crate) async fn persist_last_hud_mode_unlocked(state: &AppState, mode: &str)
 /// or touching the microphone, so Ask Mode, Privacy Guard, and `call_mic_default_on` remain
 /// completely unaffected while Dashcam buffers system speech in the background.
 pub(crate) async fn ensure_dashcam_system_audio(state: &AppState) -> Result<bool, String> {
+    if state.call_paused.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
     let cfg = state.settings.read().dashcam.clone();
     if !cfg.allows_auto_system_audio() {
         return Ok(false);
@@ -2078,6 +2092,9 @@ pub(crate) async fn ensure_dashcam_system_audio(state: &AppState) -> Result<bool
         return Ok(true);
     }
     let _mode_guard = state.mode_lock.lock().await;
+    if state.call_paused.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
     if state.call_mode_active.load(Ordering::SeqCst)
         || (state.dashcam_sys_audio_active.load(Ordering::SeqCst) && state.sys_audio.is_active())
     {
@@ -2518,6 +2535,158 @@ pub(crate) async fn set_call_mode_internal(state: &AppState, enabled: bool) -> R
     Ok(active)
 }
 
+/// Pauses or resumes transcript recording (system audio + call mic) independently of Dashcam
+/// screen capture and without sealing or clearing the active transcript session.
+pub(crate) async fn set_call_paused_internal(
+    state: &AppState,
+    paused: bool,
+) -> Result<bool, String> {
+    if paused {
+        let _mode_guard = state.mode_lock.lock().await;
+        let was_paused = state.call_paused.swap(true, Ordering::SeqCst);
+        if was_paused {
+            emit_call_state(state, 0.0, Some("Transcript recording paused".to_string()));
+            let _ = crate::dashcam::emit_dashcam_status_async(state).await;
+            return Ok(true);
+        }
+
+        let was_mic = state.call_mic_active.load(Ordering::SeqCst);
+        state.call_mic_before_pause.store(was_mic, Ordering::SeqCst);
+        state.meeting_auto_mic_active.store(false, Ordering::SeqCst);
+
+        if was_mic {
+            drain_call_mic_before_disable(state).await;
+            let (enable_vad, always_on, vad_threshold) = {
+                let s = state.settings.read();
+                (
+                    s.stt.enable_vad,
+                    s.stt.always_on_voice_type,
+                    s.stt.vad_threshold,
+                )
+            };
+            let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
+                enable_vad,
+                always_on,
+                state.always_on_voice_muted.load(Ordering::Relaxed),
+                false,
+            );
+            let audio = state.audio.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                audio.configure_vad(effective_vad, vad_threshold)
+            })
+            .await;
+            emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
+        }
+
+        state.dashcam_sys_audio_active.store(false, Ordering::SeqCst);
+        state.call_interim_abort.store(true, Ordering::SeqCst);
+        state.audio.set_external_sys_rms(0.0);
+        if !state.tool_sys_audio_lease_active.load(Ordering::SeqCst)
+            && (state.sys_audio.is_active() || state.sys_audio.status().reconnecting.is_some())
+        {
+            let sys_audio = state.sys_audio.clone();
+            let _ = tokio::task::spawn_blocking(move || sys_audio.stop()).await;
+        }
+        if state.dictation_priority_count.load(Ordering::SeqCst) == 0
+            && state.call_final_inflight.load(Ordering::SeqCst) == 0
+        {
+            state.call_interim_abort.store(false, Ordering::SeqCst);
+        }
+        emit_call_interim(state, TranscriptSpeaker::System, String::new(), None);
+        emit_call_interim(state, TranscriptSpeaker::User, String::new(), None);
+        emit_call_state(state, 0.0, Some("Transcript recording paused".to_string()));
+        crate::always_on_voice::emit_always_on_voice_status(state);
+        drop(_mode_guard);
+        let _ = crate::dashcam::emit_dashcam_status_async(state).await;
+        return Ok(true);
+    }
+
+    let should_resume_dashcam_bg = {
+        let _mode_guard = state.mode_lock.lock().await;
+        state.call_paused.store(false, Ordering::SeqCst);
+
+        if state.call_mode_active.load(Ordering::SeqCst) {
+            let stt_cfg = state.settings.read().stt.clone();
+            let want_mic = state.call_mic_before_pause.swap(false, Ordering::SeqCst);
+            let mut mic_started = state.call_mic_active.load(Ordering::SeqCst);
+
+            if want_mic && !mic_started {
+                abort_active_mic_dictation_for_call(state).await;
+                let audio = state.audio.clone();
+                let vad_threshold = stt_cfg.vad_threshold;
+                match tokio::task::spawn_blocking(move || audio.configure_vad(true, vad_threshold))
+                    .await
+                {
+                    Ok(Ok(())) => {
+                        mic_started = true;
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, "failed to restore You mic on transcript resume; continuing with system audio");
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "call mic worker error on transcript resume; continuing with system audio");
+                    }
+                }
+            }
+
+            if !state.sys_audio.is_active() {
+                let sys_audio = state.sys_audio.clone();
+                let start_res = tokio::task::spawn_blocking(move || sys_audio.start())
+                    .await
+                    .map_err(|e| format!("call audio worker error: {e}"))?;
+                if let Err(err) = start_res {
+                    state.call_paused.store(true, Ordering::SeqCst);
+                    state.call_mic_before_pause.store(want_mic, Ordering::SeqCst);
+                    if mic_started {
+                        let audio = state.audio.clone();
+                        let effective_vad = crate::always_on_voice::should_keep_mic_vad_open(
+                            stt_cfg.enable_vad,
+                            stt_cfg.always_on_voice_type,
+                            state.always_on_voice_muted.load(Ordering::Relaxed),
+                            false,
+                        );
+                        let vad_threshold = stt_cfg.vad_threshold;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            audio.configure_vad(effective_vad, vad_threshold)
+                        })
+                        .await;
+                    }
+                    let msg = format!("Call audio failed to resume: {err}");
+                    emit_call_state(state, 0.0, Some(msg.clone()));
+                    return Err(msg);
+                }
+                prepare_system_audio_transcription(state, &stt_cfg).await;
+            }
+            if !state.call_session.lock().is_active() {
+                state.call_session.lock().begin_session();
+            }
+
+            state.call_mic_active.store(mic_started, Ordering::SeqCst);
+            emit_call_state(
+                state,
+                state.sys_audio.current_level(),
+                Some(if mic_started {
+                    "Transcript recording resumed (call audio + your mic)".to_string()
+                } else {
+                    "Transcript recording resumed".to_string()
+                }),
+            );
+            crate::always_on_voice::emit_always_on_voice_status(state);
+            false
+        } else {
+            state.call_mic_before_pause.store(false, Ordering::SeqCst);
+            emit_call_state(state, 0.0, None);
+            state.settings.read().dashcam.allows_auto_system_audio()
+        }
+    };
+
+    if should_resume_dashcam_bg {
+        let _ = ensure_dashcam_system_audio(state).await;
+    }
+    let _ = crate::dashcam::emit_dashcam_status_async(state).await;
+    Ok(false)
+}
+
 pub(crate) async fn switch_hud_mode_internal(state: &AppState, mode: &str) -> Result<AppSettings, String> {
     let _mode_guard = state.mode_lock.lock().await;
     match mode {
@@ -2578,6 +2747,10 @@ pub(crate) async fn switch_hud_mode_internal(state: &AppState, mode: &str) -> Re
 
 pub(crate) async fn toggle_call_mic_internal(state: &AppState) -> Result<bool, String> {
     let _mode_guard = state.mode_lock.lock().await;
+    if state.call_paused.load(Ordering::SeqCst) {
+        emit_call_state(state, 0.0, Some("Transcript recording paused".to_string()));
+        return Ok(false);
+    }
     if !state.call_mode_active.load(Ordering::SeqCst) {
         // Composable Mic tool: automatically spin up the transcript session (without forcing mic yet)
         // so clicking Mic works anytime without needing to switch into a legacy mode first.

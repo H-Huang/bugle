@@ -106,6 +106,7 @@ pub(crate) async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bo
             active_transcript_session,
             active_resume_markers_ms,
             call_active: st.call_mode_active.load(Ordering::Relaxed),
+            call_paused: st.call_paused.load(Ordering::Relaxed),
             call_mic_active: st.call_mic_active.load(Ordering::Relaxed),
             call_auto_answer: st.call_auto_answer.load(Ordering::Relaxed),
             system_audio_backend: sys_audio.backend_name().to_string(),
@@ -124,6 +125,11 @@ pub(crate) async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<Bo
 #[tauri::command]
 pub(crate) async fn set_call_mode(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
     set_call_mode_internal(state.inner(), enabled).await
+}
+
+#[tauri::command]
+pub(crate) async fn set_call_paused(state: State<'_, AppState>, paused: bool) -> Result<bool, String> {
+    set_call_paused_internal(state.inner(), paused).await
 }
 
 #[tauri::command]

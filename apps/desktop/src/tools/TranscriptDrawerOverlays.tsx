@@ -375,6 +375,7 @@ const LiveCountdownText = memo(function LiveCountdownText({
 
 export interface TimedRecordingPopoverProps {
   timerEndsAtMs: number | null;
+  pausedRemainingMs?: number | null;
   includePageContext: boolean;
   capturedContextsCount: number;
   savingTranscript: boolean;
@@ -388,6 +389,7 @@ export interface TimedRecordingPopoverProps {
 
 export const TimedRecordingPopover = memo(function TimedRecordingPopover({
   timerEndsAtMs,
+  pausedRemainingMs = null,
   includePageContext,
   capturedContextsCount,
   savingTranscript,
@@ -400,15 +402,27 @@ export const TimedRecordingPopover = memo(function TimedRecordingPopover({
 }: TimedRecordingPopoverProps) {
   return (
     <div className="mt-1.5 space-y-1.5 rounded-lg border border-sky-400/30 bg-slate-900/90 px-2 py-1.5 text-[10px]">
-      {timerEndsAtMs !== null ? (
+      {timerEndsAtMs !== null || pausedRemainingMs !== null ? (
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5 text-amber-100">
             <Timer className="h-3 w-3 shrink-0 text-amber-300" />
             <span className="truncate">
-              Auto-saves in{" "}
-              <strong className="font-mono tabular-nums">
-                <LiveCountdownText endsAtMs={timerEndsAtMs} />
-              </strong>
+              {timerEndsAtMs !== null ? (
+                <>
+                  Auto-saves in{" "}
+                  <strong className="font-mono tabular-nums">
+                    <LiveCountdownText endsAtMs={timerEndsAtMs} />
+                  </strong>
+                </>
+              ) : (
+                <>
+                  Paused ·{" "}
+                  <strong className="font-mono tabular-nums">
+                    {formatCountdown(Math.ceil((pausedRemainingMs ?? 0) / 1000))}
+                  </strong>{" "}
+                  left
+                </>
+              )}
               {includePageContext && (
                 <span className="text-slate-400">
                   {" "}

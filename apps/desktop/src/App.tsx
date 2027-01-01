@@ -234,6 +234,7 @@ export default function App() {
   const [pausedForPrivacy, setPausedForPrivacy] = useState(false);
 
   const [callActive, setCallActive] = useState(false);
+  const [callPaused, setCallPaused] = useState(false);
   const [callMicActive, setCallMicActive] = useState(false);
   const [callAutoAnswer, setCallAutoAnswer] = useState(false);
   const [callMessage, setCallMessage] = useState<string | null>(null);
@@ -341,6 +342,7 @@ export default function App() {
   const voiceStateRef = useRef<VoiceState>("idle");
   const voiceBusyRef = useRef(false);
   const callActiveRef = useRef(false);
+  const callPausedRef = useRef(false);
   const callToggleReqIdRef = useRef(0);
   const callToggleInFlightRef = useRef(false);
   const lastVoiceListenEndRef = useRef<number>(0);
@@ -412,6 +414,10 @@ export default function App() {
   useEffect(() => {
     callActiveRef.current = callActive;
   }, [callActive]);
+
+  useEffect(() => {
+    callPausedRef.current = callPaused;
+  }, [callPaused]);
 
   useEffect(() => {
     activeInspectRef.current = activeInspect;
@@ -1204,11 +1210,23 @@ export default function App() {
             }
             case "callStateChanged": {
               const wasActive = callActiveRef.current;
+              const wasPaused = callPausedRef.current;
+              const nextPaused = Boolean(evt.data.paused);
               callActiveRef.current = evt.data.active;
+              callPausedRef.current = nextPaused;
               setCallActive(evt.data.active);
+              setCallPaused(nextPaused);
               setCallMicActive(evt.data.micActive);
               setCallAutoAnswer(evt.data.autoAnswer);
-              setAudioLevel("call", evt.data.level);
+              setAudioLevel("call", nextPaused ? 0 : evt.data.level);
+              if (nextPaused && !wasPaused) {
+                setCallInterim((prev) =>
+                  prev.system || prev.user
+                    ? { system: "", systemAt: 0, user: "", userAt: 0 }
+                    : prev
+                );
+                setCallLatencyMs(null);
+              }
               if (!evt.data.active) {
                 // Only clear live interim/latency/inspector on an actual active->inactive
                 // transition. When Dashcam background system audio is streaming while
@@ -1716,10 +1734,13 @@ export default function App() {
           );
         });
         const restoredCall = Boolean(boot.callActive);
+        const restoredCallPaused = Boolean(boot.callPaused);
         setActiveTranscriptSession(boot.activeTranscriptSession ?? null);
         setActiveResumeMarkersMs(boot.activeResumeMarkersMs ?? []);
         callActiveRef.current = restoredCall;
+        callPausedRef.current = restoredCallPaused;
         setCallActive(restoredCall);
+        setCallPaused(restoredCallPaused);
         setCallMicActive(Boolean(boot.callMicActive));
         setCallAutoAnswer(boot.callAutoAnswer ?? false);
         setMcpEndpoint(boot.mcpEndpoint);
@@ -2026,6 +2047,26 @@ export default function App() {
       notify(String(err));
     }
   }, [isMacPlatform, notify]);
+
+  const handleToggleCallPaused = useCallback(async () => {
+    const nextPaused = !callPausedRef.current;
+    try {
+      const actual = await api.setCallPaused(nextPaused);
+      callPausedRef.current = Boolean(actual);
+      setCallPaused(Boolean(actual));
+      if (actual) {
+        setAudioLevel("call", 0);
+        setCallInterim((prev) =>
+          prev.system || prev.user
+            ? { system: "", systemAt: 0, user: "", userAt: 0 }
+            : prev
+        );
+        setCallLatencyMs(null);
+      }
+    } catch (err) {
+      notify(String(err));
+    }
+  }, [notify]);
 
   const handleToggleCallMic = useCallback(async () => {
     try {
@@ -3133,7 +3174,9 @@ export default function App() {
             if (reqId !== modeReqIdRef.current || seq !== saveSettingsSeqRef.current) return;
             setSettings(boot.settings);
             callActiveRef.current = Boolean(boot.callActive);
+            callPausedRef.current = Boolean(boot.callPaused);
             setCallActive(Boolean(boot.callActive));
+            setCallPaused(Boolean(boot.callPaused));
           })
           .catch(() => {});
         notify(`Failed to save mode: ${String(err)}`, 7000);
@@ -4417,6 +4460,7 @@ export default function App() {
           voiceState={voiceState}
           dictateArmed={dictateArmed}
           transcriptOpen={transcriptOpen}
+          callPaused={callPaused}
           attentionOpen={attentionOpen}
           attentionCount={attentionQueue.totalCount}
           attentionActiveWatches={attentionQueue.activeWatches}
@@ -4444,7 +4488,9 @@ export default function App() {
             : settings?.excludeFromCapture
               ? "border-purple-400/40"
               : transcriptOpen
-                ? "border-emerald-400/35"
+                ? callPaused
+                  ? "border-amber-400/35"
+                  : "border-emerald-400/35"
                 : attentionOpen
                   ? "border-amber-400/30"
                   : "border-white/14"
@@ -5975,6 +6021,7 @@ export default function App() {
                   <Suspense fallback={null}>
                     <LazyTranscriptDrawer
                       active={transcriptOpen}
+                      paused={callPaused}
                       expandToFill={transcriptOpen && !onboardingActive}
                       micActive={callMicActive}
                       autoAnswer={callAutoAnswer}
@@ -6001,6 +6048,7 @@ export default function App() {
                       exploredSegmentIds={exploredSegmentIds}
                       cachedLensesBySegment={cachedLensesBySegment}
                       flaggedExcerpts={flaggedExcerpts}
+                      onTogglePause={handleToggleCallPaused}
                       onToggleMic={handleToggleCallMic}
                       onToggleAutoAnswer={handleToggleCallAutoAnswer}
                       onAsk={handleAskCallCopilot}

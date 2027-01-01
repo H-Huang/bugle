@@ -1467,6 +1467,8 @@ pub enum HudEvent {
     },
     CallStateChanged {
         active: bool,
+        #[serde(default)]
+        paused: bool,
         mic_active: bool,
         auto_answer: bool,
         level: f32,
@@ -3014,6 +3016,7 @@ mod tests {
 
         let call_evt = HudEvent::CallStateChanged {
             active: true,
+            paused: false,
             mic_active: true,
             auto_answer: false,
             level: 0.42,
@@ -3021,6 +3024,7 @@ mod tests {
         };
         let v = serde_json::to_value(&call_evt).unwrap();
         assert_eq!(v["type"], "callStateChanged");
+        assert_eq!(v["data"]["paused"], false);
         assert_eq!(v["data"]["micActive"], true);
         assert_eq!(v["data"]["autoAnswer"], false);
 

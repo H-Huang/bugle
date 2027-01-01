@@ -196,13 +196,13 @@ describe("VoiceDatasetInspectorApp", () => {
       screen.getByText(/Possible missing-space typo in the label/i)
     ).toBeInTheDocument();
 
-    // Edit transcript and click Save Fix (draftText must already be synced on first render)
+    // Edit transcript and click Save & Mark Accurate (draftText must already be synced on first render)
     const editor = screen.getByLabelText(/Spoken Transcript/i);
     expect(editor).toHaveValue("Let's commitand push the changes.");
     fireEvent.change(editor, {
       target: { value: "Let's commit and push the changes." },
     });
-    fireEvent.click(screen.getByRole("button", { name: /Save Fix/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Save & Mark Accurate/i }));
 
     await waitFor(() => {
       expect(mockApi.updateVoiceInspectorClip).toHaveBeenCalledWith(
@@ -232,11 +232,11 @@ describe("VoiceDatasetInspectorApp", () => {
 
     render(<VoiceDatasetInspectorApp />);
 
-    // Already-saved unchanged fix shows disabled "Saved as Your Fix"
+    // Already-saved unchanged clip shows disabled "Marked Accurate"
     await waitFor(() => {
       expect(screen.getByText("clip-review")).toBeInTheDocument();
       expect(
-        screen.getByRole("button", { name: /Saved as Your Fix/i })
+        screen.getByRole("button", { name: /^Marked Accurate$/i })
       ).toBeDisabled();
     });
 
@@ -244,11 +244,11 @@ describe("VoiceDatasetInspectorApp", () => {
     fireEvent.click(screen.getByRole("tab", { name: /^All/i }));
     fireEvent.click(screen.getByText(/Run the fast test suite/i));
 
-    // Shows plain-English hint that stock model already matches, while still allowing verification
+    // Shows plain-English hint that stock model already matches, while still allowing marking accurate
     expect(
       screen.getByText(/Stock model already matches this clip/i)
     ).toBeInTheDocument();
-    const verifyBtn = screen.getByRole("button", { name: /Mark as Verified/i });
+    const verifyBtn = screen.getByRole("button", { name: /^Mark Accurate$/i });
     expect(verifyBtn).toBeEnabled();
     fireEvent.click(verifyBtn);
 

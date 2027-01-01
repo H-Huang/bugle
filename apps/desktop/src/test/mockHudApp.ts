@@ -132,6 +132,7 @@ export function createBootstrap(overrides: Partial<BootstrapState> = {}): Bootst
     },
     recentTranscripts: [],
     callActive: true,
+    callPaused: false,
     callMicActive: false,
     callAutoAnswer: false,
     mcpEndpoint: "http://127.0.0.1:38491/mcp",
@@ -200,6 +201,7 @@ export const mockApi = {
   openToolsFolder: vi.fn(),
   createStarterTool: vi.fn(),
   setCallMode: vi.fn(),
+  setCallPaused: vi.fn(),
   toggleCallMic: vi.fn(),
   setCallAutoAnswer: vi.fn(),
   askCallCopilot: vi.fn(),
@@ -472,6 +474,7 @@ export function resetHudAppMocks() {
   mockApi.openDashcamClip.mockResolvedValue(undefined);
   mockApi.getToolRouteState.mockResolvedValue(null);
   mockApi.setToolOverrides.mockResolvedValue(null);
+  mockApi.setCallPaused.mockImplementation(async (paused: boolean) => paused);
   mockApi.toggleCallMic.mockResolvedValue(true);
   mockApi.setCallAutoAnswer.mockImplementation(async (enabled: boolean) => enabled);
   mockApi.askCallCopilot.mockResolvedValue(undefined);

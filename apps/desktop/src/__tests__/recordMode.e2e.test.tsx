@@ -1457,4 +1457,112 @@ describe("Record Mode End-to-End UI Workflows", () => {
       expect(mockApi.returnFocusToPreviousApp).toHaveBeenCalledTimes(2);
     });
   });
+
+  it("pauses and resumes transcript recording without pausing Dashcam or clearing existing segments", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByTestId("record-transcript-viewport");
+
+    // Seed an existing transcript line and an active live interim
+    emitHudEvent({
+      type: "voiceTranscribed",
+      data: seg("pause-seg-1", 0, "Let's review the deployment checklist."),
+    });
+    emitHudEvent({
+      type: "callTranscriptInterim",
+      data: {
+        speaker: "system",
+        text: "Next we should inspect...",
+        latencyMs: 42,
+      },
+    });
+    expect(
+      await screen.findByText("Let's review the deployment checklist.")
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("Next we should inspect...")
+    ).toBeInTheDocument();
+
+    const pauseBtn = screen.getByTestId("transcript-pause-btn");
+    expect(pauseBtn).toHaveTextContent("Pause");
+    expect(pauseBtn).toHaveAttribute("aria-pressed", "false");
+
+    const micBtn = screen.getByRole("button", {
+      name: "Toggle transcribing your microphone while recording",
+    });
+    expect(micBtn).not.toBeDisabled();
+
+    // Pause transcript recording
+    await user.click(pauseBtn);
+    await waitFor(() => {
+      expect(mockApi.setCallPaused).toHaveBeenCalledWith(true);
+    });
+    expect(mockApi.setDashcamPaused).not.toHaveBeenCalled();
+
+    // Reflect paused backend state event
+    emitHudEvent({
+      type: "callStateChanged",
+      data: {
+        active: true,
+        paused: true,
+        micActive: false,
+        autoAnswer: false,
+        level: 0,
+        message: "Transcript recording paused",
+      },
+    });
+
+    // Existing transcript remains intact, live interim clears, mic toggle disables,
+    // paused banner + Resume button appear, and left rail tile reflects paused state.
+    expect(
+      screen.getByText("Let's review the deployment checklist.")
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Next we should inspect...")
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("transcript-pause-btn")).toHaveTextContent("Resume");
+    expect(screen.getByTestId("transcript-pause-btn")).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    expect(screen.getByTestId("transcript-paused-banner")).toHaveTextContent(
+      /Dashcam screen capture is still active/i
+    );
+    expect(micBtn).toBeDisabled();
+    expect(screen.getByTestId("rail-transcript-btn")).toHaveAttribute(
+      "data-paused",
+      "true"
+    );
+
+    // Resume transcript recording
+    await user.click(screen.getByTestId("transcript-pause-btn"));
+    await waitFor(() => {
+      expect(mockApi.setCallPaused).toHaveBeenCalledWith(false);
+    });
+
+    emitHudEvent({
+      type: "callStateChanged",
+      data: {
+        active: true,
+        paused: false,
+        micActive: false,
+        autoAnswer: false,
+        level: 0,
+        message: "Live recording active",
+      },
+    });
+
+    expect(screen.getByTestId("transcript-pause-btn")).toHaveTextContent("Pause");
+    expect(screen.getByTestId("transcript-pause-btn")).toHaveAttribute(
+      "aria-pressed",
+      "false"
+    );
+    expect(
+      screen.queryByTestId("transcript-paused-banner")
+    ).not.toBeInTheDocument();
+    expect(micBtn).not.toBeDisabled();
+    expect(screen.getByTestId("rail-transcript-btn")).not.toHaveAttribute(
+      "data-paused"
+    );
+  });
 });

@@ -1128,6 +1128,7 @@ export interface BootstrapState {
   activeTranscriptSession?: TranscriptSessionSummary | null;
   activeResumeMarkersMs?: number[];
   callActive: boolean;
+  callPaused?: boolean;
   callMicActive: boolean;
   callAutoAnswer: boolean;
   mcpEndpoint: string;
@@ -1355,6 +1356,7 @@ export type HudEvent =
       type: "callStateChanged";
       data: {
         active: boolean;
+        paused?: boolean;
         micActive: boolean;
         autoAnswer: boolean;
         level: number;

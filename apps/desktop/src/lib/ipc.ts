@@ -606,6 +606,7 @@ export const api = {
   createStarterAdapter: () =>
     invoke<InstalledAdapter[]>("create_starter_adapter"),
   setCallMode: (enabled: boolean) => invoke<boolean>("set_call_mode", { enabled }),
+  setCallPaused: (paused: boolean) => invoke<boolean>("set_call_paused", { paused }),
   toggleCallMic: () => invoke<boolean>("toggle_call_mic"),
   setCallAutoAnswer: (enabled: boolean) =>
     invoke<boolean>("set_call_auto_answer", { enabled }),

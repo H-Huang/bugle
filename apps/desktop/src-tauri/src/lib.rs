@@ -181,6 +181,12 @@ pub struct AppState {
     pub audio: AudioRecorderHandle,
     pub sys_audio: SystemAudioHandle,
     pub call_mode_active: Arc<AtomicBool>,
+    /// True when the user explicitly paused transcript recording (stops both system audio and
+    /// call-mic transcription without pausing Dashcam visual capture or sealing the session).
+    pub call_paused: Arc<AtomicBool>,
+    /// Remembers whether `call_mic_active` was enabled before `call_paused` was toggled on so
+    /// resuming transcript recording restores the user's mic preference automatically.
+    pub call_mic_before_pause: Arc<AtomicBool>,
     pub dashcam_sys_audio_active: Arc<AtomicBool>,
     pub tool_sys_audio_lease_active: Arc<AtomicBool>,
     pub call_mic_active: Arc<AtomicBool>,
@@ -331,8 +337,10 @@ impl AppState {
     }
 
     pub(crate) fn is_any_system_audio_session_active(&self) -> bool {
-        self.call_mode_active.load(Ordering::Relaxed)
-            || self.dashcam_sys_audio_active.load(Ordering::Relaxed)
+        let paused = self.call_paused.load(Ordering::Relaxed);
+        (!paused
+            && (self.call_mode_active.load(Ordering::Relaxed)
+                || self.dashcam_sys_audio_active.load(Ordering::Relaxed)))
             || self.tool_sys_audio_lease_active.load(Ordering::Relaxed)
     }
 
@@ -1195,6 +1203,8 @@ pub fn run() {
         audio: AudioRecorderHandle::spawn(),
         sys_audio: SystemAudioHandle::spawn(),
         call_mode_active: Arc::new(AtomicBool::new(false)),
+        call_paused: Arc::new(AtomicBool::new(false)),
+        call_mic_before_pause: Arc::new(AtomicBool::new(false)),
         dashcam_sys_audio_active: Arc::new(AtomicBool::new(false)),
         tool_sys_audio_lease_active: Arc::new(AtomicBool::new(false)),
         call_mic_active: Arc::new(AtomicBool::new(false)),
@@ -1544,6 +1554,7 @@ pub fn run() {
             commands::verify_stealth,
             commands::set_main_window_resizable,
             commands::set_call_mode,
+            commands::set_call_paused,
             commands::toggle_call_mic,
             commands::set_call_auto_answer,
             commands::ask_call_copilot,
