@@ -31,22 +31,22 @@ Runs **100% on-device** — no account, no API key, no meeting bots, and zero te
 
 ## Install on Your Computer
 
-Download prebuilt installers for **macOS** (Apple Silicon `.dmg`), **Windows** (`-setup.exe`), and **Linux** (`.AppImage` / `.deb`) from **[GitHub Releases](https://github.com/H-Huang/bugle/releases/latest)** or the **[landing page](https://h-huang.github.io/bugle/#download)**, or install in one command:
-
-**macOS** *(Apple Silicon, macOS 13+ — downloads `.dmg`, verifies SHA-256, installs to `/Applications`, clears quarantine)*:
+**macOS** *(Apple Silicon)*:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/H-Huang/bugle/main/scripts/install-macos.sh | bash
 ```
 
-**Linux** *(x64 — verifies SHA-256 and installs `.deb` on Debian/Ubuntu or `.AppImage` to `~/.local/bin/bugle`)*:
+**Linux** *(x64)*:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/H-Huang/bugle/main/scripts/install-linux.sh | bash
 ```
 
-**Windows** *(x64, PowerShell — verifies SHA-256, unblocks, and launches `-setup.exe`)*:
+**Windows** *(x64, PowerShell)*:
 ```powershell
 irm https://raw.githubusercontent.com/H-Huang/bugle/main/scripts/install-windows.ps1 | iex
 ```
+
+Or download installers directly from **[GitHub Releases](https://github.com/H-Huang/bugle/releases/latest)**.
 
 ### First Launch
 

@@ -57,6 +57,7 @@ pnpm dev
 - Never set `RUSTFLAGS="-D warnings"` (busts the C++ `whisper-rs-sys` / `llama-cpp-sys-2` cache); use `cargo cl-all`.
 - Don't use `cargo-nextest` on macOS (spawning 100+ unsigned Mach-O binaries triggers `syspolicyd` throttling).
 - Run `pnpm prune:target` if `target/` grows large, and see [`.github/BRANDING.md`](.github/BRANDING.md) (`pnpm brand:check` / `pnpm brand:social`) if you touch app naming, icons, social preview, or repo URLs.
+- Optional pre-push guard: run `pnpm hooks:install` once per clone to catch accidental secrets/PII before pushing (installing [`gitleaks`](https://github.com/gitleaks/gitleaks), e.g. `brew install gitleaks`, also mirrors CI's secret scan locally — optional; pushes still work without it).
 - Using a coding agent? [`AGENTS.md`](AGENTS.md) has the deeper dev loops, Dev Flight Recorder debugging playbook, and release-candidate workflow.
 
 ---
