@@ -1873,11 +1873,7 @@ fn is_still_on_submitted_surface(
     }
     let sub_title = submitted_win.window_title.trim();
     let cur_title = current_win.window_title.trim();
-    if !sub_title.is_empty() && !cur_title.is_empty() && !sub_title.eq_ignore_ascii_case(cur_title)
-    {
-        return false;
-    }
-    true
+    sub_title.is_empty() || cur_title.is_empty() || sub_title.eq_ignore_ascii_case(cur_title)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

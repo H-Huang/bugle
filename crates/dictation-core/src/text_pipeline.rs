@@ -2085,14 +2085,10 @@ fn matches_common_stem_with_e_or_double(stem: &str) -> bool {
         }
     }
     let bytes = stem.as_bytes();
-    if bytes.len() >= 5
+    bytes.len() >= 5
         && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
         && is_ascii_consonant(bytes[bytes.len() - 1])
         && in_common_words_table(&stem[..stem.len() - 1])
-    {
-        return true;
-    }
-    false
 }
 
 /// Curated set of common English words (plus their regular English morphological inflections)

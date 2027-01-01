@@ -442,9 +442,17 @@ export default function VoiceDatasetInspectorApp({
     }
   }, [selectedClip, selectedClipId]);
 
-  useEffect(() => {
+  const selectedClipSyncKey = selectedClip
+    ? `${selectedClip.clipId}\0${selectedClip.referenceText}`
+    : "";
+  const [syncedClipKey, setSyncedClipKey] = useState(selectedClipSyncKey);
+  if (syncedClipKey !== selectedClipSyncKey) {
+    setSyncedClipKey(selectedClipSyncKey);
     setDraftText(selectedClip?.referenceText ?? "");
     setConfirmDeleteId(null);
+  }
+
+  useEffect(() => {
     playReqIdRef.current += 1;
     setLoadingAudioKey(null);
     playback.stop();

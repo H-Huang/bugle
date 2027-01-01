@@ -357,10 +357,7 @@ fn is_eligible_bias_term(term: &str) -> bool {
             return false;
         }
         let lower = w.to_ascii_lowercase();
-        if is_common_english_word(&lower) {
-            return false;
-        }
-        true
+        !is_common_english_word(&lower)
     } else {
         // Multi-word phrase (2-3 words): accept Title-Case proper noun phrases (e.g. "Smart Turn",
         // "Ghost Cursor", "Voice Type") or phrases containing at least one acronym, CamelCase, or

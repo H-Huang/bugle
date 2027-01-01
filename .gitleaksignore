@@ -1,11 +1,28 @@
 # Documented false-positive Gitleaks fingerprints (never add real credentials here).
-# Synthetic test JWT string used to unit-test PII/secret redaction in redact.rs:
-accb4b711336708d9a026dc222c5ea1657049fd5:crates/shared-types/src/redact.rs:jwt:352
-# Docs prose bullet describing browser window exclusion in record-and-dashcam.mdx:
+# Docs prose describing browser window exclusions (flagged by generic-api-key):
+2a283300466279939118c172e9f561c8f0c8023c:README.md:generic-api-key:49
+1890146f8feb9b6ef69cbdaa476589bb7a93bf97:docs/index.html:generic-api-key:487
+dd1f16f2c573f74da04544cac9edc30da850b91b:apps/docs/src/content/docs/reference/troubleshooting.mdx:generic-api-key:46
 7f4d48a2cde8d88822036dce31e57d2cd0daf26b:apps/docs/src/content/docs/surfaces/record-and-dashcam.mdx:generic-api-key:34
-# Historical comment in this file that echoed the docs prose bullet above:
+f024f5acbb44fdd4e53bed63a74e4d563064387f:apps/docs/src/content/docs/surfaces/record-and-dashcam.mdx:generic-api-key:34
+# Historical comments in this file that echoed the docs prose above:
 afa59b0deef9a2d662cc5b263618734b2ec2bca2:.gitleaksignore:generic-api-key:4
-# Synthetic redaction unit-test fixtures (fake sk-proj-... and jwt.io example token):
+d3f7e07bf54839f3aa70dcd04f21ad7dea4fbb21:.gitleaksignore:generic-api-key:4
+# Synthetic unit-test redaction fixtures (fake sk-proj-... and jwt.io RFC example token):
+accb4b711336708d9a026dc222c5ea1657049fd5:crates/shared-types/src/redact.rs:jwt:352
+531e7bb5864c042bd8f01117990930ccf8027ebd:crates/shared-types/src/redact.rs:jwt:352
+afb48a840f268b788e7120cae4b9ba5c3bee4f09:crates/shared-types/src/redact.rs:jwt:270
+afb48a840f268b788e7120cae4b9ba5c3bee4f09:crates/agent-bus/src/server.rs:jwt:2767
 9513479f1741c0b91261b48818806c2fc79eedd8:crates/context-engine/src/memory/store.rs:generic-api-key:2915
+06a619a5efd57d0ce5ecca246600581cdf818e91:crates/context-engine/src/memory/store.rs:generic-api-key:2915
 9513479f1741c0b91261b48818806c2fc79eedd8:crates/hud-devtools/src/dictation_trace.rs:generic-api-key:2189
+06a619a5efd57d0ce5ecca246600581cdf818e91:crates/hud-devtools/src/dictation_trace.rs:generic-api-key:2189
 9513479f1741c0b91261b48818806c2fc79eedd8:crates/hud-devtools/src/dictation_trace.rs:jwt:2191
+06a619a5efd57d0ce5ecca246600581cdf818e91:crates/hud-devtools/src/dictation_trace.rs:jwt:2191
+# Public HuggingFace model tokenizer SHA-256 checksums:
+18fb5877fdba5bf3715dd1bd61c21118b36d903f:crates/embedded-llm/src/lib.rs:generic-api-key:64
+18fb5877fdba5bf3715dd1bd61c21118b36d903f:crates/embedded-llm/src/lib.rs:generic-api-key:76
+18fb5877fdba5bf3715dd1bd61c21118b36d903f:crates/embedded-llm/src/lib.rs:generic-api-key:88
+18fb5877fdba5bf3715dd1bd61c21118b36d903f:crates/embedded-llm/src/lib.rs:generic-api-key:100
+# RFC 6455 example WebSocket nonce ("the sample nonce" base64) in HTTP integration test:
+5b7a68097665202baa30f60205225a18fc2e1141:crates/agent-bus/src/tools_api.rs:generic-api-key:1321

@@ -196,8 +196,9 @@ describe("VoiceDatasetInspectorApp", () => {
       screen.getByText(/Possible missing-space typo in the label/i)
     ).toBeInTheDocument();
 
-    // Edit transcript and click Save Fix
+    // Edit transcript and click Save Fix (draftText must already be synced on first render)
     const editor = screen.getByLabelText(/Spoken Transcript/i);
+    expect(editor).toHaveValue("Let's commitand push the changes.");
     fireEvent.change(editor, {
       target: { value: "Let's commit and push the changes." },
     });
