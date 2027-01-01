@@ -171,6 +171,15 @@ pub fn build_owner_voiceprint_status(state: &AppState) -> OwnerVoiceprintStatus 
 /// and Silero speech extraction cost when an utterance enters with a longer window.
 pub const OWNER_VERIFY_MAX_PROBE_SAMPLES: usize = 16_000 * 3;
 
+/// Returns the exact trailing probe window scored by [`verify_owner_pcm`].
+pub(crate) fn slice_owner_verify_probe(pcm_16k: &[f32]) -> &[f32] {
+    if pcm_16k.len() > OWNER_VERIFY_MAX_PROBE_SAMPLES {
+        &pcm_16k[pcm_16k.len() - OWNER_VERIFY_MAX_PROBE_SAMPLES..]
+    } else {
+        pcm_16k
+    }
+}
+
 /// Runs a sub-2ms ANE speaker check against the in-RAM cached owner voiceprint.
 ///
 /// Returns:
@@ -227,11 +236,7 @@ pub fn verify_owner_pcm_with_min_voiced(
     if pcm_16k.len() < min_voiced {
         return None;
     }
-    let probe_pcm = if pcm_16k.len() > OWNER_VERIFY_MAX_PROBE_SAMPLES {
-        &pcm_16k[pcm_16k.len() - OWNER_VERIFY_MAX_PROBE_SAMPLES..]
-    } else {
-        pcm_16k
-    };
+    let probe_pcm = slice_owner_verify_probe(pcm_16k);
     let active_backend = state.call_embedder.backend_id();
     let owner_vp = state.owner_voiceprint.read().clone()?;
     if owner_vp.backend_id != active_backend || owner_vp.embedding.is_empty() {

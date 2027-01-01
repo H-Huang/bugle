@@ -118,6 +118,7 @@ impl ProcessToolFingerprint {
 
 struct SupervisedChild {
     generation: u64,
+    #[cfg(unix)]
     pid: Option<u32>,
     fingerprint: ProcessToolFingerprint,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -286,6 +287,7 @@ impl ToolProcessSupervisor {
             match cmd.spawn() {
                 Ok(mut child) => {
                     let generation = self.next_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    #[cfg(unix)]
                     let pid = child.id();
                     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
                     let (stderr_done_tx, stderr_done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -325,6 +327,7 @@ impl ToolProcessSupervisor {
                         id.clone(),
                         SupervisedChild {
                             generation,
+                            #[cfg(unix)]
                             pid,
                             fingerprint,
                             stop_tx: Some(stop_tx),

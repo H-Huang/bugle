@@ -28,7 +28,7 @@ use crate::always_on_voice::{
 };
 use crate::owner_voice::{
     build_owner_voiceprint_status, refresh_owner_voiceprint_cache, select_active_rival_centroids,
-    verify_owner_pcm, verify_owner_pcm_with_min_voiced,
+    slice_owner_verify_probe, verify_owner_pcm, verify_owner_pcm_with_min_voiced,
 };
 use crate::{
     check_target_window_privacy_blocked, scrub_window_if_redacted, AppState, LiveDictationSession,
@@ -513,11 +513,15 @@ fn verify_owner_pcm_ignores_idle_dashcam_and_self_matching_diarizer_clusters() {
     let active_backend = state.call_embedder.backend_id().to_string();
 
     let owner_pcm = load_test_wav_pcm("voices/af_heart_complete_turn.wav");
+    // Embed the exact trailing probe window that `verify_owner_pcm` scores so `live_emb` matches
+    // `candidate_emb` deterministically both with Silero VAD cached locally and on clean CI runners
+    // where Silero VAD falls back to raw probe PCM.
+    let probe_pcm = slice_owner_verify_probe(&owner_pcm);
     let speech_for_enroll = perception::silero_vad::extract_human_speech_pcm(
-        &owner_pcm,
+        probe_pcm,
         perception::silero_vad::DEFAULT_SILERO_SPEECH_THRESHOLD,
     )
-    .unwrap_or_else(|| owner_pcm.clone());
+    .unwrap_or_else(|| probe_pcm.to_vec());
     let live_emb = state
         .call_embedder
         .embed(&speech_for_enroll)

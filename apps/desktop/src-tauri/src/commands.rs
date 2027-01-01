@@ -3616,6 +3616,7 @@ fn round_one_decimal(v: f32) -> f32 {
     (v * 10.0).round() / 10.0
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn parse_ps_resource_output(stdout: &str) -> std::collections::HashMap<u32, (f32, u64)> {
     let mut out = std::collections::HashMap::new();
     for line in stdout.lines() {

@@ -490,6 +490,12 @@ fn download_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 pub fn whisper_models_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("BUGLE_MODELS_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join(shared_types::brand::APP_SLUG)

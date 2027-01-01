@@ -16,6 +16,7 @@
 #   ./scripts/cargo-fast.sh dictation [cargo-test-args...]     # dictation-core + desktop-core in target-core (~1s)
 #   ./scripts/cargo-fast.sh light [cargo-test-args...]         # dictation-core + call-core + desktop-core + shared-types + hud-sdk in target-core
 #   ./scripts/cargo-fast.sh desktop [cargo-test-args...]       # bugle-desktop --features dev-dylib --lib
+#   ./scripts/cargo-fast.sh desktop-ci [cargo-test-args...]    # desktop tests with empty BUGLE_MODELS_DIR (matches clean CI)
 #   ./scripts/cargo-fast.sh desktop-clippy [args...]           # clippy -p bugle-desktop --features dev-dylib --lib
 #   ./scripts/cargo-fast.sh desktop-check [args...]            # check -p bugle-desktop --features dev-dylib --lib --tests
 #   ./scripts/cargo-fast.sh prune [prune-target args...]       # lock-safe hash-based target cleanup
@@ -76,7 +77,7 @@ PY
 }
 
 if [[ $# -eq 0 ]]; then
-  echo "Usage: $0 {core|light|desktop|desktop-clippy|desktop-check|prune|<cargo args...>}" >&2
+  echo "Usage: $0 {core|light|desktop|desktop-ci|desktop-clippy|desktop-check|prune|<cargo args...>}" >&2
   exit 2
 fi
 
@@ -103,6 +104,13 @@ case "$cmd" in
     target_dir="$(pick_heavy_target_dir)"
     ensure_no_spotlight_index "$target_dir"
     exec env CARGO_TARGET_DIR="$target_dir" cargo t-fast "$@"
+    ;;
+  desktop-ci)
+    target_dir="$(pick_heavy_target_dir)"
+    ensure_no_spotlight_index "$target_dir"
+    clean_models_dir="$(mktemp -d "${TMPDIR:-/tmp}/bugle-ci-models.XXXXXX")"
+    trap 'rm -rf "$clean_models_dir"' EXIT
+    CARGO_TARGET_DIR="$target_dir" BUGLE_MODELS_DIR="$clean_models_dir" cargo t-fast "$@"
     ;;
   desktop-clippy)
     target_dir="$(pick_heavy_target_dir)"
