@@ -12,13 +12,48 @@ export type SettingsTabKey =
   | "updates"
   | "developer";
 
+/**
+ * Single source of truth for visible Settings tab button labels across Compact mode,
+ * Expanded sidebar, Settings Search, and Ask HUD's Settings Assistant.
+ */
+export const SETTINGS_TAB_LABELS: Record<SettingsTabKey, string> = {
+  dashcam: "Dashcam",
+  voice: "Voice",
+  data: "My Data",
+  agents: "Agents & MCP",
+  tools: "Tools",
+  models: "Models & Keys",
+  shortcuts: "Shortcuts",
+  privacy: "Privacy",
+  updates: "Updates",
+  developer: "Developer",
+};
+
 export interface SettingsSearchEntry {
   id: string;
   tab: SettingsTabKey;
   tabLabel: string;
+  /** Exact visible card/section heading inside the tab (used for exact click paths in Search & Ask HUD). */
+  section?: string;
   title: string;
   description: string;
   keywords: string[];
+}
+
+export function formatSettingClickPath(
+  entry: Pick<SettingsSearchEntry, "tab" | "tabLabel" | "section" | "title">
+): string {
+  const tabLabel = SETTINGS_TAB_LABELS[entry.tab] ?? entry.tabLabel;
+  const parts = ["Settings", tabLabel];
+  const section = entry.section?.trim();
+  const title = entry.title.trim();
+  if (section && section.toLowerCase() !== title.toLowerCase()) {
+    parts.push(section);
+  }
+  if (title) {
+    parts.push(title);
+  }
+  return parts.join(" → ");
 }
 
 export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
@@ -99,6 +134,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "voice-mic",
     tab: "voice",
     tabLabel: "Voice",
+    section: "Microphone & Speech-to-Text",
     title: "Microphone input",
     description: "Select input device for dictation, Always-On Voice, and Record Mode",
     keywords: ["mic", "microphone", "input", "device", "airpods", "audio"],
@@ -107,6 +143,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "voice-stt-provider",
     tab: "voice",
     tabLabel: "Voice",
+    section: "Microphone & Speech-to-Text",
     title: "Speech-to-Text provider, language & Whisper models",
     description: "Default language and local embedded Whisper, Deepgram, OpenAI, or Apple Speech",
     keywords: [
@@ -129,6 +166,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "voice-noise-gate",
     tab: "voice",
     tabLabel: "Voice",
+    section: "Noise Gate & Hands-Free Voice",
     title: "Mic noise gate & hands-free voice",
     description: "Background noise rejection threshold and continuous listening",
     keywords: ["noise", "gate", "vad", "threshold", "quiet", "noisy", "hands-free", "fan"],
@@ -137,6 +175,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "voice-speak-replies",
     tab: "voice",
     tabLabel: "Voice",
+    section: "Noise Gate & Hands-Free Voice",
     title: "Speak Ask HUD Replies Aloud",
     description: "Stream Ask HUD answers directly to local macOS speech so you can listen without reading",
     keywords: ["tts", "speak", "speech", "audio", "reply", "replies", "read aloud", "listen", "voice", "ask"],
@@ -145,6 +184,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "voice-ask-auto-send",
     tab: "voice",
     tabLabel: "Voice",
+    section: "Noise Gate & Hands-Free Voice",
     title: "Smart Auto-Send (Ask Mode)",
     description: "Automatically detect when you finish speaking with on-device Smart Turn",
     keywords: ["auto", "send", "turn", "smart", "prosody", "pause", "ask", "hands-free", "countdown"],
@@ -153,6 +193,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "voice-dictation-auto-submit",
     tab: "voice",
     tabLabel: "Voice",
+    section: "Noise Gate & Hands-Free Voice",
     title: "Smart Auto-Submit & Switch-to-Submit",
     description: "Press Enter automatically in allowlisted AI apps with Smart Turn, or submit immediately when switching context",
     keywords: [
@@ -172,6 +213,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "voice-auto-next-mode",
     tab: "voice",
     tabLabel: "Voice",
+    section: "Noise Gate & Hands-Free Voice",
     title: "Auto-next after submit",
     description:
       "Choose whether within-app Auto-next jumps only to approvals, errors & follow-up questions or to all waiting tabs including Ready turns",
@@ -192,6 +234,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "voice-wake-word",
     tab: "voice",
     tabLabel: "Voice",
+    section: "Noise Gate & Hands-Free Voice",
     title: "Ask HUD wake word",
     description: "Say a configurable wake word (default “Bugle”) from any app to ask Bugle directly without typing into text boxes",
     keywords: ["wake", "wake word", "hotword", "bugle", "hey bugle", "alexa", "jarvis", "ask", "hands-free", "voice", "trigger"],
@@ -200,6 +243,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "voice-ask-send-keyword",
     tab: "voice",
     tabLabel: "Voice",
+    section: "Noise Gate & Hands-Free Voice",
     title: "Ask mode voice send keyword",
     description: "Say a configurable keyword (e.g. “submit” or “send”) in Ask mode to submit hands-free",
     keywords: ["keyword", "send", "submit", "over", "ask", "hands-free", "voice", "trigger", "phrase"],
@@ -208,6 +252,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "voice-dictionary",
     tab: "voice",
     tabLabel: "Voice",
+    section: "Personalization & Accent Accuracy",
     title: "Personal dictionary & accent accuracy",
     description: "Custom terms, heard-as aliases, accent accuracy, filler removal",
     keywords: ["dictionary", "vocabulary", "alias", "accent", "filler", "um", "polish", "beam"],
@@ -216,6 +261,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "voice-always-on",
     tab: "voice",
     tabLabel: "Voice",
+    section: "Noise Gate & Hands-Free Voice",
     title: "Focus-Armed Always-On Voice Type",
     description: "Speak into any focused text input with zero hotkey; silent local standby + 1-click Mute / ⌥Space",
     keywords: ["always on", "always-on", "voice type", "hands-free", "focus", "mute", "unmute", "mic", "vad", "standby", "dictation"],
@@ -224,6 +270,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "voice-owner-lock",
     tab: "voice",
     tabLabel: "Voice",
+    section: "Noise Gate & Hands-Free Voice",
     title: "My Voiceprint (Voice Lock)",
     description: "Create your unique on-device voiceprint to recognize only your voice and filter out background voices",
     keywords: ["voiceprint", "voice print", "voice lock", "speaker", "enroll", "my voice", "youtube", "bleed", "ane", "fine-tuning", "lora"],
@@ -232,9 +279,63 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     id: "voice-app-routing",
     tab: "voice",
     tabLabel: "Voice",
-    title: "Per-app voice routing (Type vs Ask HUD)",
+    section: "Per-App Voice Routing (Type vs Ask HUD)",
+    title: "Default voice action",
     description: "Auto-type in coding apps like Orca and ask HUD with page context in Chrome",
     keywords: ["apps", "routing", "chrome", "orca", "type", "ask", "browser", "coding", "voice"],
+  },
+  {
+    id: "voice-app-style",
+    tab: "voice",
+    tabLabel: "Voice",
+    section: "Dictation Style & Formatting",
+    title: "Default dictation style",
+    description:
+      "Auto-adapt tone & formatting per app (Casual, Structured, Code-Literal), or set Off for pure dictation",
+    keywords: [
+      "style",
+      "tone",
+      "off",
+      "pure",
+      "pure dictation",
+      "raw",
+      "formatting",
+      "preset",
+      "casual",
+      "structured",
+      "code-literal",
+      "slack",
+      "email",
+      "gmail",
+      "docs",
+      "notion",
+      "cursor",
+      "orca",
+    ],
+  },
+  {
+    id: "voice-style-playground",
+    tab: "voice",
+    tabLabel: "Voice",
+    section: "Dictation Style & Formatting",
+    title: "Test style playground",
+    description:
+      "Simulate any app, type or speak a phrase, and preview every dictation style preset versus pure dictation",
+    keywords: [
+      "playground",
+      "test style",
+      "test dictation",
+      "preview",
+      "simulate",
+      "style",
+      "pure dictation",
+      "casual",
+      "structured",
+      "code-literal",
+      "slack",
+      "mail",
+      "orca",
+    ],
   },
   // Agents & MCP
   {
@@ -505,6 +606,34 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: ["permission", "macos", "screen recording", "accessibility", "microphone"],
   },
   // Developer
+  ...(import.meta.env?.DEV
+    ? [
+        {
+          id: "dev-preview-triggers",
+          tab: "developer" as const,
+          tabLabel: "Developer",
+          section: "Visual Preview Triggers",
+          title: "One-click feature preview triggers",
+          description:
+            "Trigger live dictation countdowns, attention queue items, anchor pill popovers, call transcripts, and Ask HUD cards on demand for visual inspection",
+          keywords: [
+            "preview",
+            "triggers",
+            "visual",
+            "demo",
+            "simulate",
+            "playground",
+            "test",
+            "inspect",
+            "smart turn",
+            "attention queue",
+            "anchor pill",
+            "call transcript",
+            "ask hud",
+          ],
+        },
+      ]
+    : []),
   {
     id: "dev-dataset",
     tab: "developer",
@@ -602,6 +731,7 @@ export function searchSettingsIndex(query: string): SettingsSearchEntry[] {
   return SETTINGS_SEARCH_INDEX.filter((entry) => {
     const haystack = [
       entry.title,
+      entry.section ?? "",
       entry.description,
       entry.tabLabel,
       ...entry.keywords,

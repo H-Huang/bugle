@@ -483,6 +483,7 @@ export interface ToolRouteState {
   meetingMicRecommended: boolean;
   briefReady: boolean;
   voiceHotkeyAction: VoiceHotkeyAction;
+  dictationStyle?: DictationStylePreset;
   reason: string;
 }
 
@@ -649,10 +650,68 @@ export type InputContextMode = "codingApps" | "always" | "off";
 
 export type VoiceRoutingMode = "codingApps" | "allApps" | "selectedAppsOnly";
 
+export type DictationStylePreset =
+  | "auto"
+  | "off"
+  | "casual"
+  | "structured"
+  | "codeLiteral";
+
+export interface DictationStylePreviewRequest {
+  appName: string;
+  text: string;
+  defaultStyle?: DictationStylePreset;
+  appStyles?: Record<string, DictationStylePreset>;
+}
+
+export interface DictationStylePreviewVariants {
+  off: string;
+  casual: string;
+  structured: string;
+  codeLiteral: string;
+}
+
+export interface DictationStylePreviewResponse {
+  appName: string;
+  resolvedStyle: DictationStylePreset;
+  resolutionSource: "appOverride" | "defaultStyle" | "autoDetected";
+  baselineOutput: string;
+  streamingOutput: string;
+  finalOutput: string;
+  styleChanged: boolean;
+  allStyles: DictationStylePreviewVariants;
+}
+
+export interface PlaygroundVoiceCaptureResult {
+  rawText: string;
+  durationSecs: number;
+  decodeMs: number;
+}
+
+export interface PlaygroundVoicePollResult {
+  recording: boolean;
+  totalSamples: number;
+  durationSecs: number;
+  level: number;
+  rawText: string | null;
+  decodeMs: number | null;
+  liveStreaming: boolean;
+}
+
+export type DevPreviewScenario =
+  | "dictation_smart_turn"
+  | "dictation_styles_compare"
+  | "attention_queue"
+  | "anchor_pill"
+  | "call_transcript"
+  | "ask_hud_card";
+
 export interface VoiceAppRoutingConfig {
   mode: VoiceRoutingMode;
   typeApps: string[];
   askApps: string[];
+  defaultStyle?: DictationStylePreset;
+  appStyles?: Record<string, DictationStylePreset>;
 }
 
 export interface AnchorPillSettings {

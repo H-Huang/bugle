@@ -1,6 +1,8 @@
 import { BRAND, isSelfAppName } from "./brand";
 import {
   SETTINGS_SEARCH_INDEX,
+  SETTINGS_TAB_LABELS,
+  formatSettingClickPath,
   type SettingsTabKey,
 } from "../settings/settingsIndex";
 import type {
@@ -8,6 +10,7 @@ import type {
   AppSettings,
   AttentionAutoNextMode,
   DictationAutoSubmitMode,
+  DictationStylePreset,
   GhostCursorPacing,
   HudCard,
   HudCardAction,
@@ -179,7 +182,25 @@ const DEFAULT_VOICE_ROUTING = {
   mode: "codingApps" as VoiceRoutingMode,
   typeApps: [] as string[],
   askApps: [] as string[],
+  defaultStyle: "auto" as DictationStylePreset,
+  appStyles: {} as Record<string, DictationStylePreset>,
 };
+
+function formatDictationStylePreset(style?: DictationStylePreset | null): string {
+  switch (style) {
+    case "off":
+      return "Off (Pure dictation)";
+    case "casual":
+      return "Casual";
+    case "structured":
+      return "Structured";
+    case "codeLiteral":
+      return "Code-Literal";
+    case "auto":
+    default:
+      return "Auto (per app)";
+  }
+}
 
 const DEFAULT_WORK_CONTEXT = {
   workBriefEnabled: true,
@@ -773,6 +794,49 @@ export const SETTINGS_CAPABILITIES: SettingsCapability[] = [
         ...DEFAULT_VOICE_ROUTING,
         ...(s.voiceAppRouting ?? {}),
         mode: v as VoiceRoutingMode,
+      },
+    }),
+  },
+  {
+    id: "voice-app-style-default",
+    settingId: "voice-app-style",
+    settingsPath: "voiceAppRouting.defaultStyle",
+    tab: "voice",
+    tabLabel: "Voice",
+    title: "Default Dictation Style Preset",
+    kind: "enum",
+    risk: "safe_apply",
+    summary:
+      "Choose how Bugle formats dictated text by default: Auto (per app category), Casual (chat), Structured (email/docs), or Code-Literal (IDEs/terminals).",
+    symptoms: [
+      "dictation style",
+      "tone preset",
+      "casual style",
+      "structured style",
+      "code literal style",
+      "slack formatting",
+      "email formatting",
+      "turn off style formatting",
+      "disable dictation style",
+      "pure dictation",
+      "raw dictation",
+    ],
+    enumOptions: [
+      { value: "auto", label: "Auto (per app)" },
+      { value: "off", label: "Off (Pure dictation)" },
+      { value: "casual", label: "Casual" },
+      { value: "structured", label: "Structured" },
+      { value: "codeLiteral", label: "Code-Literal" },
+    ],
+    getValue: (s) => s.voiceAppRouting?.defaultStyle ?? "auto",
+    formatValue: (s) =>
+      formatDictationStylePreset(s.voiceAppRouting?.defaultStyle),
+    applySet: (s, v) => ({
+      ...s,
+      voiceAppRouting: {
+        ...DEFAULT_VOICE_ROUTING,
+        ...(s.voiceAppRouting ?? {}),
+        defaultStyle: v as DictationStylePreset,
       },
     }),
   },
@@ -1775,6 +1839,7 @@ export const NON_CHAT_SETTINGS_PATHS: Readonly<Record<string, string>> = {
   approvedAdapterHashes: "security_sha256_fingerprints",
   disabledAdapters: "guided_adapters_settings",
   attentionAutoNextDisabledApps: "per_app_banner_opt_out",
+  "voiceAppRouting.appStyles": "per_app_style_map_editor",
   account: "oauth_account_profile",
   traceSharing: "opt_in_account_gated_export",
   // Nested stt fields handled via dedicated pickers / advanced controls
@@ -2183,6 +2248,20 @@ const CATALOG_STOP_WORDS = new Set([
   "support",
 ]);
 
+function resolveCapabilityClickPath(cap: {
+  settingId: string;
+  tab: SettingsTabKey;
+  tabLabel: string;
+  title: string;
+}): string {
+  const entry = SETTINGS_SEARCH_INDEX.find((e) => e.id === cap.settingId);
+  if (entry) {
+    return formatSettingClickPath(entry);
+  }
+  const tabLabel = SETTINGS_TAB_LABELS[cap.tab] ?? cap.tabLabel;
+  return `Settings → ${tabLabel} → ${cap.title}`;
+}
+
 function serializeCapabilityForLlm(
   cap: SettingsCapability,
   settings: AppSettings | null,
@@ -2195,7 +2274,8 @@ function serializeCapabilityForLlm(
   const base: Record<string, unknown> = {
     id: cap.id,
     settingId: cap.settingId,
-    tab: cap.tabLabel,
+    tab: SETTINGS_TAB_LABELS[cap.tab] ?? cap.tabLabel,
+    clickPath: resolveCapabilityClickPath(cap),
     title: cap.title,
     kind: cap.kind,
     editable: cap.risk !== "never_via_chat",
@@ -2627,7 +2707,13 @@ export function buildSettingsAssistantMarkdown(
       const arrow = state.undone
         ? `${d.afterLabel} → **${d.beforeLabel}**`
         : `${d.beforeLabel} → **${d.afterLabel}**`;
-      lines.push(`- **${d.title}** *(Settings → ${d.tabLabel})*: ${arrow}`);
+      const clickPath = resolveCapabilityClickPath({
+        settingId: d.settingId,
+        tab: d.tab,
+        tabLabel: d.tabLabel,
+        title: d.title,
+      });
+      lines.push(`- **${d.title}** *(${clickPath})*: ${arrow}`);
     }
   }
 
@@ -2638,14 +2724,14 @@ export function buildSettingsAssistantMarkdown(
       .slice(0, 3);
     if (entries.length > 0) {
       lines.push("");
-      lines.push("**Relevant settings:**");
+      lines.push("**Where to click:**");
       for (const entry of entries) {
         const cap = SETTINGS_CAPABILITIES.find(
           (c) => c.id === entry.id || c.settingId === entry.id
         );
         const cur = cap && settings ? cap.formatValue(settings) : null;
         lines.push(
-          `- **Settings → ${entry.tabLabel} → ${entry.title}**${
+          `- **${formatSettingClickPath(entry)}**${
             cur ? ` *(currently ${cur})*` : ""
           }`
         );
@@ -2877,8 +2963,9 @@ export function buildOfflineSettingsFallback(
       : null;
 
   const currentVal = settings ? top.formatValue(settings) : null;
+  const clickPath = resolveCapabilityClickPath(top);
   const answer =
-    `**${top.title}** *(Settings → ${top.tabLabel})*: ${top.summary}` +
+    `**${top.title}** *(click **${clickPath}**)*: ${top.summary}` +
     (currentVal ? ` Currently **${currentVal}**.` : "");
 
   return {

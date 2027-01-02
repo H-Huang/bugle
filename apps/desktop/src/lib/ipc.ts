@@ -48,6 +48,12 @@ import type {
   DevFlagSummary,
   DevRecorderStats,
   DictationReproSummary,
+  DevPreviewScenario,
+  DictationStylePreset,
+  DictationStylePreviewRequest,
+  DictationStylePreviewResponse,
+  PlaygroundVoiceCaptureResult,
+  PlaygroundVoicePollResult,
   DiscoveredSession,
   EmbeddedLlmModelInfo,
   FastPreviewFrame,
@@ -574,6 +580,19 @@ export const api = {
     invoke<ToolRouteState>("set_tool_overrides", { overrides }),
   setVoiceAppAction: (appName: string, action: "type" | "ask" | "auto") =>
     invoke<ToolRouteState>("set_voice_app_action", { appName, action }),
+  setVoiceAppStyle: (appName: string, style: DictationStylePreset) =>
+    invoke<ToolRouteState>("set_voice_app_style", { appName, style }),
+  previewDictationStyle: (request: DictationStylePreviewRequest) =>
+    invoke<DictationStylePreviewResponse>("preview_dictation_style", { request }),
+  pollStylePlaygroundVoiceCapture: (prevSamples?: number | null) =>
+    invoke<PlaygroundVoicePollResult>("poll_style_playground_voice_capture", {
+      prevSamples: prevSamples ?? null,
+    }),
+  finishStylePlaygroundVoiceCapture: () =>
+    invoke<PlaygroundVoiceCaptureResult>("finish_style_playground_voice_capture"),
+  triggerDevPreview: (scenario: DevPreviewScenario) =>
+    invoke<string>("trigger_dev_preview", { scenario }),
+  clearDevPreviews: () => invoke<number>("clear_dev_previews"),
   toggleAlwaysOnVoiceMute: () =>
     invoke<AlwaysOnVoiceStatus>("toggle_always_on_voice_mute"),
   listInstalledTools: () => invoke<InstalledTool[]>("list_installed_tools"),

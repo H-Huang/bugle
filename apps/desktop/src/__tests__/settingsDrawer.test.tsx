@@ -2,6 +2,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { DevPreviewStrip } from "../components/DevPreviewTriggers";
 import type { AppSettings, McpClientStatus } from "../types";
 
 const mockApi = vi.hoisted(() => ({
@@ -46,6 +47,13 @@ const mockApi = vi.hoisted(() => ({
   setAdapterEnabled: vi.fn(),
   openAdaptersFolder: vi.fn(),
   createStarterAdapter: vi.fn(),
+  previewDictationStyle: vi.fn(),
+  startOwnerVoiceCapture: vi.fn(),
+  cancelOwnerVoiceCapture: vi.fn(),
+  pollStylePlaygroundVoiceCapture: vi.fn(),
+  finishStylePlaygroundVoiceCapture: vi.fn(),
+  triggerDevPreview: vi.fn(),
+  clearDevPreviews: vi.fn(),
 }));
 
 vi.mock("../lib/ipc", () => ({
@@ -230,6 +238,90 @@ describe("SettingsDrawer (Orca-style UI)", () => {
       },
     });
     mockApi.resetPipelinePerfStats.mockResolvedValue(undefined);
+    mockApi.startOwnerVoiceCapture.mockResolvedValue(undefined);
+    mockApi.cancelOwnerVoiceCapture.mockResolvedValue(undefined);
+    mockApi.pollStylePlaygroundVoiceCapture.mockResolvedValue({
+      recording: true,
+      totalSamples: 19_200,
+      durationSecs: 1.2,
+      level: 0.55,
+      rawText: "Open cargo dot toml",
+      decodeMs: 95,
+      liveStreaming: true,
+    });
+    mockApi.finishStylePlaygroundVoiceCapture.mockResolvedValue({
+      rawText: "Open cargo dot toml and main dot rs.",
+      durationSecs: 1.8,
+      decodeMs: 112,
+    });
+    mockApi.triggerDevPreview.mockResolvedValue(
+      "Triggered live Dictation + Smart Turn countdown preview."
+    );
+    mockApi.clearDevPreviews.mockResolvedValue(2);
+    mockApi.previewDictationStyle.mockImplementation(
+      async (req: {
+        appName: string;
+        text: string;
+        defaultStyle?: string;
+        appStyles?: Record<string, string>;
+      }) => {
+        const appLower = req.appName.trim().toLowerCase();
+        const overrideEntry = Object.entries(req.appStyles ?? {}).find(
+          ([k, v]) => v && v !== "auto" && appLower === k.trim().toLowerCase()
+        );
+        let resolvedStyle = "structured";
+        let resolutionSource: "appOverride" | "defaultStyle" | "autoDetected" =
+          "autoDetected";
+        if (overrideEntry) {
+          resolvedStyle = overrideEntry[1];
+          resolutionSource = "appOverride";
+        } else if (req.defaultStyle && req.defaultStyle !== "auto") {
+          resolvedStyle = req.defaultStyle;
+          resolutionSource = "defaultStyle";
+        } else if (["slack", "messages", "discord"].some((k) => appLower.includes(k))) {
+          resolvedStyle = "casual";
+        } else if (
+          ["orca", "vs code", "code", "cursor", "terminal"].some((k) =>
+            appLower.includes(k)
+          )
+        ) {
+          resolvedStyle = "codeLiteral";
+        }
+        const baseline = req.text.trim();
+        const casual = baseline.replace(/\.$/, "");
+        const codeLiteral = baseline
+          .replace(/\bcargo dot toml\b/gi, "Cargo.toml")
+          .replace(/\bmain dot rs\b/gi, "main.rs")
+          .replace(/\bdot env\b/gi, ".env");
+        const structured = baseline
+          .replace(/\bnew paragraph\b\s*/gi, "\n\n")
+          .replace(/^First\s+([^.]+)\.\s+Second\s+([^.]+)\.?/i, "1. $1.\n2. $2.");
+        const allStyles = {
+          off: baseline,
+          casual,
+          structured,
+          codeLiteral,
+        };
+        const finalOutput =
+          resolvedStyle === "off"
+            ? baseline
+            : resolvedStyle === "casual"
+              ? casual
+              : resolvedStyle === "codeLiteral"
+                ? codeLiteral
+                : structured;
+        return {
+          appName: req.appName,
+          resolvedStyle,
+          resolutionSource,
+          baselineOutput: baseline,
+          streamingOutput: finalOutput,
+          finalOutput,
+          styleChanged: finalOutput !== baseline,
+          allStyles,
+        };
+      }
+    );
     mockApi.getAppResourceUsage.mockResolvedValue({
       mainPid: 1001,
       mainCpuPercent: 2.4,
@@ -515,7 +607,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
     });
 
     // Switch to Agents tab and toggle Antigravity MCP switch ON
-    await user.click(screen.getByRole("button", { name: "Agents" }));
+    await user.click(screen.getByRole("button", { name: "Agents & MCP" }));
     expect(await screen.findByText(/3 calls/)).toBeInTheDocument();
     expect(screen.getByText("list_visible_windows")).toBeInTheDocument();
     const mcpSwitch = await screen.findByRole("switch", {
@@ -1016,7 +1108,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
       />
     );
 
-    await user.click(screen.getByRole("button", { name: /^Dev$/i }));
+    await user.click(screen.getByRole("button", { name: /^Developer$/i }));
     expect(
       await screen.findByText("Personal Voice Model")
     ).toBeInTheDocument();
@@ -1130,7 +1222,7 @@ describe("SettingsDrawer (Orca-style UI)", () => {
       />
     );
 
-    await user.click(screen.getByRole("button", { name: /^Dev$/i }));
+    await user.click(screen.getByRole("button", { name: /^Developer$/i }));
 
     // Parakeet denominator & 3-bucket eval scorecard visible even before training unlocks
     expect(await screen.findByText(/10\/15 clips/i)).toBeInTheDocument();
@@ -1953,6 +2045,298 @@ describe("SettingsDrawer (Orca-style UI)", () => {
         { close: false, silent: true }
       );
     });
+  });
+
+  it("configures default dictation style preset and per-app style overrides in Voice tab", async () => {
+    const user = userEvent.setup({ delay: null });
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <SettingsDrawer
+        settings={createSettings()}
+        permissions={{
+          screenRecording: true,
+          microphone: true,
+          accessibility: true,
+          platform: "macos",
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={onSaveSettings}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    // Switch to Voice tab
+    await user.click(screen.getByRole("button", { name: /^Voice$/i }));
+
+    // Change default dictation style from Auto -> Code-Literal
+    await user.click(screen.getByRole("radio", { name: /^Code-Literal$/i }));
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          voiceAppRouting: expect.objectContaining({
+            defaultStyle: "codeLiteral",
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
+
+    // Add a per-app style override: Slack -> Casual
+    await user.type(
+      screen.getByLabelText("App name for style override"),
+      "Slack"
+    );
+    await user.selectOptions(
+      screen.getByLabelText("Style preset for app override"),
+      "casual"
+    );
+    await user.click(screen.getByRole("button", { name: "Add style override" }));
+
+    expect(screen.getByTestId("app-style-chip-Slack")).toHaveTextContent(
+      "Slack"
+    );
+    expect(screen.getByTestId("app-style-chip-Slack")).toHaveTextContent(
+      "Casual"
+    );
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          voiceAppRouting: expect.objectContaining({
+            defaultStyle: "codeLiteral",
+            appStyles: { Slack: "casual" },
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
+
+    // Remove the override chip
+    await user.click(
+      screen.getByRole("button", { name: "Remove style override for Slack" })
+    );
+    expect(screen.queryByTestId("app-style-chip-Slack")).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          voiceAppRouting: expect.objectContaining({
+            appStyles: {},
+          }),
+        }),
+        { close: false, silent: true }
+      );
+    });
+  });
+
+  it("previews dictation styles in the playground, supports Speak to test, and lets users turn styles Off for pure dictation", async () => {
+    const user = userEvent.setup();
+    const onSaveSettings = vi.fn().mockResolvedValue(undefined);
+    render(
+      <SettingsDrawer
+        settings={createSettings()}
+        permissions={{
+          platform: "macos",
+          accessibility: true,
+          screenRecording: true,
+          microphone: true,
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={onSaveSettings}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: /^Voice$/i }));
+
+    // Initial preview renders Code-Literal formatting for Orca and all 4 comparison cards
+    await waitFor(() => {
+      expect(screen.getByTestId("style-playground-output")).toHaveTextContent(
+        "Open Cargo.toml and main.rs and check .env."
+      );
+    });
+    expect(
+      screen.getByTestId("style-playground-resolved-badge")
+    ).toHaveTextContent("Code-Literal");
+    expect(screen.getByTestId("style-compare-off")).toHaveTextContent(
+      "Open cargo dot toml and main dot rs and check dot env."
+    );
+    expect(screen.getByTestId("style-compare-codeLiteral")).toHaveTextContent(
+      "Open Cargo.toml and main.rs and check .env."
+    );
+
+    // Clicking "Chat sample" simulates Slack (Casual) and strips trailing period
+    await user.click(screen.getByRole("button", { name: "Chat sample" }));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("style-playground-resolved-badge")
+      ).toHaveTextContent("Casual");
+      expect(screen.getByTestId("style-playground-output")).toHaveTextContent(
+        "Um, sounds good"
+      );
+    });
+
+    // Clicking Speak to test streams live words + meter while recording, then finalizes on Stop
+    await user.click(
+      screen.getByRole("button", { name: "Speak sample into style playground" })
+    );
+    expect(mockApi.startOwnerVoiceCapture).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("style-playground-live-meter")
+      ).toBeInTheDocument();
+      expect(screen.getByLabelText("Test dictation input")).toHaveValue(
+        "Open cargo dot toml"
+      );
+    });
+    await user.click(
+      screen.getByRole("button", { name: "Stop and test spoken sample" })
+    );
+    await waitFor(() => {
+      expect(mockApi.finishStylePlaygroundVoiceCapture).toHaveBeenCalledTimes(1);
+      expect(screen.getByLabelText("Test dictation input")).toHaveValue(
+        "Open cargo dot toml and main dot rs."
+      );
+    });
+
+    // Clicking "Turn off for pure dictation" sets defaultStyle = "off" and disables reformatting
+    await user.click(
+      screen.getByRole("button", { name: "Turn off for pure dictation" })
+    );
+    await waitFor(() => {
+      expect(onSaveSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          voiceAppRouting: expect.objectContaining({
+            defaultStyle: "off",
+          }),
+        }),
+        { close: false, silent: true }
+      );
+      expect(
+        screen.getByTestId("style-playground-resolved-badge")
+      ).toHaveTextContent("Off (Pure)");
+      expect(screen.getByTestId("style-playground-output")).toHaveTextContent(
+        "Open cargo dot toml and main dot rs."
+      );
+    });
+  });
+
+  it("exposes one-click Visual Preview Triggers and Clear previews in Developer tab", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    render(
+      <SettingsDrawer
+        settings={createSettings()}
+        permissions={{
+          platform: "macos",
+          accessibility: true,
+          screenRecording: true,
+          microphone: true,
+        }}
+        secretStatus={{
+          openai: false,
+          anthropic: false,
+          gemini: false,
+          deepgram: false,
+          openaiCompatible: false,
+        }}
+        sessions={[]}
+        mcpEndpoint="http://127.0.0.1:38421"
+        mcpTokenPath="/tmp/token"
+        systemAudioBackend="ScreenCaptureKit"
+        onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+        onSaveSecret={vi.fn().mockResolvedValue(undefined)}
+        onRefreshSessions={vi.fn().mockResolvedValue(undefined)}
+        onRequestPermission={vi.fn().mockResolvedValue(undefined)}
+        onClose={onClose}
+      />
+    );
+
+    await user.click(screen.getByRole("button", { name: /^Developer$/i }));
+    expect(screen.getByTestId("dev-preview-triggers")).toBeInTheDocument();
+
+    // Uncheck auto-close so we can trigger and clear while staying in Developer tab
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /Close Settings on trigger/i,
+      })
+    );
+    await user.click(screen.getByTestId("dev-preview-btn-attention_queue"));
+    expect(mockApi.triggerDevPreview).toHaveBeenCalledWith("attention_queue");
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Re-enable auto-close and trigger Dictation + Smart Turn
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: /Close Settings on trigger/i,
+      })
+    );
+    await user.click(screen.getByTestId("dev-preview-btn-dictation_smart_turn"));
+    await waitFor(() => {
+      expect(mockApi.triggerDevPreview).toHaveBeenCalledWith(
+        "dictation_smart_turn"
+      );
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    // Clear previews
+    await user.click(screen.getByTestId("dev-preview-clear-btn"));
+    await waitFor(() => {
+      expect(mockApi.clearDevPreviews).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("Cleared 2 preview items.")).toBeInTheDocument();
+    });
+  });
+
+  it("lets developers switch preview scenarios, jump back to Developer Settings, and clear from DevPreviewStrip", async () => {
+    const user = userEvent.setup();
+    const onSelectScenario = vi.fn().mockResolvedValue(undefined);
+    const onBackToSettings = vi.fn();
+    const onClearAndExit = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <DevPreviewStrip
+        activeScenario="dictation_smart_turn"
+        onSelectScenario={onSelectScenario}
+        onBackToSettings={onBackToSettings}
+        onClearAndExit={onClearAndExit}
+      />
+    );
+
+    expect(screen.getByTestId("dev-preview-strip")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("dev-preview-chip-call_transcript"));
+    expect(onSelectScenario).toHaveBeenCalledWith("call_transcript");
+
+    await user.click(screen.getByTestId("dev-preview-back-to-settings"));
+    expect(onBackToSettings).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByTestId("dev-preview-strip-clear"));
+    expect(onClearAndExit).toHaveBeenCalledTimes(1);
   });
 });
 

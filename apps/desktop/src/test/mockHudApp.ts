@@ -312,6 +312,12 @@ export const mockApi = {
   previewMyDataTraceExport: vi.fn(),
   exportMyDataWorkTraces: vi.fn(),
   setVoiceAppAction: vi.fn(),
+  setVoiceAppStyle: vi.fn(),
+  previewDictationStyle: vi.fn(),
+  pollStylePlaygroundVoiceCapture: vi.fn(),
+  finishStylePlaygroundVoiceCapture: vi.fn(),
+  triggerDevPreview: vi.fn(),
+  clearDevPreviews: vi.fn(),
   listInstalledAdapters: vi.fn(),
   resolveActiveAdapter: vi.fn(),
   reloadInstalledAdapters: vi.fn(),
@@ -864,6 +870,82 @@ export function resetHudAppMocks() {
   mockApi.previewMyDataTraceExport.mockResolvedValue(null);
   mockApi.exportMyDataWorkTraces.mockResolvedValue(null);
   mockApi.setVoiceAppAction.mockResolvedValue(undefined);
+  mockApi.setVoiceAppStyle.mockResolvedValue(undefined);
+  mockApi.previewDictationStyle.mockImplementation(
+    async (req: {
+      appName: string;
+      text: string;
+      defaultStyle?: string;
+      appStyles?: Record<string, string>;
+    }) => {
+      const appLower = req.appName.trim().toLowerCase();
+      const overrideEntry = Object.entries(req.appStyles ?? {}).find(
+        ([k, v]) => v && v !== "auto" && appLower === k.trim().toLowerCase()
+      );
+      let resolvedStyle = "structured";
+      let resolutionSource: "appOverride" | "defaultStyle" | "autoDetected" = "autoDetected";
+      if (overrideEntry) {
+        resolvedStyle = overrideEntry[1];
+        resolutionSource = "appOverride";
+      } else if (req.defaultStyle && req.defaultStyle !== "auto") {
+        resolvedStyle = req.defaultStyle;
+        resolutionSource = "defaultStyle";
+      } else if (["slack", "messages", "discord"].some((k) => appLower.includes(k))) {
+        resolvedStyle = "casual";
+      } else if (["orca", "vs code", "code", "cursor", "terminal"].some((k) => appLower.includes(k))) {
+        resolvedStyle = "codeLiteral";
+      }
+      const baseline = req.text.trim();
+      const casual = baseline.replace(/\.$/, "");
+      const codeLiteral = baseline
+        .replace(/\bcargo dot toml\b/gi, "Cargo.toml")
+        .replace(/\bmain dot rs\b/gi, "main.rs")
+        .replace(/\bdot env\b/gi, ".env");
+      const structured = baseline
+        .replace(/\bnew paragraph\b\s*/gi, "\n\n")
+        .replace(/^First\s+([^.]+)\.\s+Second\s+([^.]+)\.?/i, "1. $1.\n2. $2.");
+      const allStyles = {
+        off: baseline,
+        casual,
+        structured,
+        codeLiteral,
+      };
+      const finalOutput =
+        resolvedStyle === "off"
+          ? baseline
+          : resolvedStyle === "casual"
+            ? casual
+            : resolvedStyle === "codeLiteral"
+              ? codeLiteral
+              : structured;
+      return {
+        appName: req.appName,
+        resolvedStyle,
+        resolutionSource,
+        baselineOutput: baseline,
+        streamingOutput: finalOutput,
+        finalOutput,
+        styleChanged: finalOutput !== baseline,
+        allStyles,
+      };
+    }
+  );
+  mockApi.pollStylePlaygroundVoiceCapture.mockResolvedValue({
+    recording: true,
+    totalSamples: 19_200,
+    durationSecs: 1.2,
+    level: 0.48,
+    rawText: "Open cargo dot toml",
+    decodeMs: 96,
+    liveStreaming: true,
+  });
+  mockApi.finishStylePlaygroundVoiceCapture.mockResolvedValue({
+    rawText: "Open cargo dot toml and main dot rs.",
+    durationSecs: 1.8,
+    decodeMs: 112,
+  });
+  mockApi.triggerDevPreview.mockResolvedValue("Triggered preview.");
+  mockApi.clearDevPreviews.mockResolvedValue(2);
   mockApi.listInstalledAdapters.mockResolvedValue([]);
   mockApi.resolveActiveAdapter.mockResolvedValue(null);
   mockApi.reloadInstalledAdapters.mockResolvedValue([]);

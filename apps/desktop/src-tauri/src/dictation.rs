@@ -481,6 +481,46 @@ pub(crate) fn build_active_whisper_prompt(
 /// Adaptive User Profile terms (inferred domain packs + active workspace/project vocabulary),
 /// active window/screen terms, and unambiguous built-in proper nouns without adding Whisper
 /// `initial_prompt` latency.
+/// Maps shared settings `DictationStylePreset` to `dictation_core::DictationStyle`.
+pub(crate) fn to_core_dictation_style(
+    preset: shared_types::DictationStylePreset,
+) -> dictation_core::DictationStyle {
+    match preset {
+        shared_types::DictationStylePreset::Auto | shared_types::DictationStylePreset::Off => {
+            dictation_core::DictationStyle::Standard
+        }
+        shared_types::DictationStylePreset::Casual => dictation_core::DictationStyle::Casual,
+        shared_types::DictationStylePreset::Structured => {
+            dictation_core::DictationStyle::Structured
+        }
+        shared_types::DictationStylePreset::CodeLiteral => {
+            dictation_core::DictationStyle::CodeLiteral
+        }
+    }
+}
+
+/// Resolves the concrete dictation style (`Off`, `Casual`, `Structured`, or `CodeLiteral`) for the
+/// currently focused external window using `voice_app_routing` + adapter hints.
+pub(crate) fn resolve_active_dictation_style(
+    state: &AppState,
+    focused: Option<&shared_types::ActiveWindowInfo>,
+) -> shared_types::DictationStylePreset {
+    let routing = state.settings.read().voice_app_routing.clone();
+    match focused {
+        Some(win) => {
+            let resolved = state.adapter_registry.resolve(win);
+            let adapter_hint = crate::adapters_ext::adapter_route_hint(&resolved);
+            context_engine::resolve_dictation_style_preset(win, &routing, adapter_hint)
+        }
+        None => match routing.default_style {
+            shared_types::DictationStylePreset::Auto => {
+                shared_types::DictationStylePreset::Structured
+            }
+            explicit => explicit,
+        },
+    }
+}
+
 pub(crate) fn build_active_text_pipeline(
     state: &AppState,
     stt_cfg: &SttConfig,
@@ -520,6 +560,7 @@ pub(crate) fn build_active_text_pipeline(
             focused.as_ref().and_then(|w| w.url.as_deref())
         },
     );
+    let active_style = resolve_active_dictation_style(state, focused.as_ref());
     dictation_core::DictationTextPipeline::with_adaptive_vocabulary(
         stt_cfg.remove_filler_words,
         &stt_cfg.custom_vocabulary,
@@ -527,11 +568,13 @@ pub(crate) fn build_active_text_pipeline(
         &profile_terms,
         screen_terms,
     )
+    .with_style(to_core_dictation_style(active_style))
 }
 
-/// Confidence-gated few-shot LLM polish for low-confidence accented/ambiguous utterances.
-/// Pays 0 ms on clean passes (`avg_token_prob >= 0.68 && min_token_prob >= 0.35`) and always
-/// falls back cleanly to `raw_text` on timeout, error, or excessive rewrite divergence.
+/// Optional final-pass LLM polish for `Structured` (Email/Docs) dictation when `smart_polish` is
+/// enabled. Pays **0 ms** for `Casual` and `CodeLiteral` styles (preserving sub-200 ms streaming
+/// and instant Switch-to-Submit / Fire-and-Walk-Away) and always falls back cleanly to `raw_text`
+/// on timeout, error, or excessive rewrite divergence.
 pub(crate) async fn maybe_smart_polish_transcript(
     state: &AppState,
     stt_cfg: &SttConfig,
@@ -539,17 +582,19 @@ pub(crate) async fn maybe_smart_polish_transcript(
     avg_token_prob: Option<f32>,
     min_token_prob: Option<f32>,
     screen_terms: &[String],
+    style: dictation_core::DictationStyle,
 ) -> Option<String> {
-    if !stt_cfg.smart_polish {
+    if !stt_cfg.smart_polish || style != dictation_core::DictationStyle::Structured {
         return None;
     }
     let trimmed = raw_text.trim();
-    if trimmed.is_empty() || trimmed.split_whitespace().count() < 2 {
+    let word_count = trimmed.split_whitespace().count();
+    if trimmed.is_empty() || word_count < 2 {
         return None;
     }
     let low_conf = avg_token_prob.is_some_and(|p| p < 0.68)
         || min_token_prob.is_some_and(|p| p < 0.35);
-    if !low_conf {
+    if !low_conf && word_count < 6 {
         return None;
     }
 
@@ -613,7 +658,7 @@ pub(crate) async fn maybe_smart_polish_transcript(
     };
 
     let msg = VisionMessage {
-        system_prompt: "You fix ONLY obvious speech-to-text / phonetic mishearings using the provided vocabulary and speaker examples. Preserve the speaker's exact meaning, tone, and wording. Do not answer questions, do not add commentary, do not wrap in quotes. Return ONLY the corrected transcript on a single line.".to_string(),
+        system_prompt: "You lightly polish dictated prose for email or documents: fix obvious speech-to-text mishearings using the provided vocabulary and speaker examples, clean punctuation, and resolve obvious mid-sentence self-corrections (e.g. 'at 2, actually 3' -> 'at 3'). Preserve the speaker's exact intent, facts, and structure (keep intentional line breaks or numbered lists). Do not answer questions, do not add commentary, and do not wrap in quotes. Return ONLY the polished transcript.".to_string(),
         user_text,
         image_base64: None,
         image_mime: String::new(),
@@ -640,8 +685,8 @@ pub(crate) async fn maybe_smart_polish_transcript(
         .trim()
         .trim_matches('"')
         .trim_matches('\'')
-        .replace('\n', " ");
-    let cleaned = cleaned.trim().to_string();
+        .trim()
+        .to_string();
     if cleaned.is_empty() || cleaned == trimmed {
         return None;
     }
@@ -1766,10 +1811,12 @@ pub(crate) fn maybe_start_live_dictation(
                             {
                                 return None;
                             }
-                            let syn = dictation_core::syntactic_closure_score(&prev_text);
-                            if syn < 0.55 {
-                                return None;
-                            }
+                            let syn = dictation_core::switch_submit_fallback_score(
+                                &prev_text,
+                                &engine.last_transcript,
+                                auto_armed,
+                                auto_fsm.last_avg_token_prob,
+                            )?;
                             Some(DictationAutoSubmitCountdown {
                                 started_at: now,
                                 total_ms: 0,
@@ -1914,32 +1961,28 @@ pub(crate) fn maybe_start_live_dictation(
 
                         // In Focus-Armed Always-On mode, if the newly focused window is not an
                         // eligible editable input (e.g. reading docs after "Fire & Walk Away"),
-                        // drop straight back to silent VAD standby instead of opening an Ask card.
-                        if auto_armed
+                        // skip creating a new streaming card — we will return to silent VAD
+                        // standby right after flushing the completed episode's trace, repro cache,
+                        // and Switch-to-Submit telemetry below.
+                        let return_to_standby = auto_armed
                             && !crate::always_on_voice::is_window_eligible_for_auto_arm(
                                 &st,
                                 &latest_win,
-                            )
-                        {
-                            stop_clone.store(true, Ordering::Relaxed);
-                            crate::always_on_voice::spawn_return_auto_armed_to_standby(
-                                st.clone(),
-                                stop_clone.clone(),
                             );
-                            break;
-                        }
 
-                        let mut next_card = HudCard::new(
-                            next_card_title,
-                            Some(next_card_subtitle),
-                            String::new(),
-                            next_card_source,
-                            HudCardStatus::Streaming,
-                        );
-                        next_card.metadata = next_meta;
-                        let inserted = st.upsert_card(next_card);
-                        current_card_id = inserted.id;
-                        *card_id_clone.lock() = current_card_id.clone();
+                        if !return_to_standby {
+                            let mut next_card = HudCard::new(
+                                next_card_title,
+                                Some(next_card_subtitle),
+                                String::new(),
+                                next_card_source,
+                                HudCardStatus::Streaming,
+                            );
+                            next_card.metadata = next_meta;
+                            let inserted = st.upsert_card(next_card);
+                            current_card_id = inserted.id;
+                            *card_id_clone.lock() = current_card_id.clone();
+                        }
                     } else if auto_armed
                         && !crate::always_on_voice::is_window_eligible_for_auto_arm(
                             &st,
@@ -2091,6 +2134,24 @@ pub(crate) fn maybe_start_live_dictation(
                         }
                     }
 
+                    // Complete the deferred "Fire & Walk Away" return to silent VAD standby now
+                    // that the previous episode's trace, repro cache, and Switch-to-Submit
+                    // telemetry have been flushed cleanly.
+                    if had_prev_text
+                        && auto_armed
+                        && !crate::always_on_voice::is_window_eligible_for_auto_arm(
+                            &st,
+                            &latest_win,
+                        )
+                    {
+                        stop_clone.store(true, Ordering::Relaxed);
+                        crate::always_on_voice::spawn_return_auto_armed_to_standby(
+                            st.clone(),
+                            stop_clone.clone(),
+                        );
+                        break;
+                    }
+
                     // Query the current live sample counter BEFORE resetting so audio spoken
                     // between the previous Whisper pass and the context switch never leaks into
                     // the newly focused worktree/channel/app.
@@ -2210,9 +2271,10 @@ pub(crate) fn maybe_start_live_dictation(
                         None => {
                             if !has_user_interacted_since(last_injected_at) {
                                 if let Some((bs, suffix, updated)) =
-                                    dictation_core::plan_streaming_terminal_punct_flush(
+                                    dictation_core::plan_streaming_terminal_punct_flush_for_style(
                                         &engine.typed_text,
                                         &engine.last_transcript,
+                                        text_pipeline.style(),
                                     )
                                 {
                                     (Some((bs, suffix)), updated)
@@ -3094,9 +3156,10 @@ pub(crate) fn maybe_start_live_dictation(
                         "external dictation Smart Auto-Submit firing"
                     );
                     let punct_flush = if !has_user_interacted_since(last_injected_at) {
-                        dictation_core::plan_streaming_terminal_punct_flush(
+                        dictation_core::plan_streaming_terminal_punct_flush_for_style(
                             &engine.typed_text,
                             &engine.last_transcript,
+                            text_pipeline.style(),
                         )
                     } else {
                         None
@@ -3290,9 +3353,10 @@ pub(crate) fn maybe_start_live_dictation(
                                         let mut countdown_typed = pending.candidate;
                                         if !has_user_interacted_since(last_injected_at) {
                                             if let Some((bs, suffix, updated_typed)) =
-                                                dictation_core::plan_streaming_terminal_punct_flush(
+                                                dictation_core::plan_streaming_terminal_punct_flush_for_style(
                                                     &engine.typed_text,
                                                     &engine.last_transcript,
+                                                    text_pipeline.style(),
                                                 )
                                             {
                                                 let pid = current_pid;
@@ -3413,9 +3477,10 @@ pub(crate) fn maybe_start_live_dictation(
                                     let mut armed_typed = candidate;
                                     if !has_user_interacted_since(last_injected_at) {
                                         if let Some((bs, suffix, updated_typed)) =
-                                            dictation_core::plan_streaming_terminal_punct_flush(
+                                            dictation_core::plan_streaming_terminal_punct_flush_for_style(
                                                 &engine.typed_text,
                                                 &engine.last_transcript,
+                                                text_pipeline.style(),
                                             )
                                         {
                                             let pid = current_pid;
@@ -8852,6 +8917,7 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                         outcome.avg_prob,
                         outcome.min_prob,
                         &screen_terms,
+                        dictation_core::DictationStyle::Standard,
                     )
                     .await
                     .map(|p| text_pipeline.apply(&p));
@@ -8974,6 +9040,7 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                         outcome.avg_prob,
                         outcome.min_prob,
                         &screen_terms,
+                        dictation_core::DictationStyle::Standard,
                     )
                     .await
                     .map(|p| text_pipeline.apply(&p));
@@ -9127,6 +9194,7 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                             outcome.avg_prob,
                             outcome.min_prob,
                             &screen_terms,
+                            dictation_core::DictationStyle::Standard,
                         )
                         .await
                         .map(|p| text_pipeline.apply(&p));
@@ -9175,7 +9243,7 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
             match stt_result {
                 Ok(outcome) => {
                     let raw_final_text = outcome.text.trim().to_string();
-                    let cleaned_final_text = text_pipeline.apply(&raw_final_text);
+                    let cleaned_final_text = text_pipeline.apply_final(&raw_final_text);
                     if is_ptt_noise(&cleaned_final_text)
                         || dictation_core::should_suppress_low_confidence_ambient_start(
                             live_was_auto_armed,
@@ -9220,9 +9288,10 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                         outcome.avg_prob,
                         outcome.min_prob,
                         &screen_terms,
+                        text_pipeline.style,
                     )
                     .await
-                    .map(|p| text_pipeline.apply(&p));
+                    .map(|p| text_pipeline.apply_final(&p));
                     let final_text = polished_text
                         .clone()
                         .unwrap_or_else(|| cleaned_final_text.clone());
@@ -9596,6 +9665,7 @@ pub(crate) fn spawn_stop_voice_and_route(state: AppState) {
                         outcome.avg_prob,
                         outcome.min_prob,
                         &screen_terms,
+                        dictation_core::DictationStyle::Standard,
                     )
                     .await
                     .map(|p| text_pipeline.apply(&p));

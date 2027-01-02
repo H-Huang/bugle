@@ -50,6 +50,8 @@ import {
 import { useTransientFlag } from "../lib/hooks";
 import { HUD_WINDOW_SIZE_PRESETS } from "../lib/hudSurface";
 import { api } from "../lib/ipc";
+import { DevPreviewTriggers } from "../components/DevPreviewTriggers";
+import { DictationStylePlayground } from "../components/DictationStylePlayground";
 import { OwnerVoiceEnrollment } from "../components/OwnerVoiceEnrollment";
 import {
   LEGAL_DOC_URLS,
@@ -66,7 +68,9 @@ import type {
   AudioInputDeviceInfo,
   CachedWorkBrief,
   DashcamStatus,
+  DevPreviewScenario,
   DevRecorderStats,
+  DictationStylePreset,
   DiscoveredSession,
   EmbeddedLlmModelInfo,
   HardwareTierReport,
@@ -110,6 +114,7 @@ import {
 import { HardwareTierCard } from "./HardwareTierCard";
 import {
   SETTINGS_SEARCH_INDEX,
+  SETTINGS_TAB_LABELS,
   searchSettingsIndex,
   type SettingsSearchEntry,
   type SettingsTabKey,
@@ -316,19 +321,18 @@ const SHORTCUT_DEFINITIONS: Array<{
 const NAV_ITEMS: Array<{
   id: SettingsTabKey;
   label: string;
-  shortLabel: string;
   icon: typeof Database;
 }> = [
-  { id: "dashcam", label: "Dashcam", shortLabel: "Dashcam", icon: Database },
-  { id: "voice", label: "Voice & Dictation", shortLabel: "Voice", icon: Mic },
-  { id: "data", label: "My Data", shortLabel: "My Data", icon: HardDrive },
-  { id: "agents", label: "Agents & MCP", shortLabel: "Agents", icon: Terminal },
-  { id: "tools", label: "Tools & Extensions", shortLabel: "Tools", icon: Puzzle },
-  { id: "models", label: "Models & Keys", shortLabel: "Models", icon: Cpu },
-  { id: "shortcuts", label: "Shortcuts", shortLabel: "Shortcuts", icon: Keyboard },
-  { id: "privacy", label: "Privacy & Rules", shortLabel: "Privacy", icon: Shield },
-  { id: "updates", label: "Updates & Versions", shortLabel: "Updates", icon: Download },
-  { id: "developer", label: "Developer", shortLabel: "Dev", icon: Wrench },
+  { id: "dashcam", label: SETTINGS_TAB_LABELS.dashcam, icon: Database },
+  { id: "voice", label: SETTINGS_TAB_LABELS.voice, icon: Mic },
+  { id: "data", label: SETTINGS_TAB_LABELS.data, icon: HardDrive },
+  { id: "agents", label: SETTINGS_TAB_LABELS.agents, icon: Terminal },
+  { id: "tools", label: SETTINGS_TAB_LABELS.tools, icon: Puzzle },
+  { id: "models", label: SETTINGS_TAB_LABELS.models, icon: Cpu },
+  { id: "shortcuts", label: SETTINGS_TAB_LABELS.shortcuts, icon: Keyboard },
+  { id: "privacy", label: SETTINGS_TAB_LABELS.privacy, icon: Shield },
+  { id: "updates", label: SETTINGS_TAB_LABELS.updates, icon: Download },
+  { id: "developer", label: SETTINGS_TAB_LABELS.developer, icon: Wrench },
 ];
 
 const API_KEY_PROVIDERS = [
@@ -361,6 +365,11 @@ interface Props {
   onRefreshSessions: () => Promise<void>;
   onRequestPermission: (kind: string) => Promise<void>;
   onReplayWelcome?: () => void;
+  onTriggerDevPreview?: (
+    scenario: DevPreviewScenario,
+    closeSettings: boolean
+  ) => Promise<string>;
+  onClearDevPreviews?: () => Promise<number>;
   onClose: () => void;
 }
 
@@ -383,6 +392,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
   onRefreshSessions,
   onRequestPermission,
   onReplayWelcome,
+  onTriggerDevPreview,
+  onClearDevPreviews,
   onClose,
 }: Props) {
   const [tab, setTab] = useState<SettingsTabKey>(initialTab);
@@ -488,6 +499,9 @@ export const SettingsDrawer = memo(function SettingsDrawer({
 
   // Auxiliary data
   const [recentAppNames, setRecentAppNames] = useState<string[]>([]);
+  const [styleAppDraft, setStyleAppDraft] = useState("");
+  const [stylePresetDraft, setStylePresetDraft] =
+    useState<Exclude<DictationStylePreset, "auto">>("casual");
   const [anchorLocalStatus, setAnchorLocalStatus] =
     useState<AnchorLocalModelStatus | null>(null);
   const [anchorProbeLoading, setAnchorProbeLoading] = useState(false);
@@ -2004,7 +2018,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-1 pb-0.5">
-              {NAV_ITEMS.map(({ id, shortLabel, icon: Icon }) => {
+              {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
                 const active = tab === id;
                 return (
                   <button
@@ -2018,7 +2032,7 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                     }`}
                   >
                     <Icon className="h-3 w-3" />
-                    <span>{shortLabel}</span>
+                    <span>{label}</span>
                   </button>
                 );
               })}
@@ -5071,6 +5085,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           mode,
                           typeApps: prev.voiceAppRouting?.typeApps ?? [],
                           askApps: prev.voiceAppRouting?.askApps ?? [],
+                          defaultStyle: prev.voiceAppRouting?.defaultStyle ?? "auto",
+                          appStyles: prev.voiceAppRouting?.appStyles ?? {},
                         },
                       }))
                     }
@@ -5109,6 +5125,8 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                           askApps: (prev.voiceAppRouting?.askApps ?? []).filter(
                             (a) => !lowerSet.has(a.trim().toLowerCase())
                           ),
+                          defaultStyle: prev.voiceAppRouting?.defaultStyle ?? "auto",
+                          appStyles: prev.voiceAppRouting?.appStyles ?? {},
                         },
                       }));
                     }}
@@ -5146,9 +5164,234 @@ export const SettingsDrawer = memo(function SettingsDrawer({
                             (a) => !lowerSet.has(a.trim().toLowerCase())
                           ),
                           askApps,
+                          defaultStyle: prev.voiceAppRouting?.defaultStyle ?? "auto",
+                          appStyles: prev.voiceAppRouting?.appStyles ?? {},
                         },
                       }));
                     }}
+                  />
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard
+                title="Dictation Style & Formatting"
+                description="Choose how Bugle formats spoken text per app, test presets live in the playground, or turn formatting Off for pure dictation."
+                icon={<Sparkles className="h-3.5 w-3.5 text-sky-300" />}
+              >
+                <SettingRow
+                  settingId="voice-app-style"
+                  highlighted={highlightedSettingId === "voice-app-style"}
+                  title="Default dictation style"
+                  description="Choose Off for pure dictation with no tone or formatting changes. Auto uses Casual in Slack/Messages, Structured in Mail/Docs/Notion, and Code-Literal in IDEs/terminals."
+                >
+                  <SegmentedControl
+                    size="xs"
+                    ariaLabel="Default dictation style"
+                    value={draft.voiceAppRouting?.defaultStyle ?? "auto"}
+                    options={[
+                      { value: "auto", label: "Auto" },
+                      { value: "off", label: "Off" },
+                      { value: "casual", label: "Casual" },
+                      { value: "structured", label: "Structured" },
+                      { value: "codeLiteral", label: "Code-Literal" },
+                    ]}
+                    onChange={(defaultStyle) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        voiceAppRouting: {
+                          mode: prev.voiceAppRouting?.mode ?? "codingApps",
+                          typeApps: prev.voiceAppRouting?.typeApps ?? [],
+                          askApps: prev.voiceAppRouting?.askApps ?? [],
+                          defaultStyle,
+                          appStyles: prev.voiceAppRouting?.appStyles ?? {},
+                        },
+                      }))
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  vertical
+                  title="Per-app style overrides"
+                  description="Pin a specific tone & formatting preset (or Off for pure dictation) for any app."
+                >
+                  {(() => {
+                    const appStyles = draft.voiceAppRouting?.appStyles ?? {};
+                    const entries = Object.entries(appStyles).filter(
+                      ([, style]) => style && style !== "auto"
+                    );
+                    const upsertStyle = (
+                      rawApp: string,
+                      preset: Exclude<DictationStylePreset, "auto">
+                    ) => {
+                      const cleanApp = rawApp.trim();
+                      if (!cleanApp) return;
+                      const lower = cleanApp.toLowerCase();
+                      commitDraft((prev) => {
+                        const nextStyles: Record<string, DictationStylePreset> = {};
+                        for (const [k, v] of Object.entries(
+                          prev.voiceAppRouting?.appStyles ?? {}
+                        )) {
+                          if (k.trim().toLowerCase() !== lower) {
+                            nextStyles[k] = v;
+                          }
+                        }
+                        nextStyles[cleanApp] = preset;
+                        return {
+                          ...prev,
+                          voiceAppRouting: {
+                            mode: prev.voiceAppRouting?.mode ?? "codingApps",
+                            typeApps: prev.voiceAppRouting?.typeApps ?? [],
+                            askApps: prev.voiceAppRouting?.askApps ?? [],
+                            defaultStyle: prev.voiceAppRouting?.defaultStyle ?? "auto",
+                            appStyles: nextStyles,
+                          },
+                        };
+                      });
+                    };
+                    const removeStyle = (targetKey: string) => {
+                      commitDraft((prev) => {
+                        const nextStyles = {
+                          ...(prev.voiceAppRouting?.appStyles ?? {}),
+                        };
+                        delete nextStyles[targetKey];
+                        return {
+                          ...prev,
+                          voiceAppRouting: {
+                            mode: prev.voiceAppRouting?.mode ?? "codingApps",
+                            typeApps: prev.voiceAppRouting?.typeApps ?? [],
+                            askApps: prev.voiceAppRouting?.askApps ?? [],
+                            defaultStyle: prev.voiceAppRouting?.defaultStyle ?? "auto",
+                            appStyles: nextStyles,
+                          },
+                        };
+                      });
+                    };
+                    const styleLabel = (preset: DictationStylePreset) =>
+                      preset === "off"
+                        ? "Off (Pure)"
+                        : preset === "casual"
+                          ? "Casual"
+                          : preset === "structured"
+                            ? "Structured"
+                            : preset === "codeLiteral"
+                              ? "Code-Literal"
+                              : "Auto";
+                    const styleTone = (preset: DictationStylePreset) =>
+                      preset === "off"
+                        ? "border-slate-400/30 bg-slate-500/15 text-slate-200"
+                        : preset === "casual"
+                          ? "border-sky-400/30 bg-sky-500/12 text-sky-200"
+                          : preset === "structured"
+                            ? "border-amber-400/30 bg-amber-500/12 text-amber-200"
+                            : "border-emerald-400/30 bg-emerald-500/12 text-emerald-200";
+                    return (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input
+                            type="text"
+                            aria-label="App name for style override"
+                            value={styleAppDraft}
+                            onChange={(e) => setStyleAppDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && styleAppDraft.trim()) {
+                                e.preventDefault();
+                                upsertStyle(styleAppDraft, stylePresetDraft);
+                                setStyleAppDraft("");
+                              }
+                            }}
+                            placeholder="App name (e.g. Slack, Mail, Orca)…"
+                            className="min-w-[160px] flex-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
+                          />
+                          <select
+                            aria-label="Style preset for app override"
+                            value={stylePresetDraft}
+                            onChange={(e) =>
+                              setStylePresetDraft(
+                                e.target.value as Exclude<
+                                  DictationStylePreset,
+                                  "auto"
+                                >
+                              )
+                            }
+                            className="rounded-md border border-white/10 bg-[#121621] px-2 py-1 text-[11px] text-slate-200 focus:border-sky-400/50 focus:outline-none"
+                          >
+                            <option value="off">Off (Pure)</option>
+                            <option value="casual">Casual</option>
+                            <option value="structured">Structured</option>
+                            <option value="codeLiteral">Code-Literal</option>
+                          </select>
+                          <button
+                            type="button"
+                            aria-label="Add style override"
+                            disabled={!styleAppDraft.trim()}
+                            onClick={() => {
+                              upsertStyle(styleAppDraft, stylePresetDraft);
+                              setStyleAppDraft("");
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/15 px-2 py-1 text-[10.5px] font-medium text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-40"
+                          >
+                            <Plus className="h-3 w-3" />
+                            Add style
+                          </button>
+                        </div>
+
+                        {entries.length > 0 ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {entries.map(([appKey, preset]) => (
+                              <span
+                                key={appKey}
+                                data-testid={`app-style-chip-${appKey}`}
+                                className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${styleTone(preset)}`}
+                              >
+                                <span>{appKey}</span>
+                                <span className="opacity-70">·</span>
+                                <span>{styleLabel(preset)}</span>
+                                <button
+                                  type="button"
+                                  aria-label={`Remove style override for ${appKey}`}
+                                  onClick={() => removeStyle(appKey)}
+                                  className="rounded-full p-0.5 opacity-75 transition hover:bg-white/15 hover:opacity-100"
+                                >
+                                  <X className="h-2.5 w-2.5" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="text-[10.5px] text-slate-500">
+                            No custom per-app style overrides yet — Auto matches Slack/Messages (Casual), Mail/Docs/Notion (Structured), and IDEs/terminals (Code-Literal).
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </SettingRow>
+
+                <SettingRow
+                  vertical
+                  settingId="voice-style-playground"
+                  highlighted={highlightedSettingId === "voice-style-playground"}
+                  title="Test style playground"
+                  description="Simulate any app, type or speak a phrase, and compare what Bugle types across every preset versus pure dictation."
+                >
+                  <DictationStylePlayground
+                    defaultStyle={draft.voiceAppRouting?.defaultStyle ?? "auto"}
+                    appStyles={draft.voiceAppRouting?.appStyles ?? {}}
+                    removeFillerWords={draft.stt.removeFillerWords ?? true}
+                    customVocabularyKey={(draft.stt.customVocabulary ?? []).join("|")}
+                    onQuickSetDefaultStyle={(defaultStyle) =>
+                      commitDraft((prev) => ({
+                        ...prev,
+                        voiceAppRouting: {
+                          mode: prev.voiceAppRouting?.mode ?? "codingApps",
+                          typeApps: prev.voiceAppRouting?.typeApps ?? [],
+                          askApps: prev.voiceAppRouting?.askApps ?? [],
+                          defaultStyle,
+                          appStyles: prev.voiceAppRouting?.appStyles ?? {},
+                        },
+                      }))
+                    }
                   />
                 </SettingRow>
               </SettingCard>
@@ -7580,6 +7823,37 @@ export const SettingsDrawer = memo(function SettingsDrawer({
           {/* ===================== DEVELOPER ===================== */}
           {tab === "developer" && (
             <>
+              {import.meta.env?.DEV && (
+                <SettingCard
+                  title="Visual Preview Triggers"
+                  description="One-click dev triggers to visually inspect live HUD cards, countdown rings, queues, popovers, and call transcripts without manual setup (synthetic data only; hidden in release builds)."
+                  icon={<Sparkles className="h-3.5 w-3.5 text-sky-300" />}
+                >
+                  <SettingRow
+                    vertical
+                    settingId="dev-preview-triggers"
+                    highlighted={highlightedSettingId === "dev-preview-triggers"}
+                    title="One-click feature preview triggers"
+                    description="Click any scenario below to emit real live events into the HUD, then click Clear previews when done."
+                  >
+                    <DevPreviewTriggers
+                      onCloseSettings={handleClose}
+                      onTriggerScenario={
+                        onTriggerDevPreview
+                          ? async (scenario, closeSettings) => {
+                              if (closeSettings) {
+                                flushPendingSave();
+                              }
+                              return onTriggerDevPreview(scenario, closeSettings);
+                            }
+                          : undefined
+                      }
+                      onClearPreviews={onClearDevPreviews}
+                    />
+                  </SettingRow>
+                </SettingCard>
+              )}
+
               <SettingCard
                 title="Dev Flight Recorder"
                 description="Keeps the last 5 minutes of audio in memory plus recent voice clips and diagnostic logs for troubleshooting dictation issues."

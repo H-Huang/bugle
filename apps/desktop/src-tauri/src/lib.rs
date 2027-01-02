@@ -15,6 +15,7 @@ mod fast_action;
 pub mod my_data;
 pub mod owner_voice;
 mod prompt_routing;
+mod dev_preview;
 pub mod settings_assistant;
 mod settings_io;
 #[cfg(test)]
@@ -1618,6 +1619,12 @@ pub fn run() {
             tools::get_tool_route_state,
             tools::set_tool_overrides,
             tools::set_voice_app_action,
+            tools::set_voice_app_style,
+            tools::preview_dictation_style,
+            owner_voice::poll_style_playground_voice_capture,
+            owner_voice::finish_style_playground_voice_capture,
+            dev_preview::trigger_dev_preview,
+            dev_preview::clear_dev_previews,
             always_on_voice::toggle_always_on_voice_mute,
             tools::extensibility::list_installed_tools,
             tools::extensibility::reload_installed_tools,

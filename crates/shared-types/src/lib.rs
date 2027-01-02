@@ -1914,8 +1914,32 @@ pub enum VoiceRoutingMode {
     SelectedAppsOnly,
 }
 
+/// Per-app tone and formatting preset for live & finalized dictation.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum DictationStylePreset {
+    /// Automatically infer style from the active app / URL:
+    /// Casual for chats (Slack, Messages, Discord), Structured for email/docs (Mail, Gmail,
+    /// Notion, Docs, Linear), and CodeLiteral for IDEs, terminals, and coding agents.
+    #[default]
+    Auto,
+    /// Pure dictation — disables all tone & formatting presets (no Casual period stripping,
+    /// no Structured list/paragraph rewrites, no Code-Literal filename expansion, no Smart Polish).
+    Off,
+    /// Conversational chat style (0 ms deterministic): drops stiff trailing period on short
+    /// single-sentence messages while preserving `?`, `!`, and natural contractions.
+    Casual,
+    /// Structured prose style: crisp capitalization/punctuation, deterministic spoken list &
+    /// paragraph formatting, plus optional final-pass LLM polish when Smart Polish is enabled.
+    Structured,
+    /// Code-literal style (0 ms deterministic): preserves technical casing & identifiers,
+    /// expands unambiguous spoken filenames (`cargo dot toml` -> `Cargo.toml`), and skips
+    /// slow prose LLM rewrites so Fire-and-Walk-Away / Switch-to-Submit stays instant.
+    CodeLiteral,
+}
+
 /// Per-app rules determining whether voice input types into the focused app or asks the HUD
-/// about what is currently visible on screen.
+/// about what is currently visible on screen, plus optional per-app dictation style presets.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceAppRoutingConfig {
@@ -1927,6 +1951,12 @@ pub struct VoiceAppRoutingConfig {
     /// App names (case-insensitive) where voice should always Ask HUD with screen/page context.
     #[serde(default)]
     pub ask_apps: Vec<String>,
+    /// Default dictation style preset when an app has no explicit entry in `app_styles`.
+    #[serde(default)]
+    pub default_style: DictationStylePreset,
+    /// Optional per-app dictation style overrides (`app name` -> `casual` | `structured` | `codeLiteral`).
+    #[serde(default)]
+    pub app_styles: std::collections::BTreeMap<String, DictationStylePreset>,
 }
 
 /// Configuration for the floating OS-level Anchor Pill (Highlight-to-Ask + Ambient Pre-Answered Pill).

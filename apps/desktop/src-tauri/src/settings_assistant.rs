@@ -46,9 +46,10 @@ Rules (STRICT):
    - `enum` capabilities: `op: \"set\"`, `value` MUST be one of the exact option keys listed before `(` in `options`.
    - `number` capabilities: `op: \"set\"`, `value` MUST be a JSON number within `range`.
    - `stringList` capabilities: `op: \"add\"` or `\"remove\"`, `value` MUST be a concise item string (e.g. \"Spotify\", \"Slack\").
-5. NEVER propose changes for `editable: false` capabilities (API keys, mic picker, hotkeys, destructive data deletion); instead explain where to configure them in Settings and include their `settingId` in `relatedSettingIds`.
+5. NEVER propose changes for `editable: false` capabilities (API keys, mic picker, hotkeys, destructive data deletion); instead explain where to configure them in Settings using their exact `clickPath` and include their `settingId` in `relatedSettingIds`.
 6. If the user only asked a question without asking to change anything (e.g. \"how does X work?\" or \"is X supported?\"), leave `proposedChanges` empty unless they clearly expressed frustration/intent to change it (e.g. \"this floating pill is annoying\", \"stop transcribing Spotify\", \"screen share mode\").
-7. Keep `answer` concise, concrete, and jargon-free.";
+7. When telling the user where to click or how to test/change a setting manually, ALWAYS quote the exact `clickPath` from `catalog.capabilities` (e.g. `Settings → Voice → Dictation Style & Formatting → Default dictation style`) and exact button/option labels from `options`. NEVER invent or paraphrase tab labels (for example, the tab is literally `Voice`, never `Voice & Dictation`).
+8. Keep `answer` concise, concrete, and jargon-free.";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

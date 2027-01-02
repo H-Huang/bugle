@@ -3772,6 +3772,105 @@ pub fn anchor_pill_reopen_card(
     Some(payload)
 }
 
+/// Shows a synthetic dev-only preview Anchor Pill popover beside the main HUD window without
+/// archiving into real history logs.
+pub(crate) fn show_dev_preview_anchor_pill(state: &AppState, app: &AppHandle) {
+    let (main_rect, monitor_bounds) = app
+        .get_webview_window("main")
+        .map(|win| {
+            let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+            let main_r = match (win.outer_position(), win.outer_size()) {
+                (Ok(pos), Ok(size)) => Some((
+                    pos.x as f64 / scale,
+                    pos.y as f64 / scale,
+                    size.width as f64 / scale,
+                    size.height as f64 / scale,
+                )),
+                _ => None,
+            };
+            let mon_b = win.current_monitor().ok().flatten().map(|m| {
+                let ms = m.scale_factor().max(0.5);
+                let p = m.position();
+                let s = m.size();
+                (
+                    p.x as f64 / ms,
+                    p.y as f64 / ms,
+                    s.width as f64 / ms,
+                    s.height as f64 / ms,
+                )
+            });
+            (main_r, mon_b)
+        })
+        .unwrap_or((None, None));
+
+    let rect = compute_reopen_rect(main_rect, monitor_bounds);
+    let answer = "**`resolve_dictation_style_preset`** maps the focused app/URL to `Off`, `Casual`, `Structured`, or `CodeLiteral` in <1 ms.\n\n- Explicit per-app pins take precedence.\n- `Default = Off` disables all style rewrites for pure dictation."
+        .to_string();
+    let payload = AnchorPillPayload {
+        id: "dev-preview-anchor-pill".to_string(),
+        mode: AnchorPillMode::Highlight,
+        context_key: "dev-preview:orca".to_string(),
+        app_name: "Orca".to_string(),
+        context_badge: "Preview · Highlight-to-Ask".to_string(),
+        window_title: "acme-web — main".to_string(),
+        selected_text: Some("resolve_dictation_style_preset".to_string()),
+        primary_question: "What does this function do?".to_string(),
+        secondary_questions: vec![
+            "Show fallback order".to_string(),
+            "Check edge cases".to_string(),
+        ],
+        active_question: "What does this function do?".to_string(),
+        answer_markdown: answer.clone(),
+        cached: false,
+        streaming: false,
+        expanded: true,
+        api_key_configured: true,
+        error: None,
+    };
+
+    {
+        let mut rt = state.anchor_pill.lock();
+        rt.cancel_inflight_tasks();
+        rt.current = Some(payload.clone());
+        rt.anchor_window = None;
+        rt.anchor_selection = None;
+        rt.anchor_context_text.clear();
+        rt.last_pill_rect = Some(rect);
+        rt.user_moved_origin = None;
+        rt.window_focused = true;
+        rt.input_focused = false;
+        rt.has_user_asked = false;
+        rt.last_archived_key = Some((
+            payload.id.clone(),
+            payload.active_question.clone(),
+            answer,
+        ));
+    }
+
+    emit_anchor_state(app, &payload);
+    position_and_show_anchor_window(state, app, rect, true, true);
+}
+
+/// Hides the Anchor Pill only if it is currently showing a dev preview payload.
+pub(crate) fn hide_dev_preview_anchor_pill(state: &AppState, app: &AppHandle) -> bool {
+    let was_preview = {
+        let mut rt = state.anchor_pill.lock();
+        let is_preview = rt
+            .current
+            .as_ref()
+            .is_some_and(|p| p.id.starts_with(crate::dev_preview::DEV_PREVIEW_CARD_PREFIX));
+        if is_preview {
+            rt.current = None;
+        }
+        is_preview
+    };
+    if was_preview {
+        emit_anchor_state(app, &hidden_payload());
+        hide_anchor_window(app);
+    }
+    was_preview
+}
+
 #[tauri::command]
 pub fn anchor_pill_send_to_hud(
     app: AppHandle,

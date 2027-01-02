@@ -1,8 +1,8 @@
 use crate::routing::context_router::is_coding_agent_input_window;
 use serde::{Deserialize, Serialize};
 use shared_types::{
-    ActiveWindowInfo, ComputerActivitySnapshot, VisibleWindowSummary, VoiceAppRoutingConfig,
-    VoiceRoutingMode,
+    ActiveWindowInfo, ComputerActivitySnapshot, DictationStylePreset, VisibleWindowSummary,
+    VoiceAppRoutingConfig, VoiceRoutingMode,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,6 +67,8 @@ pub struct ToolRouteState {
     pub meeting_mic_recommended: bool,
     pub brief_ready: bool,
     pub voice_hotkey_action: VoiceHotkeyAction,
+    #[serde(default)]
+    pub dictation_style: DictationStylePreset,
     pub reason: String,
 }
 
@@ -184,6 +186,174 @@ const TEXT_INPUT_APP_KEYWORDS: &[&str] = &[
     "figma",
     "docs",
 ];
+
+const CASUAL_STYLE_APP_KEYWORDS: &[&str] = &[
+    "slack",
+    "messages",
+    "imessage",
+    "discord",
+    "whatsapp",
+    "telegram",
+    "signal",
+    "messenger",
+    "wechat",
+    "line",
+    "mattermost",
+    "zulip",
+];
+
+const CASUAL_STYLE_URL_KEYWORDS: &[&str] = &[
+    "app.slack.com",
+    "discord.com",
+    "web.whatsapp.com",
+    "web.telegram.org",
+    "messenger.com/t/",
+    "x.com",
+    "twitter.com",
+    "threads.net",
+    "reddit.com",
+];
+
+const CODE_LITERAL_APP_KEYWORDS: &[&str] = &[
+    "orca",
+    "cursor",
+    "windsurf",
+    "visual studio code",
+    "vscode",
+    "code",
+    "zed",
+    "xcode",
+    "ghostty",
+    "warp",
+    "iterm",
+    "terminal",
+    "alacritty",
+    "kitty",
+    "wezterm",
+    "intellij",
+    "pycharm",
+    "goland",
+    "rustrover",
+    "webstorm",
+    "clion",
+    "datagrip",
+    "android studio",
+    "sublime text",
+    "neovide",
+    "antigravity",
+    "claude",
+    "codex",
+];
+
+const STRUCTURED_STYLE_APP_KEYWORDS: &[&str] = &[
+    "mail",
+    "outlook",
+    "superhuman",
+    "spark",
+    "notion",
+    "obsidian",
+    "notes",
+    "pages",
+    "microsoft word",
+    "linear",
+    "bear",
+    "craft",
+    "ulysses",
+    "ia writer",
+];
+
+const STRUCTURED_STYLE_URL_KEYWORDS: &[&str] = &[
+    "mail.google.com",
+    "outlook.live.com",
+    "outlook.office.com",
+    "mail.superhuman.com",
+    "app.fastmail.com",
+    "mail.proton.me",
+    "hey.com",
+    "docs.google.com",
+    "notion.so",
+    "linear.app",
+    "atlassian.net",
+    "coda.io",
+    "substack.com",
+    "medium.com",
+];
+
+/// Resolves the concrete dictation style preset (`Casual`, `Structured`, or `CodeLiteral`)
+/// for the focused window. Never returns `DictationStylePreset::Auto`.
+///
+/// Precedence:
+/// 1. Explicit per-app override in `routing.app_styles` (exact case-insensitive match first,
+///    then substring match; `Auto` entries are ignored).
+/// 2. Explicit `routing.default_style` when not `Auto`.
+/// 3. Automatic app/URL/adapter heuristics:
+///    - IDEs, terminals & coding agents -> `CodeLiteral`
+///    - Chat & messaging apps -> `Casual`
+///    - Email, docs & general apps -> `Structured`
+pub fn resolve_dictation_style_preset(
+    win: &ActiveWindowInfo,
+    routing: &VoiceAppRoutingConfig,
+    adapter_hint: Option<AdapterRouteHint>,
+) -> DictationStylePreset {
+    let app = win.app_name.trim().to_ascii_lowercase();
+    let url = win.url.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+
+    if !app.is_empty() && !routing.app_styles.is_empty() {
+        // 1a. Exact case-insensitive match first
+        for (rule_app, &preset) in &routing.app_styles {
+            if preset == DictationStylePreset::Auto {
+                continue;
+            }
+            let norm = rule_app.trim().to_ascii_lowercase();
+            if !norm.is_empty() && app == norm {
+                return preset;
+            }
+        }
+        // 1b. Substring match fallback
+        for (rule_app, &preset) in &routing.app_styles {
+            if preset == DictationStylePreset::Auto {
+                continue;
+            }
+            let norm = rule_app.trim().to_ascii_lowercase();
+            if !norm.is_empty() && (app.contains(&norm) || norm.contains(&app)) {
+                return preset;
+            }
+        }
+    }
+
+    if routing.default_style != DictationStylePreset::Auto {
+        return routing.default_style;
+    }
+
+    // 3. Automatic category inference
+    if adapter_hint.is_some_and(|h| h.is_coding_agent || h.is_shell_command_translate)
+        || is_coding_agent_input_window(win)
+        || CODE_LITERAL_APP_KEYWORDS.iter().any(|k| {
+            if *k == "code" {
+                app == "code" || app == "code - insiders"
+            } else {
+                app.contains(k)
+            }
+        })
+        || WEB_CODING_URL_KEYWORDS.iter().any(|k| url.contains(k))
+    {
+        return DictationStylePreset::CodeLiteral;
+    }
+
+    if CASUAL_STYLE_APP_KEYWORDS.iter().any(|k| app.contains(k))
+        || CASUAL_STYLE_URL_KEYWORDS.iter().any(|k| url.contains(k))
+    {
+        return DictationStylePreset::Casual;
+    }
+
+    if STRUCTURED_STYLE_APP_KEYWORDS.iter().any(|k| app.contains(k))
+        || STRUCTURED_STYLE_URL_KEYWORDS.iter().any(|k| url.contains(k))
+    {
+        return DictationStylePreset::Structured;
+    }
+
+    DictationStylePreset::Structured
+}
 
 pub fn is_meeting_window(win: &ActiveWindowInfo) -> bool {
     let app = win.app_name.to_ascii_lowercase();
@@ -611,6 +781,12 @@ pub fn evaluate_active_tools(
         VoiceHotkeyAction::DictateHud
     };
 
+    let dictation_style = resolve_dictation_style_preset(
+        &signals.focused_window,
+        &signals.voice_app_routing,
+        signals.adapter_hint,
+    );
+
     ToolRouteState {
         scenario,
         dictate_ready,
@@ -618,6 +794,7 @@ pub fn evaluate_active_tools(
         meeting_mic_recommended,
         brief_ready,
         voice_hotkey_action,
+        dictation_style,
         reason,
     }
 }
@@ -764,6 +941,7 @@ mod tests {
                     mode: VoiceRoutingMode::CodingApps,
                     type_apps: vec!["Google Chrome".to_string()],
                     ask_apps: vec![],
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -780,6 +958,7 @@ mod tests {
                     mode: VoiceRoutingMode::CodingApps,
                     type_apps: vec![],
                     ask_apps: vec!["Orca".to_string()],
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -793,6 +972,7 @@ mod tests {
             mode: VoiceRoutingMode::AllApps,
             type_apps: vec![],
             ask_apps: vec!["Google Chrome".to_string()],
+            ..Default::default()
         };
         assert!(!resolve_voice_app_dictate(
             &win("Google Chrome", "Docs", None),
@@ -808,6 +988,7 @@ mod tests {
             mode: VoiceRoutingMode::SelectedAppsOnly,
             type_apps: vec!["Orca".to_string()],
             ask_apps: vec![],
+            ..Default::default()
         };
         assert!(resolve_voice_app_dictate(
             &win("Orca", "main", None),
@@ -843,6 +1024,7 @@ mod tests {
             mode: VoiceRoutingMode::CodingApps,
             type_apps: vec![],
             ask_apps: vec![],
+            ..Default::default()
         };
         let mut chrome_reading = win("Google Chrome", "GitHub PR #42", Some("https://github.com"));
         chrome_reading.focused_element_editable = Some(false);
@@ -857,6 +1039,7 @@ mod tests {
             mode: VoiceRoutingMode::CodingApps,
             type_apps: vec![],
             ask_apps: vec!["Google Chrome".to_string()],
+            ..Default::default()
         };
         assert!(!resolve_voice_app_dictate(&chrome_input, &pinned_ask));
     }
@@ -1151,6 +1334,80 @@ mod tests {
         assert_eq!(
             detect_active_meeting_from_activity(&cam_snap).as_deref(),
             Some("Google Chrome")
+        );
+    }
+
+    #[test]
+    fn resolves_per_app_dictation_style_presets_with_overrides_and_auto_heuristics() {
+        let mut routing = VoiceAppRoutingConfig::default();
+
+        // Auto heuristics: chat -> Casual, email/docs -> Structured, IDEs/terminals -> CodeLiteral
+        assert_eq!(
+            resolve_dictation_style_preset(&win("Slack", "#eng-general", None), &routing, None),
+            DictationStylePreset::Casual
+        );
+        assert_eq!(
+            resolve_dictation_style_preset(&win("Messages", "Alex Rivera", None), &routing, None),
+            DictationStylePreset::Casual
+        );
+        assert_eq!(
+            resolve_dictation_style_preset(
+                &win("Google Chrome", "Inbox - Gmail", Some("https://mail.google.com/mail/u/0/")),
+                &routing,
+                None
+            ),
+            DictationStylePreset::Structured
+        );
+        assert_eq!(
+            resolve_dictation_style_preset(&win("Notion", "Q1 Roadmap", None), &routing, None),
+            DictationStylePreset::Structured
+        );
+        assert_eq!(
+            resolve_dictation_style_preset(&win("Orca", "bugle — main", None), &routing, None),
+            DictationStylePreset::CodeLiteral
+        );
+        assert_eq!(
+            resolve_dictation_style_preset(&win("Ghostty", "zsh", None), &routing, None),
+            DictationStylePreset::CodeLiteral
+        );
+
+        // Explicit per-app override beats Auto heuristics & default_style
+        routing
+            .app_styles
+            .insert("Slack".to_string(), DictationStylePreset::Structured);
+        routing.default_style = DictationStylePreset::Casual;
+        assert_eq!(
+            resolve_dictation_style_preset(&win("Slack", "#exec-updates", None), &routing, None),
+            DictationStylePreset::Structured
+        );
+        // Unmapped app falls back to explicit default_style
+        assert_eq!(
+            resolve_dictation_style_preset(&win("Notion", "Notes", None), &routing, None),
+            DictationStylePreset::Casual
+        );
+
+        // Global Off disables style formatting everywhere unless explicitly pinned per-app
+        routing.default_style = DictationStylePreset::Off;
+        assert_eq!(
+            resolve_dictation_style_preset(&win("Orca", "bugle — main", None), &routing, None),
+            DictationStylePreset::Off
+        );
+        assert_eq!(
+            resolve_dictation_style_preset(&win("Messages", "Sam Taylor", None), &routing, None),
+            DictationStylePreset::Off
+        );
+        // Per-app Off works even when default_style is Auto
+        routing.default_style = DictationStylePreset::Auto;
+        routing
+            .app_styles
+            .insert("Orca".to_string(), DictationStylePreset::Off);
+        assert_eq!(
+            resolve_dictation_style_preset(&win("Orca", "bugle — main", None), &routing, None),
+            DictationStylePreset::Off
+        );
+        assert_eq!(
+            resolve_dictation_style_preset(&win("Messages", "Sam Taylor", None), &routing, None),
+            DictationStylePreset::Casual
         );
     }
 }

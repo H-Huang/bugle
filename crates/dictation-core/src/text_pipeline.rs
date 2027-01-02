@@ -67,11 +67,29 @@ pub fn extract_canonical_terms(raw_entries: &[String]) -> Vec<String> {
     out
 }
 
+/// Zero-latency deterministic dictation tone and formatting style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DictationStyle {
+    /// Standard passthrough (filler cleanup + vocabulary normalization, no tone styling).
+    #[default]
+    Standard,
+    /// Conversational chat style (Slack, Messages, Discord): drops stiff trailing period on
+    /// short single-sentence utterances while preserving `?`, `!`, `...`, and abbreviations.
+    Casual,
+    /// Structured prose style (Email, Docs, Notion, Linear): crisp capitalization, explicit
+    /// spoken paragraph breaks (`new paragraph`), and sequential spoken list formatting on final pass.
+    Structured,
+    /// Code-literal style (IDEs, Terminals, Coding Agents): preserves technical tokens and
+    /// converts unambiguous spoken `<ident> dot <ext>` filenames (`main dot rs` -> `main.rs`).
+    CodeLiteral,
+}
+
 /// Configuration for the deterministic dictation text pipeline.
 #[derive(Debug, Clone)]
 pub struct DictationTextPipeline {
     pub remove_fillers: bool,
     pub collapse_disfluencies: bool,
+    pub style: DictationStyle,
     entries: Vec<CompiledEntry>,
     aliases: Vec<CompiledAlias>,
     single_word_terms: Vec<CompiledNearMissTerm>,
@@ -757,6 +775,7 @@ impl DictationTextPipeline {
         Self {
             remove_fillers,
             collapse_disfluencies: remove_fillers,
+            style: DictationStyle::Standard,
             entries,
             aliases,
             single_word_terms,
@@ -776,10 +795,41 @@ impl DictationTextPipeline {
         self
     }
 
+    /// Configures the deterministic per-app tone & formatting style (`Standard`, `Casual`,
+    /// `Structured`, or `CodeLiteral`).
+    pub fn with_style(mut self, style: DictationStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    pub fn style(&self) -> DictationStyle {
+        self.style
+    }
+
     /// Applies filler removal, consecutive spoken disfluency cleanup (`let's let's` -> `let's`,
     /// `check the check the` -> `check the`), unambiguous built-in compound joins
-    /// (`work tree` -> `worktree`), and personal dictionary normalization in <1 ms.
+    /// (`work tree` -> `worktree`), personal dictionary normalization, and streaming-safe
+    /// style formatting in <1 ms.
     pub fn apply(&self, text: &str) -> String {
+        let normalized = self.apply_core(text);
+        if normalized.trim().is_empty() {
+            return normalized;
+        }
+        apply_dictation_style(&normalized, self.style, false)
+    }
+
+    /// Final-pass variant of [`Self::apply`] that additionally applies end-of-utterance
+    /// structural formatting (such as sequential spoken numbered lists and terminal
+    /// punctuation in [`DictationStyle::Structured`]) in <1 ms without mid-stream churn.
+    pub fn apply_final(&self, text: &str) -> String {
+        let normalized = self.apply_core(text);
+        if normalized.trim().is_empty() {
+            return normalized;
+        }
+        apply_dictation_style(&normalized, self.style, true)
+    }
+
+    fn apply_core(&self, text: &str) -> String {
         if text.trim().is_empty() {
             return text.to_string();
         }
@@ -2401,6 +2451,466 @@ const COMMON_ENGLISH_WORDS: &[&str] = &[
     "your", "yours", "yourself", "youtube", "zero", "zombie", "zone", "zoom",
 ];
 
+/// Well-known non-ambiguous file extensions for deterministic Code-Literal spoken filename joins
+/// (e.g. `"main dot rs"` -> `"main.rs"`, `"cargo dot toml"` -> `"Cargo.toml"`).
+/// Deliberately excludes 1-letter extensions (`c`, `h`, `m`, `r`) that collide with normal speech
+/// and stays strictly disjoint from `CODE_LITERAL_DOTFILES` so spoken dotfiles preceded by verbs
+/// (`"check dot env"`, `"edit dot gitignore"`) are never swallowed into `<verb>.<dotfile>`.
+const CODE_LITERAL_FILE_EXTENSIONS: &[&str] = &[
+    "astro", "bash", "cc", "cfg", "cjs", "conf", "cpp", "css", "csv", "go", "gql", "graphql",
+    "hcl", "hpp", "html", "ini", "java", "js", "json", "jsx", "kt", "kts", "lock", "md", "mdx",
+    "mjs", "plist", "proto", "py", "rb", "rs", "scss", "sh", "sql", "svelte", "svg", "swift",
+    "tf", "toml", "ts", "tsx", "txt", "vue", "wasm", "xcconfig", "xml", "yaml", "yml", "zsh",
+];
+
+/// Common dotfiles recognized in Code-Literal mode when spoken as `"dot env"` / `"dot gitignore"`.
+const CODE_LITERAL_DOTFILES: &[&str] = &[
+    "cargo",
+    "dockerignore",
+    "env",
+    "eslintrc",
+    "gitattributes",
+    "gitignore",
+    "npmrc",
+    "nvmrc",
+    "prettierrc",
+    "zshrc",
+    "bashrc",
+];
+
+/// Words that precede `"dot"` in everyday prose and must NEVER be treated as filename stems.
+const NON_FILENAME_STEM_WORDS: &[&str] = &[
+    "a", "an", "and", "are", "at", "big", "black", "blue", "by", "connect", "each", "every",
+    "for", "from", "green", "in", "is", "little", "my", "of", "on", "one", "or", "polka", "red",
+    "single", "small", "that", "the", "this", "to", "two", "was", "were", "white", "with", "your",
+];
+
+/// Common abbreviations ending with `.` that must never lose their trailing period in Casual style.
+const TRAILING_PERIOD_ABBREVS: &[&str] = &[
+    "dr.", "e.g.", "etc.", "i.e.", "inc.", "jr.", "ltd.", "mr.", "mrs.", "ms.", "prof.", "sr.",
+    "st.", "vs.",
+];
+
+/// Applies deterministic, zero-latency (<1 ms) per-app dictation style formatting.
+///
+/// - `is_final = false`: streaming-safe transforms that avoid mid-utterance backspace churn.
+/// - `is_final = true`: end-of-utterance transforms (e.g. sequential spoken numbered lists and
+///   clean terminal punctuation in `DictationStyle::Structured`).
+pub fn apply_dictation_style(text: &str, style: DictationStyle, is_final: bool) -> String {
+    if text.trim().is_empty() {
+        return text.to_string();
+    }
+    match style {
+        DictationStyle::Standard => text.to_string(),
+        DictationStyle::Casual => apply_casual_style(text),
+        DictationStyle::CodeLiteral => apply_code_literal_style(text),
+        DictationStyle::Structured => apply_structured_style(text, is_final),
+    }
+}
+
+/// Casual chat style (Slack / Messages / Discord):
+/// strips stiff trailing single `.` on short single-sentence utterances (`<= 14` words) while
+/// preserving `?`, `!`, `...`, abbreviations (`e.g.`, `etc.`), and multi-sentence messages.
+fn apply_casual_style(text: &str) -> String {
+    let trimmed = text.trim();
+    if !trimmed.ends_with('.') || trimmed.ends_with("..") {
+        return text.to_string();
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() || words.len() > 14 {
+        return text.to_string();
+    }
+    let last_lower = words
+        .last()
+        .map(|w| w.to_ascii_lowercase())
+        .unwrap_or_default();
+    if TRAILING_PERIOD_ABBREVS.contains(&last_lower.as_str()) {
+        return text.to_string();
+    }
+    // Preserve multi-sentence utterances (e.g. "Sounds good. Let's ship it.") and utterances
+    // ending with dotted numbers/versions/filenames (`v1.0.`).
+    let without_last_dot = &trimmed[..trimmed.len() - 1];
+    if without_last_dot
+        .chars()
+        .last()
+        .is_some_and(|c| !c.is_alphanumeric() && c != ')' && c != '\'' && c != '"')
+    {
+        return text.to_string();
+    }
+    let has_internal_sentence_break = without_last_dot.contains(". ")
+        || without_last_dot.contains("! ")
+        || without_last_dot.contains("? ");
+    if has_internal_sentence_break {
+        return text.to_string();
+    }
+    let leading_ws_len = text.len() - text.trim_start().len();
+    let trailing_ws_len = text.len() - text.trim_end().len();
+    let mut out = String::with_capacity(text.len().saturating_sub(1));
+    out.push_str(&text[..leading_ws_len]);
+    out.push_str(without_last_dot);
+    out.push_str(&text[text.len() - trailing_ws_len..]);
+    out
+}
+
+/// Code-literal style (IDEs / Terminals / Coding Agents):
+/// converts unambiguous spoken `<ident> dot <ext>` filenames (`cargo dot toml` -> `Cargo.toml`,
+/// `main dot rs` -> `main.rs`) and leading dotfiles (`dot env` -> `.env`) in <1 ms with zero
+/// prose rewriting.
+fn apply_code_literal_style(text: &str) -> String {
+    let spans = scan_word_spans(text);
+    if spans.len() < 2 {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+
+    while i < spans.len() {
+        // Case 1: `<stem> dot <ext>` -> `<stem>.<ext>` (with canonical casing for Cargo.toml, README.md, etc.)
+        if i + 2 < spans.len()
+            && spans[i + 1].lower == "dot"
+            && is_simple_word_gap(&text[spans[i].end..spans[i + 1].start])
+            && is_simple_word_gap(&text[spans[i + 1].end..spans[i + 2].start])
+            && CODE_LITERAL_FILE_EXTENSIONS.contains(&spans[i + 2].lower.as_str())
+            && !NON_FILENAME_STEM_WORDS.contains(&spans[i].lower.as_str())
+        {
+            let raw_stem = &text[spans[i].start..spans[i].end];
+            if raw_stem
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                out.push_str(&text[cursor..spans[i].start]);
+                let stem = canonical_filename_stem(raw_stem, &spans[i + 2].lower);
+                out.push_str(stem);
+                out.push('.');
+                out.push_str(&spans[i + 2].lower);
+                cursor = spans[i + 2].end;
+                i += 3;
+                continue;
+            }
+        }
+
+        // Case 2: `dot <dotfile>` -> `.<dotfile>` (e.g. `dot env` -> `.env`, `dot gitignore` -> `.gitignore`)
+        if i + 1 < spans.len()
+            && spans[i].lower == "dot"
+            && is_simple_word_gap(&text[spans[i].end..spans[i + 1].start])
+            && CODE_LITERAL_DOTFILES.contains(&spans[i + 1].lower.as_str())
+        {
+            out.push_str(&text[cursor..spans[i].start]);
+            out.push('.');
+            out.push_str(&spans[i + 1].lower);
+            cursor = spans[i + 1].end;
+            i += 2;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    if cursor == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn canonical_filename_stem<'a>(raw_stem: &'a str, ext_lower: &str) -> &'a str {
+    match (raw_stem.to_ascii_lowercase().as_str(), ext_lower) {
+        ("cargo", "toml") | ("cargo", "lock") => "Cargo",
+        ("readme", "md") | ("readme", "mdx") | ("readme", "txt") => "README",
+        ("changelog", "md") => "CHANGELOG",
+        ("license", "md") | ("license", "txt") => "LICENSE",
+        ("package", "json") | ("package-lock", "json") => {
+            if raw_stem.eq_ignore_ascii_case("package") {
+                "package"
+            } else {
+                "package-lock"
+            }
+        }
+        ("tsconfig", "json") => "tsconfig",
+        ("dockerfile", _) => "Dockerfile",
+        _ => raw_stem,
+    }
+}
+
+/// Structured prose style (Email / Docs / Notion / Linear):
+/// - Streaming-safe (`is_final = false`): capitalizes sentence start and expands explicit
+///   `"new paragraph"` / `"next paragraph"` directives into `\n\n`.
+/// - Final pass (`is_final = true`): additionally formats explicit sequential spoken lists
+///   (`first ..., second ...` or `number one ..., number two ...`, requiring >= 2 sequential
+///   items) and ensures terminal punctuation on complete clauses (`>= 4` words).
+fn apply_structured_style(text: &str, is_final: bool) -> String {
+    let with_paragraphs = expand_spoken_paragraphs(text);
+    let mut out = capitalize_leading_sentence(&with_paragraphs);
+    if is_final {
+        out = if out.contains("\n\n") {
+            out.split("\n\n")
+                .map(format_sequential_spoken_list)
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else {
+            format_sequential_spoken_list(&out)
+        };
+        out = ensure_structured_terminal_punctuation(&out);
+    }
+    out
+}
+
+fn capitalize_leading_sentence(text: &str) -> String {
+    let trimmed_start = text.trim_start();
+    let Some(first_word) = trimmed_start.split_whitespace().next() else {
+        return text.to_string();
+    };
+    // Preserve intentional leading lowercase technical identifiers (macOS, iOS, pytest, e.g., .env)
+    let first_clean = first_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
+    if first_clean.starts_with('.')
+        || first_clean
+            .chars()
+            .skip(1)
+            .any(|c| c.is_ascii_uppercase())
+        || first_clean.eq_ignore_ascii_case("e.g.")
+        || first_clean.eq_ignore_ascii_case("i.e.")
+        || first_clean.eq_ignore_ascii_case("pytest")
+        || first_clean.eq_ignore_ascii_case("npm")
+        || first_clean.eq_ignore_ascii_case("pnpm")
+        || first_clean.eq_ignore_ascii_case("cargo")
+    {
+        return text.to_string();
+    }
+    let Some((rel_idx, ch)) = trimmed_start
+        .char_indices()
+        .find(|(_, c)| c.is_alphabetic())
+    else {
+        return text.to_string();
+    };
+    if !ch.is_lowercase() {
+        return text.to_string();
+    }
+    let abs_idx = (text.len() - trimmed_start.len()) + rel_idx;
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push_str(&text[..abs_idx]);
+    for up in ch.to_uppercase() {
+        out.push(up);
+    }
+    out.push_str(&text[abs_idx + ch.len_utf8()..]);
+    out
+}
+
+fn expand_spoken_paragraphs(text: &str) -> String {
+    let spans = scan_word_spans(text);
+    if spans.len() < 2 {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i + 1 < spans.len() {
+        if (spans[i].lower == "new" || spans[i].lower == "next")
+            && spans[i + 1].lower == "paragraph"
+            && is_simple_word_gap(&text[spans[i].end..spans[i + 1].start])
+        {
+            let before = text[cursor..spans[i].start].trim_end();
+            out.push_str(before);
+            if !out.is_empty() {
+                if !out.ends_with(['.', '!', '?', ':']) {
+                    out.push('.');
+                }
+                out.push_str("\n\n");
+            }
+            // Skip trailing punctuation/whitespace immediately after "paragraph"
+            let mut next_cursor = spans[i + 1].end;
+            let rest = &text[next_cursor..];
+            let skip_len: usize = rest
+                .chars()
+                .take_while(|c| matches!(c, '.' | ',' | ':' | ';' | ' ' | '\t'))
+                .map(char::len_utf8)
+                .sum();
+            next_cursor += skip_len;
+            // Capitalize first letter of new paragraph
+            if let Some(next_ch) = text[next_cursor..].chars().next() {
+                if next_ch.is_lowercase() {
+                    for up in next_ch.to_uppercase() {
+                        out.push(up);
+                    }
+                    next_cursor += next_ch.len_utf8();
+                }
+            }
+            cursor = next_cursor;
+            changed = true;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    if !changed {
+        return text.to_string();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Formats explicit sequential spoken lists (`first ..., second ...` or `number one ..., number two ...`)
+/// into clean numbered lines ONLY when at least 2 consecutive ordinal markers appear, so ordinary
+/// prose like `"First let's check the logs."` is never altered.
+fn format_sequential_spoken_list(text: &str) -> String {
+    if text.contains('\n') {
+        return text.to_string();
+    }
+    const ORDINALS: &[(&str, &str)] = &[
+        ("first", "one"),
+        ("second", "two"),
+        ("third", "three"),
+        ("fourth", "four"),
+        ("fifth", "five"),
+    ];
+    let spans = scan_word_spans(text);
+    if spans.len() < 4 {
+        return text.to_string();
+    }
+
+    // Find sequential ordinal markers starting at index 0 (`first` / `number one`),
+    // followed by `second` / `number two`, etc.
+    let mut markers: Vec<(usize, usize)> = Vec::new(); // (marker_start_byte, body_start_byte)
+    let mut expected_idx = 0usize;
+    let mut i = 0usize;
+    while i < spans.len() && expected_idx < ORDINALS.len() {
+        let (ord_word, num_word) = ORDINALS[expected_idx];
+        let at_boundary = i == 0
+            || text[spans[i - 1].end..spans[i].start]
+                .chars()
+                .any(|c| matches!(c, '.' | '!' | '?' | ':' | ';' | ','))
+            || spans[i - 1].lower == "and";
+        let preceded_by_modifier = i > 0
+            && matches!(
+                spans[i - 1].lower.as_str(),
+                "the"
+                    | "a"
+                    | "an"
+                    | "my"
+                    | "your"
+                    | "our"
+                    | "their"
+                    | "this"
+                    | "that"
+                    | "its"
+                    | "very"
+                    | "at"
+                    | "for"
+                    | "per"
+                    | "every"
+                    | "one"
+                    | "two"
+            );
+
+        if !preceded_by_modifier && spans[i].lower == ord_word {
+            let after_end = spans[i].end;
+            let after_punct = text[after_end..].starts_with([',', ':', '.']);
+            if after_punct || at_boundary {
+                let mut body_start = after_end;
+                body_start += text[body_start..]
+                    .chars()
+                    .take_while(|c| matches!(c, ',' | ':' | '.' | ' ' | '\t'))
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+                // Back up marker start to absorb any preceding "and " before the ordinal
+                let marker_start = if expected_idx > 0 && i > 0 && spans[i - 1].lower == "and" {
+                    spans[i - 1].start
+                } else {
+                    spans[i].start
+                };
+                markers.push((marker_start, body_start));
+                expected_idx += 1;
+                i += 1;
+                continue;
+            }
+        } else if !preceded_by_modifier
+            && i + 1 < spans.len()
+            && spans[i].lower == "number"
+            && spans[i + 1].lower == num_word
+            && is_simple_word_gap(&text[spans[i].end..spans[i + 1].start])
+        {
+            let mut body_start = spans[i + 1].end;
+            body_start += text[body_start..]
+                .chars()
+                .take_while(|c| matches!(c, ',' | ':' | '.' | ' ' | '\t'))
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let marker_start = if expected_idx > 0 && i > 0 && spans[i - 1].lower == "and" {
+                spans[i - 1].start
+            } else {
+                spans[i].start
+            };
+            markers.push((marker_start, body_start));
+            expected_idx += 1;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    // Require at least 2 sequential items and non-empty bodies for every item.
+    if markers.len() < 2 {
+        return text.to_string();
+    }
+
+    let mut items: Vec<String> = Vec::with_capacity(markers.len());
+    for idx in 0..markers.len() {
+        let body_start = markers[idx].1;
+        let body_end = if idx + 1 < markers.len() {
+            markers[idx + 1].0
+        } else {
+            text.len()
+        };
+        if body_start >= body_end {
+            return text.to_string();
+        }
+        let raw_item = text[body_start..body_end]
+            .trim()
+            .trim_end_matches([',', ';'])
+            .trim();
+        if raw_item.is_empty() {
+            return text.to_string();
+        }
+        let mut item = capitalize_leading_sentence(raw_item);
+        if !item.ends_with(['.', '!', '?']) {
+            item.push('.');
+        }
+        items.push(item);
+    }
+
+    let preamble = text[..markers[0].0].trim().trim_end_matches(',').trim();
+    let mut out = String::with_capacity(text.len() + markers.len() * 4);
+    if !preamble.is_empty() {
+        out.push_str(preamble);
+        if !preamble.ends_with([':', '.', '!', '?']) {
+            out.push(':');
+        }
+        out.push('\n');
+    }
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("{}. {item}", idx + 1));
+    }
+    out
+}
+
+fn ensure_structured_terminal_punctuation(text: &str) -> String {
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() || trimmed.ends_with(['.', '!', '?', ':', ';', '"', '\'', ')']) {
+        return text.to_string();
+    }
+    if trimmed.split_whitespace().count() < 4 {
+        return text.to_string();
+    }
+    let trailing_ws = &text[trimmed.len()..];
+    format!("{trimmed}.{trailing_ws}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3129,5 +3639,134 @@ mod tests {
             "run come and push",
             "run command push"
         ));
+    }
+
+    #[test]
+    fn casual_style_drops_stiff_trailing_period_only_on_short_single_sentences() {
+        let pipe = DictationTextPipeline::new(true, &[]).with_style(DictationStyle::Casual);
+
+        // Short single-sentence chat messages lose stiff trailing period.
+        assert_eq!(pipe.apply("Sounds good, let's ship it."), "Sounds good, let's ship it");
+        assert_eq!(pipe.apply("On my way."), "On my way");
+
+        // Questions, exclamations, ellipses, abbreviations, and multi-sentence messages stay intact.
+        assert_eq!(pipe.apply("Are we still meeting at 3?"), "Are we still meeting at 3?");
+        assert_eq!(pipe.apply("Awesome!"), "Awesome!");
+        assert_eq!(pipe.apply("Hold on..."), "Hold on...");
+        assert_eq!(pipe.apply("Use the new flags etc."), "Use the new flags etc.");
+        assert_eq!(
+            pipe.apply("Sounds good. Let's ship it tomorrow."),
+            "Sounds good. Let's ship it tomorrow."
+        );
+        // Longer messages (>14 words) keep proper punctuation.
+        let long = "Let us review the deployment checklist carefully before we roll out the staging migration to production today.";
+        assert_eq!(pipe.apply(long), long);
+    }
+
+    #[test]
+    fn code_literal_style_expands_spoken_filenames_with_strong_prose_guards() {
+        let pipe = DictationTextPipeline::new(true, &[]).with_style(DictationStyle::CodeLiteral);
+
+        assert_eq!(
+            pipe.apply("Update cargo dot toml and main dot rs please"),
+            "Update Cargo.toml and main.rs please"
+        );
+        assert_eq!(
+            pipe.apply("Check package dot json, readme dot md, and dot env"),
+            "Check package.json, README.md, and .env"
+        );
+        assert_eq!(
+            pipe.apply("Edit dot gitignore and app dot tsx"),
+            "Edit .gitignore and app.tsx"
+        );
+        // Dotfiles preceded by ordinary action verbs must never merge into `<verb>.<dotfile>`.
+        assert_eq!(
+            pipe.apply("Open cargo dot toml and main dot rs and check dot env."),
+            "Open Cargo.toml and main.rs and check .env."
+        );
+        assert_eq!(
+            pipe.apply("Load dot env and inspect dot zshrc"),
+            "Load .env and inspect .zshrc"
+        );
+
+        // Structural invariant: file extensions and dotfiles must stay strictly disjoint so Case 1
+        // (`<stem> dot <ext>`) can never greedily absorb a word preceding `dot <dotfile>`.
+        for dotfile in CODE_LITERAL_DOTFILES {
+            assert!(
+                !CODE_LITERAL_FILE_EXTENSIONS.contains(dotfile),
+                "dotfile `{dotfile}` must not also appear in CODE_LITERAL_FILE_EXTENSIONS"
+            );
+        }
+
+        // Negative guards: ordinary English uses of "dot" must never be mangled.
+        assert_eq!(
+            pipe.apply("Connect the dot on the chart"),
+            "Connect the dot on the chart"
+        );
+        assert_eq!(
+            pipe.apply("Draw a red dot next to it"),
+            "Draw a red dot next to it"
+        );
+        assert_eq!(
+            pipe.apply("This is dot something unknown"),
+            "This is dot something unknown"
+        );
+    }
+
+    #[test]
+    fn structured_style_formats_paragraphs_sequential_lists_and_punctuation_without_overfiring() {
+        let pipe = DictationTextPipeline::new(true, &[]).with_style(DictationStyle::Structured);
+
+        // Streaming pass capitalizes and expands explicit paragraph breaks without mid-stream list churn.
+        assert_eq!(
+            pipe.apply("thanks for sending the report new paragraph let's follow up tomorrow"),
+            "Thanks for sending the report.\n\nLet's follow up tomorrow"
+        );
+
+        // Final pass formats sequential spoken lists cleanly and ensures terminal punctuation.
+        assert_eq!(
+            pipe.apply_final(
+                "Here is the plan first, audit the latency budget second, harden switch to submit and third, run benchmarks"
+            ),
+            "Here is the plan:\n1. Audit the latency budget.\n2. Harden switch to submit.\n3. Run benchmarks."
+        );
+        assert_eq!(
+            pipe.apply_final(
+                "number one check the logs number two restart the worker"
+            ),
+            "1. Check the logs.\n2. Restart the worker."
+        );
+        assert_eq!(
+            pipe.apply_final("please send the updated timeline before Friday"),
+            "Please send the updated timeline before Friday."
+        );
+
+        // Multi-paragraph dictation combining sequential lists with "new paragraph" formats each
+        // paragraph cleanly instead of letting paragraph breaks disable list formatting.
+        assert_eq!(
+            pipe.apply_final(
+                "First check the logs. Second run the tests. New paragraph looks good to ship."
+            ),
+            "1. Check the logs.\n2. Run the tests.\n\nLooks good to ship."
+        );
+        assert_eq!(
+            pipe.apply_final(
+                "quick status update new paragraph first, audit the latency second, ship the fix"
+            ),
+            "Quick status update.\n\n1. Audit the latency.\n2. Ship the fix."
+        );
+        // Negative guard: already-formatted single-newline blocks stay untouched.
+        let preformatted = "First line already broken\nSecond line already broken";
+        assert_eq!(pipe.apply_final(preformatted), format!("{preformatted}."));
+
+        // Negative guards: single ordinal or possessive "my first ..." must NEVER turn into a list.
+        assert_eq!(
+            pipe.apply_final("First let's check the deployment logs."),
+            "First let's check the deployment logs."
+        );
+        assert_eq!(
+            pipe.apply_final("My first draft took two hours to write."),
+            "My first draft took two hours to write."
+        );
     }
 }

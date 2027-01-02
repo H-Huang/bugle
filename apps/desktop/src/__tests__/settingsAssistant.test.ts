@@ -13,7 +13,10 @@ import {
   validateAndApplySettingsPatch,
   type SettingsAssistantCardState,
 } from "../lib/settingsAssistant";
-import { SETTINGS_SEARCH_INDEX } from "../settings/settingsIndex";
+import {
+  SETTINGS_SEARCH_INDEX,
+  SETTINGS_TAB_LABELS,
+} from "../settings/settingsIndex";
 import { parseHudHelpActionPayload } from "../lib/hudFeatureHelp";
 import type { AppSettings } from "../types";
 
@@ -329,6 +332,46 @@ describe("settingsAssistant", () => {
     expect(catalogSettingIds.has("tools-installed")).toBe(true);
     expect(catalogSettingIds.has("adapters-installed")).toBe(true);
     expect(catalogSettingIds.has("agents-ghost-cursor")).toBe(true);
+    expect(catalogSettingIds.has("voice-style-playground")).toBe(true);
+
+    // Every index entry and capability must use canonical SETTINGS_TAB_LABELS (no Compact/Expanded drift)
+    for (const entry of SETTINGS_SEARCH_INDEX) {
+      expect(
+        entry.tabLabel,
+        `SETTINGS_SEARCH_INDEX entry "${entry.id}" has stale tabLabel "${entry.tabLabel}"`
+      ).toBe(SETTINGS_TAB_LABELS[entry.tab]);
+    }
+    for (const cap of SETTINGS_CAPABILITIES) {
+      expect(
+        cap.tabLabel,
+        `Capability "${cap.id}" has stale tabLabel "${cap.tabLabel}"`
+      ).toBe(SETTINGS_TAB_LABELS[cap.tab]);
+    }
+
+    // Catalog includes exact clickable UI paths so Ask HUD tells users literally what to click
+    const styleCap = catalog.capabilities.find(
+      (c: { settingId: string }) => c.settingId === "voice-app-style"
+    );
+    expect(styleCap?.clickPath).toBe(
+      "Settings → Voice → Dictation Style & Formatting → Default dictation style"
+    );
+    const playgroundCap = catalog.capabilities.find(
+      (c: { settingId: string }) => c.settingId === "voice-style-playground"
+    );
+    expect(playgroundCap?.clickPath).toBe(
+      "Settings → Voice → Dictation Style & Formatting → Test style playground"
+    );
+
+    // Offline fallback also prints exact clickable path
+    const fallback = buildOfflineSettingsFallback(
+      "how do I test dictation styles in the playground?",
+      makeSettings(),
+      null
+    );
+    const card = buildSettingsAssistantCard("hud-help-style", fallback, makeSettings());
+    expect(card.markdown).toContain(
+      "Settings → Voice → Dictation Style & Formatting → Test style playground"
+    );
   });
 
   it("auto-detects newly added runtime AppSettings fields while strictly redacting secret-like keys", () => {

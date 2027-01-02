@@ -41,6 +41,7 @@ import {
 } from "lucide-react";
 import { HudCardItem } from "./cards/HudCardItem";
 import { AutoSendRing } from "./components/AutoSendRing";
+import { DevPreviewStrip } from "./components/DevPreviewTriggers";
 import { AttentionQueueDrawer } from "./tools/AttentionQueueDrawer";
 import { DashcamHeader, DashcamToolRail } from "./dashcam/DashcamHeader";
 import { setAudioLevel } from "./lib/audioLevelStore";
@@ -88,6 +89,7 @@ import type {
   ContextSnapshot,
   DashcamStatus,
   DevFlagCaptureState,
+  DevPreviewScenario,
   DiscoveredSession,
   FlaggedExcerpt,
   HudCard,
@@ -294,6 +296,10 @@ export default function App() {
     string | null
   >(null);
   const [settingsJumpNonce, setSettingsJumpNonce] = useState(0);
+  const [activeDevPreview, setActiveDevPreview] =
+    useState<DevPreviewScenario | null>(null);
+  const activeDevPreviewRef = useRef<DevPreviewScenario | null>(null);
+  activeDevPreviewRef.current = activeDevPreview;
   const [showPreview, setShowPreview] = useState(false);
   const [showShortcutHints, setShowShortcutHints] = useState(false);
   const [mcpClients, setMcpClients] = useState<McpClientStatus[]>([]);
@@ -431,7 +437,9 @@ export default function App() {
     const wasOpen = prevShowSettingsRef.current;
     prevShowSettingsRef.current = showSettings;
     if (wasOpen && !showSettings) {
-      setSettingsInitialTab("dashcam");
+      setSettingsInitialTab(
+        activeDevPreviewRef.current ? "developer" : "dashcam"
+      );
       void api
         .getMcpClientsStatus()
         .then((clients) => {
@@ -622,6 +630,11 @@ export default function App() {
           shortcutsExpandedFromCompactRef.current = false;
           showShortcutHintsRef.current = false;
           setShowShortcutHints(false);
+          if (activeDevPreviewRef.current) {
+            setSettingsInitialTab("developer");
+            setSettingsInitialSettingId("dev-preview-triggers");
+            setSettingsJumpNonce((n) => n + 1);
+          }
           if (compactRef.current) {
             markManualCompactOverrideRef.current();
             compactRef.current = false;
@@ -4139,10 +4152,104 @@ export default function App() {
       shortcutsExpandedFromCompactRef.current = false;
       showShortcutHintsRef.current = false;
       setShowShortcutHints(false);
+      if (activeDevPreviewRef.current) {
+        setSettingsInitialTab("developer");
+        setSettingsInitialSettingId("dev-preview-triggers");
+        setSettingsJumpNonce((n) => n + 1);
+      }
     }
     showSettingsRef.current = next;
     setShowSettings(next);
   }, []);
+
+  const handleOpenDevPreviewSettings = useCallback(() => {
+    if (compactRef.current) {
+      markManualCompactOverrideRef.current();
+      compactRef.current = false;
+      setCompact(false);
+      void api.setCompactMode(false).catch(() => {});
+    }
+    shortcutsExpandedFromCompactRef.current = false;
+    showShortcutHintsRef.current = false;
+    setShowShortcutHints(false);
+    setSettingsInitialTab("developer");
+    setSettingsInitialSettingId("dev-preview-triggers");
+    setSettingsJumpNonce((n) => n + 1);
+    showSettingsRef.current = true;
+    setShowSettings(true);
+  }, []);
+
+  const handleTriggerDevPreview = useCallback(
+    async (scenario: DevPreviewScenario, closeSettings: boolean) => {
+      const msg = await api.triggerDevPreview(scenario);
+      activeDevPreviewRef.current = scenario;
+      setActiveDevPreview(scenario);
+      if (closeSettings) {
+        if (compactRef.current) {
+          shortcutsExpandedFromCompactRef.current = false;
+          markManualCompactOverrideRef.current();
+          compactRef.current = false;
+          setCompact(false);
+          void api.setCompactMode(false).catch(() => {});
+        }
+        showSettingsRef.current = false;
+        setShowSettings(false);
+        if (scenario === "attention_queue") {
+          handleSetAttentionOpen(true);
+        } else if (scenario === "call_transcript") {
+          attentionOpenRef.current = false;
+          setAttentionOpen(false);
+          transcriptOpenRef.current = true;
+          const nextOverrides: ToolOverrides = {
+            ...toolOverridesRef.current,
+            transcriptDrawer: true,
+          };
+          toolOverridesRef.current = nextOverrides;
+          setToolOverrides(nextOverrides);
+        } else if (scenario !== "anchor_pill") {
+          attentionOpenRef.current = false;
+          setAttentionOpen(false);
+          setFeedContextFilter("all");
+          if (transcriptOpenRef.current && !callActiveRef.current) {
+            transcriptOpenRef.current = false;
+            const nextOverrides: ToolOverrides = {
+              ...toolOverridesRef.current,
+              transcriptDrawer: false,
+            };
+            toolOverridesRef.current = nextOverrides;
+            setToolOverrides(nextOverrides);
+          }
+        }
+      }
+      return msg;
+    },
+    [handleSetAttentionOpen]
+  );
+
+  const handleClearDevPreviews = useCallback(async () => {
+    const count = await api.clearDevPreviews();
+    activeDevPreviewRef.current = null;
+    setActiveDevPreview(null);
+    setTranscripts((prev) =>
+      prev.filter((seg) => !seg.id.startsWith("dev-preview-"))
+    );
+    if (!callActiveRef.current) {
+      setCallInterim({ system: "", systemAt: 0, user: "", userAt: 0 });
+      if (toolOverridesRef.current.transcriptDrawer === true) {
+        transcriptOpenRef.current = false;
+        const nextOverrides: ToolOverrides = {
+          ...toolOverridesRef.current,
+          transcriptDrawer: false,
+        };
+        toolOverridesRef.current = nextOverrides;
+        setToolOverrides(nextOverrides);
+      }
+    }
+    if (attentionOpenRef.current) {
+      handleSetAttentionOpen(false);
+    }
+    return count;
+  }, [handleSetAttentionOpen]);
 
   const handleAskDraft = useCallback(
     (draft: string) => {
@@ -5736,6 +5843,27 @@ export default function App() {
                 </div>
               )}
 
+            {import.meta.env?.DEV && !showSettings && activeDevPreview && (
+              <DevPreviewStrip
+                activeScenario={activeDevPreview}
+                onSelectScenario={async (scenario) => {
+                  try {
+                    await handleTriggerDevPreview(scenario, true);
+                  } catch (err) {
+                    notify(`Preview failed: ${String(err)}`);
+                  }
+                }}
+                onBackToSettings={handleOpenDevPreviewSettings}
+                onClearAndExit={async () => {
+                  try {
+                    await handleClearDevPreviews();
+                  } catch (err) {
+                    notify(`Clear previews failed: ${String(err)}`);
+                  }
+                }}
+              />
+            )}
+
             {showSettings && settings ? (
               <Suspense
                 fallback={
@@ -5764,6 +5892,8 @@ export default function App() {
                   onRefreshSessions={refreshSessions}
                   onRequestPermission={handleRequestPermission}
                   onReplayWelcome={handleReplayWelcome}
+                  onTriggerDevPreview={handleTriggerDevPreview}
+                  onClearDevPreviews={handleClearDevPreviews}
                   onClose={handleCloseSettings}
                 />
               </Suspense>

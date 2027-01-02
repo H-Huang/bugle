@@ -410,6 +410,200 @@ pub async fn cancel_owner_voice_capture(state: State<'_, AppState>) -> Result<()
     Ok(())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaygroundVoiceCaptureResult {
+    pub raw_text: String,
+    pub duration_secs: f64,
+    pub decode_ms: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaygroundVoicePollResult {
+    pub recording: bool,
+    pub total_samples: usize,
+    pub duration_secs: f64,
+    pub level: f32,
+    pub raw_text: Option<String>,
+    pub decode_ms: Option<u64>,
+    pub live_streaming: bool,
+}
+
+/// Non-destructive live poll during a Style Playground mic capture (`start_owner_voice_capture`).
+/// Returns real-time mic level + elapsed duration and, for local speech engines (Parakeet / Whisper
+/// / Moonshine), streams interim transcriptions as the user speaks so the playground displays what
+/// they are actually saying in real time.
+#[tauri::command]
+pub async fn poll_style_playground_voice_capture(
+    state: State<'_, AppState>,
+    prev_samples: Option<usize>,
+) -> Result<PlaygroundVoicePollResult, String> {
+    let st = state.inner();
+    if !st.owner_enroll_capture_active.load(Ordering::SeqCst) || !st.audio.is_recording() {
+        return Ok(PlaygroundVoicePollResult {
+            recording: false,
+            total_samples: 0,
+            duration_secs: 0.0,
+            level: 0.0,
+            raw_text: None,
+            decode_ms: None,
+            live_streaming: false,
+        });
+    }
+
+    let audio = st.audio.clone();
+    let (total_samples, pcm) = tokio::task::spawn_blocking(move || {
+        audio.snapshot_pcm_16khz_tail_with_total(16_000 * 15)
+    })
+    .await
+    .map_err(|e| format!("playground mic poll worker error: {e}"))?
+    .map_err(|e| format!("Failed to snapshot live mic audio: {e}"))?;
+
+    let duration_secs = total_samples as f64 / 16_000.0;
+    // Compute live normalized mic level from the most recent ~100 ms of PCM.
+    let level = if pcm.is_empty() {
+        0.0
+    } else {
+        let tail = &pcm[pcm.len().saturating_sub(1_600)..];
+        let sum_sq: f32 = tail.iter().map(|s| s * s).sum();
+        let rms = (sum_sq / tail.len() as f32).sqrt();
+        (rms * 6.0).clamp(0.0, 1.0)
+    };
+
+    let stt_cfg = st.settings.read().stt.clone();
+    let live_streaming = stt_cfg.provider == shared_types::SttProviderKind::LocalWhisper;
+    let prev = prev_samples.unwrap_or(0);
+    let min_samples = 4_800usize; // 0.30s
+    let min_delta = 3_200usize; // 0.20s new audio before running another streaming pass
+
+    if !live_streaming || total_samples < min_samples || total_samples.saturating_sub(prev) < min_delta
+    {
+        return Ok(PlaygroundVoicePollResult {
+            recording: true,
+            total_samples,
+            duration_secs,
+            level,
+            raw_text: None,
+            decode_ms: None,
+            live_streaming,
+        });
+    }
+
+    let trimmed = crate::live_dictation::trim_outer_silence_slice(&pcm).to_vec();
+    if trimmed.len() < min_samples {
+        return Ok(PlaygroundVoicePollResult {
+            recording: true,
+            total_samples,
+            duration_secs,
+            level,
+            raw_text: None,
+            decode_ms: None,
+            live_streaming,
+        });
+    }
+
+    let progress_tx = st.events_tx.clone();
+    let started = std::time::Instant::now();
+    let _prio = st.enter_dictation_priority(false);
+    let res = perception::transcribe_embedded_whisper_pcm_detailed(
+        &stt_cfg,
+        trimmed,
+        None,
+        true,
+        true,
+        None,
+        move |p| crate::background::emit_whisper_download_progress(&progress_tx, p, true),
+    )
+    .await
+    .map_err(|e| format!("Live transcription failed: {e}"))?;
+
+    let text = res.text.trim().to_string();
+    Ok(PlaygroundVoicePollResult {
+        recording: st.owner_enroll_capture_active.load(Ordering::SeqCst),
+        total_samples,
+        duration_secs,
+        level,
+        raw_text: if text.is_empty() { None } else { Some(text) },
+        decode_ms: Some(started.elapsed().as_millis() as u64),
+        live_streaming,
+    })
+}
+
+/// Finishes an active Settings mic capture (`start_owner_voice_capture`) and transcribes it with
+/// the user's configured speech engine so the Dictation Style Playground can preview live speech
+/// across apps and presets without leaving Settings.
+#[tauri::command]
+pub async fn finish_style_playground_voice_capture(
+    state: State<'_, AppState>,
+) -> Result<PlaygroundVoiceCaptureResult, String> {
+    let st = state.inner();
+    if !st.owner_enroll_capture_active.swap(false, Ordering::SeqCst) {
+        return Err("Mic capture was interrupted — please click Speak to try again.".to_string());
+    }
+
+    let audio = st.audio.clone();
+    let pcm = tokio::task::spawn_blocking(move || audio.stop_and_take_pcm_16khz())
+        .await
+        .map_err(|e| format!("playground mic stop worker error: {e}"))?
+        .map_err(|e| format!("Failed to stop microphone capture: {e}"))?;
+
+    let trimmed = crate::live_dictation::trim_outer_silence_slice(&pcm).to_vec();
+    let duration_secs = trimmed.len() as f64 / 16_000.0;
+    if trimmed.len() < 4_800 {
+        return Err("No speech detected — try speaking a full phrase and clicking Stop.".to_string());
+    }
+
+    let stt_cfg = st.settings.read().stt.clone();
+    let progress_tx = st.events_tx.clone();
+    let started = std::time::Instant::now();
+
+    let raw_text = if stt_cfg.provider == shared_types::SttProviderKind::LocalWhisper {
+        let _prio = st.enter_dictation_priority(false);
+        let res = perception::transcribe_embedded_whisper_pcm_detailed(
+            &stt_cfg,
+            trimmed,
+            None,
+            false,
+            false,
+            None,
+            move |p| crate::background::emit_whisper_download_progress(&progress_tx, p, true),
+        )
+        .await
+        .map_err(|e| format!("Transcription failed: {e}"))?;
+        res.text.trim().to_string()
+    } else {
+        let api_key = match stt_cfg.provider {
+            shared_types::SttProviderKind::OpenAiCompatible => st
+                .secrets
+                .get_key("openai_compatible")
+                .or_else(|| st.secrets.get_key("openai")),
+            shared_types::SttProviderKind::Deepgram => st.secrets.get_key("deepgram"),
+            shared_types::SttProviderKind::LocalWhisper
+            | shared_types::SttProviderKind::AppleSpeech
+            | shared_types::SttProviderKind::LocalWhisperCli => None,
+        };
+        let wav_bytes = perception::encode_pcm_16khz_to_wav(&trimmed)
+            .map_err(|e| format!("WAV encode failed: {e}"))?;
+        perception::transcribe_wav_with_progress(
+            &stt_cfg,
+            api_key.as_deref(),
+            &wav_bytes,
+            move |p| crate::background::emit_whisper_download_progress(&progress_tx, p, true),
+        )
+        .await
+        .map_err(|e| format!("Transcription failed: {e}"))?
+        .trim()
+        .to_string()
+    };
+
+    Ok(PlaygroundVoiceCaptureResult {
+        raw_text,
+        duration_secs,
+        decode_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
 #[tauri::command]
 pub async fn finish_owner_voice_sample(
     state: State<'_, AppState>,

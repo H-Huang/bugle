@@ -977,6 +977,7 @@ fn is_non_antecedent_word(word: &str) -> bool {
                 | "onto"
                 | "by"
                 | "as"
+                | "like"
                 | "than"
                 | "the"
                 | "a"
@@ -2819,6 +2820,16 @@ fn is_valid_ambiguous_ending(
     if last == "really" && prev == "not" {
         return true;
     }
+    // Comparative / manner pro-verb "do"/"does"/"did" closure:
+    // e.g. "...like a lot of websites do", "...the way other tools do", "...as most teams do",
+    // "...faster than older apps do", "...like it used to do".
+    // Rejects transitive/infinitival frames ("I would like to do", "like we need to do",
+    // "as soon as we do", "as we should do").
+    if matches!(last, "do" | "does" | "did")
+        && is_comparative_manner_pro_verb_ending(final_sentence)
+    {
+        return true;
+    }
     if ends_terminal_punct
         && matches!(
             last,
@@ -2877,6 +2888,137 @@ fn is_valid_ambiguous_ending(
             final_sentence
         };
         if is_complete_adverbial_before(before_clause) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns `true` when a trailing pro-verb `"do"` / `"does"` / `"did"` closes a comparative or
+/// manner clause introduced by `"like"`, `"as"`, `"than"`, or `"[the|this|that|same] way"` plus
+/// an explicit subject NP (e.g., `"like a lot of websites do"`, `"as most teams do"`,
+/// `"faster than other tools do"`, `"the way Chrome does"`, `"like it used to do"`).
+///
+/// Rejects verb-headed `"would like to do"`, temporal/conditional `"as soon as we do"` /
+/// `"as long as they do"`, and modal/infinitival transitive tails (`"like we need to do"`,
+/// `"as we should do"`).
+fn is_comparative_manner_pro_verb_ending(clause: &[String]) -> bool {
+    let n = clause.len();
+    if n < 3 {
+        return false;
+    }
+    let last = clause[n - 1].as_str();
+    let prev = clause[n - 2].as_str();
+    if !matches!(last, "do" | "does" | "did") {
+        return false;
+    }
+    // Allow `"used to do"`, otherwise reject any dangling function word directly before `"do"`.
+    let is_used_to_tail = last == "do" && n >= 4 && prev == "to" && clause[n - 3] == "used";
+    if is_dangling_func_word(prev) && !is_used_to_tail {
+        return false;
+    }
+
+    let search_start = n.saturating_sub(8);
+    for idx in (search_start..(n - 1)).rev() {
+        let tok = clause[idx].as_str();
+        let is_introducer = match tok {
+            "like" => {
+                // Exclude verbal `"would like"` / `"I'd like"` / `"don't like"` / `"to like"`.
+                let prev_w = idx.checked_sub(1).map(|i| clause[i].as_str());
+                !matches!(
+                    prev_w,
+                    Some(
+                        "would"
+                            | "i'd"
+                            | "we'd"
+                            | "you'd"
+                            | "they'd"
+                            | "he'd"
+                            | "she'd"
+                            | "to"
+                            | "don't"
+                            | "doesn't"
+                            | "didn't"
+                            | "really"
+                            | "might"
+                            | "could"
+                    )
+                )
+            }
+            "than" => true,
+            "as" => {
+                // Exclude temporal/conditional `"as soon as"` / `"as long as"` / `"as far as"` /
+                // `"as well as"` / `"as if"` / `"as though"`.
+                let prev_w = idx.checked_sub(1).map(|i| clause[i].as_str());
+                let next_w = clause.get(idx + 1).map(|s| s.as_str());
+                !matches!(prev_w, Some("soon" | "long" | "far" | "well" | "much"))
+                    && !matches!(
+                        next_w,
+                        Some("soon" | "long" | "far" | "well" | "if" | "though")
+                    )
+            }
+            "way" => {
+                let prev_w = idx.checked_sub(1).map(|i| clause[i].as_str());
+                matches!(prev_w, Some("the" | "this" | "that" | "same"))
+            }
+            _ => false,
+        };
+        if !is_introducer {
+            continue;
+        }
+
+        let subj_end = if is_used_to_tail { n - 3 } else { n - 1 };
+        let subject_span = &clause[(idx + 1)..subj_end];
+        if subject_span.is_empty() || subject_span.len() > 6 {
+            continue;
+        }
+        // Reject `"like to ..."` or nested finite/modal/infinitive verbs in the subject span
+        // (`"like we need to do"`, `"as we should do"`, `"like if they do"`).
+        let has_blocking_token = subject_span.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "to" | "if"
+                    | "whether"
+                    | "when"
+                    | "while"
+                    | "because"
+                    | "before"
+                    | "after"
+                    | "until"
+                    | "unless"
+                    | "and"
+                    | "or"
+                    | "but"
+                    | "want"
+                    | "wants"
+                    | "wanted"
+                    | "need"
+                    | "needs"
+                    | "needed"
+                    | "try"
+                    | "trying"
+                    | "plan"
+                    | "planning"
+                    | "going"
+                    | "gonna"
+                    | "can"
+                    | "could"
+                    | "will"
+                    | "would"
+                    | "should"
+                    | "must"
+                    | "may"
+                    | "might"
+                    | "have"
+                    | "has"
+                    | "had"
+                    | "do"
+                    | "does"
+                    | "did"
+            )
+        });
+        if !has_blocking_token {
             return true;
         }
     }
@@ -3594,6 +3736,54 @@ pub fn plan_streaming_terminal_punct_flush(
     updated.push_str(trimmed_end);
     updated.push_str(punct);
     Some((backspaces, punct.to_string(), updated))
+}
+
+/// Style-aware wrapper around [`plan_streaming_terminal_punct_flush`].
+///
+/// In [`crate::DictationStyle::Casual`], suppresses re-attaching a stripped trailing `.` on short
+/// single-sentence messages (`<= 14` words, no internal sentence breaks) so Slack/Messages drafts
+/// stay natural and period-free while preserving `?`, `!`, and multi-sentence punctuation.
+pub fn plan_streaming_terminal_punct_flush_for_style(
+    typed_text: &str,
+    last_transcript: &str,
+    style: crate::DictationStyle,
+) -> Option<(usize, String, String)> {
+    let (bs, suffix, updated) = plan_streaming_terminal_punct_flush(typed_text, last_transcript)?;
+    if style == crate::DictationStyle::Casual && suffix == "." {
+        let styled = crate::apply_dictation_style(&updated, style, true);
+        if styled.trim_end() == typed_text.trim_end() {
+            return None;
+        }
+    }
+    Some((bs, suffix, updated))
+}
+
+/// Evaluates whether an external dictation draft qualifies for Switch-to-Submit ("Fire & Walk Away")
+/// fallback when the user switches panes/windows before the Smart Turn silence timer fires.
+///
+/// Reattaches streaming-stripped terminal punctuation from `last_transcript` before computing
+/// [`syntactic_closure_score`] (so concise punctuated sentences like `"That works for me."` or
+/// `"Did it pass?"` are not falsely dropped below `0.55`), while still enforcing
+/// [`auto_submit_accidental_guard_reason`] to block off-mic grunts or low-confidence noise.
+pub fn switch_submit_fallback_score(
+    typed_text: &str,
+    last_transcript: &str,
+    auto_armed: bool,
+    avg_token_prob: Option<f32>,
+) -> Option<f32> {
+    let candidate = transcript_with_streaming_terminal_punct(typed_text, last_transcript);
+    if candidate.is_empty() {
+        return None;
+    }
+    if auto_submit_accidental_guard_reason(&candidate, auto_armed, avg_token_prob).is_some() {
+        return None;
+    }
+    let syn = syntactic_closure_score(&candidate);
+    if syn >= 0.55 {
+        Some(syn)
+    } else {
+        None
+    }
 }
 
 /// Reattaches Whisper/Parakeet's trailing terminal punctuation (`?`, `!`, `.`) from
@@ -6576,5 +6766,133 @@ mod tests {
                 "expected incomplete_clause for `{incomplete}`, got {eval:?}"
             );
         }
+    }
+
+    #[test]
+    fn comparative_manner_pro_verb_do_clauses_submit_while_transitive_and_temporal_clauses_hold() {
+        let signals = TurnContextSignals {
+            idle_keyboard_secs: 2.0,
+            speech_duration_secs: 2.5,
+            ..Default::default()
+        };
+
+        for complete in [
+            "Can we have the installer pull the release binary directly? Like a lot of websites do",
+            "Let's format the output the way other tools do",
+            "This runs faster than most cloud services do",
+            "Handle the retry logic just as most clients do",
+            "It renders smoothly like the browser does",
+            "Make it behave like it used to do",
+        ] {
+            let syn = syntactic_closure_score(complete);
+            assert!(
+                syn >= 0.60,
+                "complete comparative pro-verb clause `{complete}` must score >= 0.60, got {syn}"
+            );
+            let low_eou = compute_adaptive_turn_score(Some(0.30), complete, &signals);
+            let overridden = apply_sustained_silence_override(low_eou, 2_700);
+            assert!(
+                matches!(overridden.decision, TurnDecision::WaitMs(_)),
+                "complete comparative pro-verb clause `{complete}` must submit via sustained silence, got {overridden:?}"
+            );
+        }
+
+        for incomplete in [
+            "I would like to do",
+            "We should check as soon as we do",
+            "Let's wait as long as they do",
+            "This looks like we need to do",
+            "That is as we should do",
+            "Let's see if they want to do",
+        ] {
+            let eval = compute_adaptive_turn_score(Some(0.95), incomplete, &signals);
+            assert_eq!(
+                eval.decision,
+                TurnDecision::Hold,
+                "incomplete phrase `{incomplete}` must Hold, got {eval:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn switch_submit_fallback_restores_stripped_punct_and_blocks_accidental_or_incomplete() {
+        assert!(
+            switch_submit_fallback_score(
+                "Option B works",
+                "Option B works.",
+                true,
+                Some(0.88),
+            )
+            .is_some_and(|s| s >= 0.60),
+            "concise 3-word punctuated declarative should qualify on switch"
+        );
+        assert!(
+            switch_submit_fallback_score(
+                "That works for me",
+                "That works for me.",
+                true,
+                Some(0.91),
+            )
+            .is_some_and(|s| s >= 0.64),
+            "4-word punctuated declarative should qualify on switch"
+        );
+        assert_eq!(
+            switch_submit_fallback_score(
+                "Can you check the",
+                "Can you check the",
+                true,
+                Some(0.92),
+            ),
+            None
+        );
+        assert_eq!(
+            switch_submit_fallback_score(
+                "Ship the fix now",
+                "Ship the fix now.",
+                true,
+                Some(0.30),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn casual_style_suppresses_trailing_period_flush_but_preserves_questions_and_multi_sentence() {
+        assert_eq!(
+            plan_streaming_terminal_punct_flush_for_style(
+                "Sounds good to me",
+                "Sounds good to me.",
+                crate::DictationStyle::Casual,
+            ),
+            None,
+            "Casual style should not re-attach a stiff trailing period on short single-sentence text"
+        );
+        assert_eq!(
+            plan_streaming_terminal_punct_flush_for_style(
+                "Are you free at 3",
+                "Are you free at 3?",
+                crate::DictationStyle::Casual,
+            ),
+            Some((0, "?".to_string(), "Are you free at 3?".to_string())),
+            "Casual style must preserve question marks"
+        );
+        assert_eq!(
+            plan_streaming_terminal_punct_flush_for_style(
+                "Sounds good. Let's ship it",
+                "Sounds good. Let's ship it.",
+                crate::DictationStyle::Casual,
+            ),
+            Some((0, ".".to_string(), "Sounds good. Let's ship it.".to_string())),
+            "Casual style preserves punctuation on multi-sentence messages"
+        );
+        assert_eq!(
+            plan_streaming_terminal_punct_flush_for_style(
+                "Sounds good to me",
+                "Sounds good to me.",
+                crate::DictationStyle::Structured,
+            ),
+            Some((0, ".".to_string(), "Sounds good to me.".to_string())),
+            "Structured style keeps trailing period flush"
+        );
     }
 }
